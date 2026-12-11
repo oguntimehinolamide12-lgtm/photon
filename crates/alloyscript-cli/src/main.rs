@@ -37,6 +37,9 @@ fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(|s| s.as_str()).unwrap_or("repl");
     match command {
+        "--version" | "version" => {
+            println!("alloyscript {}", env!("CARGO_PKG_VERSION"));
+        }
         "fmt" => {
             let Some(file) = args.get(2) else {
                 eprintln!("usage: alloyscript fmt <file.as>");

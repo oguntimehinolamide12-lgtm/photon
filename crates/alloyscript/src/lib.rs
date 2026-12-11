@@ -355,26 +355,62 @@ pub enum Expr {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Let { name: String, value: Expr },
-    Return(Expr),
-    Expr(Expr),
+    Let {
+        name: String,
+        value: Expr,
+        span: (usize, usize),
+    },
+    Return {
+        value: Expr,
+        span: (usize, usize),
+    },
+    Expr {
+        value: Expr,
+        span: (usize, usize),
+    },
     While {
         cond: Expr,
         body: Vec<Stmt>,
+        span: (usize, usize),
     },
     For {
         name: String,
         iterable: Expr,
         body: Vec<Stmt>,
+        span: (usize, usize),
     },
-    Break,
-    Continue,
-    Import(String),
+    Break {
+        span: (usize, usize),
+    },
+    Continue {
+        span: (usize, usize),
+    },
+    Import {
+        path: String,
+        span: (usize, usize),
+    },
     Try {
         body: Vec<Stmt>,
         catch_name: String,
         catch_body: Vec<Stmt>,
+        span: (usize, usize),
     },
+}
+
+impl Stmt {
+    pub fn span(&self) -> (usize, usize) {
+        match self {
+            Stmt::Let { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::Expr { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::For { span, .. }
+            | Stmt::Break { span }
+            | Stmt::Continue { span }
+            | Stmt::Import { span, .. }
+            | Stmt::Try { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -470,38 +506,39 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, String> {
+        let span = self.cur_span;
         match self.cur {
-            Token::Let => self.parse_let(),
-            Token::While => self.parse_while(),
-            Token::For => self.parse_for(),
+            Token::Let => self.parse_let(span),
+            Token::While => self.parse_while(span),
+            Token::For => self.parse_for(span),
             Token::Break => {
                 if self.peek == Token::Semicolon {
                     self.next_token();
                 }
-                Ok(Stmt::Break)
+                Ok(Stmt::Break { span })
             }
             Token::Continue => {
                 if self.peek == Token::Semicolon {
                     self.next_token();
                 }
-                Ok(Stmt::Continue)
+                Ok(Stmt::Continue { span })
             }
-            Token::Import => self.parse_import(),
-            Token::Try => self.parse_try(),
+            Token::Import => self.parse_import(span),
+            Token::Try => self.parse_try(span),
             Token::Return => {
                 self.next_token();
                 let value = self.parse_expression(Prec::Lowest)?;
                 if self.peek == Token::Semicolon {
                     self.next_token();
                 }
-                Ok(Stmt::Return(value))
+                Ok(Stmt::Return { value, span })
             }
             _ => {
                 let expr = self.parse_expression(Prec::Lowest)?;
                 if self.peek == Token::Semicolon {
                     self.next_token();
                 }
-                Ok(Stmt::Expr(expr))
+                Ok(Stmt::Expr { value: expr, span })
             }
         }
     }
@@ -515,7 +552,7 @@ impl Parser {
         }
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, String> {
+    fn parse_while(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         // cur is `while`
         self.expect_peek(&Token::LParen, "(")?;
         self.next_token();
@@ -526,10 +563,10 @@ impl Parser {
         if self.peek == Token::Semicolon {
             self.next_token();
         }
-        Ok(Stmt::While { cond, body })
+        Ok(Stmt::While { cond, body, span })
     }
 
-    fn parse_for(&mut self) -> Result<Stmt, String> {
+    fn parse_for(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         // cur is `for`
         self.expect_peek(&Token::LParen, "(")?;
         self.next_token();
@@ -550,10 +587,11 @@ impl Parser {
             name,
             iterable,
             body,
+            span,
         })
     }
 
-    fn parse_try(&mut self) -> Result<Stmt, String> {
+    fn parse_try(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         // cur is `try`
         self.expect_peek(&Token::LBrace, "{")?;
         let body = self.parse_block()?;
@@ -574,10 +612,11 @@ impl Parser {
             body,
             catch_name,
             catch_body,
+            span,
         })
     }
 
-    fn parse_import(&mut self) -> Result<Stmt, String> {
+    fn parse_import(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         // cur is `import`
         self.next_token();
         let path = match &self.cur {
@@ -587,7 +626,7 @@ impl Parser {
         if self.peek == Token::Semicolon {
             self.next_token();
         }
-        Ok(Stmt::Import(path))
+        Ok(Stmt::Import { path, span })
     }
 
     fn parse_string_literal(&self, s: String) -> Result<Expr, String> {
@@ -639,7 +678,7 @@ impl Parser {
         Ok(Expr::Interpolated(parts))
     }
 
-    fn parse_let(&mut self) -> Result<Stmt, String> {
+    fn parse_let(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         self.next_token();
         let name = match &self.cur {
             Token::Ident(n) => n.clone(),
@@ -654,7 +693,7 @@ impl Parser {
         if self.peek == Token::Semicolon {
             self.next_token();
         }
-        Ok(Stmt::Let { name, value })
+        Ok(Stmt::Let { name, value, span })
     }
 
     fn parse_expression(&mut self, precedence: Prec) -> Result<Expr, String> {
@@ -1138,13 +1177,24 @@ impl Interpreter {
         Ok(())
     }
 
+    fn annotate_span(&self, stmt: &Stmt, err: String) -> String {
+        if err.contains(" (line ") {
+            return err;
+        }
+        let (line, col) = stmt.span();
+        format!("{} (line {}:{})", err, line, col)
+    }
+
     pub fn eval_program(&mut self, program: &Program, env: &Env) -> Result<Object, String> {
         if let Some(limit) = self.timeout {
             self.deadline = Some(std::time::Instant::now() + limit);
         }
         let mut result = Object::Null;
         for stmt in &program.stmts {
-            result = self.eval_stmt(stmt, env)?;
+            result = match self.eval_stmt(stmt, env) {
+                Ok(value) => value,
+                Err(e) => return Err(self.annotate_span(stmt, e)),
+            };
             if let Object::Return(value) = result {
                 return Ok(*value);
             }
@@ -1158,7 +1208,10 @@ impl Interpreter {
     fn eval_block(&mut self, stmts: &[Stmt], env: &Env) -> Result<Object, String> {
         let mut result = Object::Null;
         for stmt in stmts {
-            result = self.eval_stmt(stmt, env)?;
+            result = match self.eval_stmt(stmt, env) {
+                Ok(value) => value,
+                Err(e) => return Err(self.annotate_span(stmt, e)),
+            };
             if matches!(result, Object::Return(_) | Object::Break | Object::Continue) {
                 return Ok(result);
             }
@@ -1169,14 +1222,16 @@ impl Interpreter {
     fn eval_stmt(&mut self, stmt: &Stmt, env: &Env) -> Result<Object, String> {
         self.spend()?;
         match stmt {
-            Stmt::Let { name, value } => {
+            Stmt::Let { name, value, .. } => {
                 let val = self.eval_expr(value, env)?;
                 env.set(name, val.clone());
                 Ok(val)
             }
-            Stmt::Return(expr) => Ok(Object::Return(Box::new(self.eval_expr(expr, env)?))),
-            Stmt::Expr(expr) => self.eval_expr(expr, env),
-            Stmt::Import(path) => {
+            Stmt::Return { value: expr, .. } => {
+                Ok(Object::Return(Box::new(self.eval_expr(expr, env)?)))
+            }
+            Stmt::Expr { value: expr, .. } => self.eval_expr(expr, env),
+            Stmt::Import { path, .. } => {
                 let canon = std::path::Path::new(path)
                     .canonicalize()
                     .map_err(|e| format!("import {}: {}", path, e))?;
@@ -1194,12 +1249,13 @@ impl Interpreter {
                 result?;
                 Ok(Object::Null)
             }
-            Stmt::Break => Ok(Object::Break),
-            Stmt::Continue => Ok(Object::Continue),
+            Stmt::Break { .. } => Ok(Object::Break),
+            Stmt::Continue { .. } => Ok(Object::Continue),
             Stmt::Try {
                 body,
                 catch_name,
                 catch_body,
+                ..
             } => match self.eval_block(body, env) {
                 Ok(value) => Ok(value),
                 Err(message) => {
@@ -1207,7 +1263,7 @@ impl Interpreter {
                     self.eval_block(catch_body, env)
                 }
             },
-            Stmt::While { cond, body } => {
+            Stmt::While { cond, body, .. } => {
                 loop {
                     self.spend()?;
                     let condition = self.eval_expr(cond, env)?;
@@ -1226,6 +1282,7 @@ impl Interpreter {
                 name,
                 iterable,
                 body,
+                ..
             } => {
                 let items = match self.eval_expr(iterable, env)? {
                     Object::Array(items) => items,

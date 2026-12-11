@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build workspace
+        run: cargo build --workspace
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Parser fuzz (seeded, 300 cases)
+        run: |
+          cargo build -q -p alloyscript-cli
+          python3 tools/fuzz_check.py
+      - name: Rosetta budgets (S0 daemon-only gate)
+        run: |
+          cargo build -q -p photon-daemon
+          python3 tools/measure.py --scenario s0 --seconds 3 --runs 1 --out /tmp/measure-s0-ci.json

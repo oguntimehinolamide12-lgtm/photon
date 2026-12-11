@@ -89,9 +89,10 @@ and wrong-type indexing are errors.
 
 ## Errors
 
-Parse errors carry `(line:col)` spans. Runtime errors are annotated
-with the innermost named call frame (`in fib(): division by zero`) but
-have no line spans yet — runtime spans are a post-v0 refinement. The
+Parse errors carry `(line:col)` spans. Runtime errors carry
+statement-level `(line:col)` spans (the failing statement's start) and
+are annotated with the innermost named call frame
+(`in fib(): division by zero (line 3:5)`). The
 interpreter never panics on user
 input (verified by a 300-case parser fuzz; see `tools/fuzz_check.py`).
 

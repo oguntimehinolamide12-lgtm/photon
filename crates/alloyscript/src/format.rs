@@ -40,16 +40,17 @@ fn format_block(stmts: &[Stmt], indent: usize) -> String {
 fn format_stmt(stmt: &Stmt, indent: usize) -> String {
     let p = pad(indent);
     match stmt {
-        Stmt::Let { name, value } => format!("{}let {} = {};", p, name, format_expr(value, indent)),
-        Stmt::Return(expr) => format!("{}return {};", p, format_expr(expr, indent)),
-        Stmt::Expr(expr) => format!("{}{};", p, format_expr(expr, indent)),
-        Stmt::Break => format!("{}break;", p),
-        Stmt::Continue => format!("{}continue;", p),
-        Stmt::Import(path) => format!("{}import {:?};", p, path),
+        Stmt::Let { name, value, .. } => format!("{}let {} = {};", p, name, format_expr(value, indent)),
+        Stmt::Return { value: expr, .. } => format!("{}return {};", p, format_expr(expr, indent)),
+        Stmt::Expr { value: expr, .. } => format!("{}{};", p, format_expr(expr, indent)),
+        Stmt::Break { .. } => format!("{}break;", p),
+        Stmt::Continue { .. } => format!("{}continue;", p),
+        Stmt::Import { path, .. } => format!("{}import {:?};", p, path),
         Stmt::Try {
             body,
             catch_name,
             catch_body,
+            ..
         } => format!(
             "{}try {} catch ({}) {}",
             p,
@@ -57,7 +58,7 @@ fn format_stmt(stmt: &Stmt, indent: usize) -> String {
             catch_name,
             format_block(catch_body, indent)
         ),
-        Stmt::While { cond, body } => format!(
+        Stmt::While { cond, body, .. } => format!(
             "{}while ({}) {}",
             p,
             format_expr(cond, indent),
@@ -67,6 +68,7 @@ fn format_stmt(stmt: &Stmt, indent: usize) -> String {
             name,
             iterable,
             body,
+            ..
         } => format!(
             "{}for ({} in {}) {}",
             p,

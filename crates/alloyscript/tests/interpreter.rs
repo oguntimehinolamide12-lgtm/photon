@@ -349,6 +349,17 @@ fn runtime_errors_carry_call_context() {
 }
 
 #[test]
+fn runtime_errors_carry_statement_spans() {
+    let err = eval_source("let a = 1;\nlet b = a / 0;\nb;").unwrap_err();
+    assert!(err.contains("(line 2:"), "unexpected error: {}", err);
+
+    // Span survives through a call frame: innermost statement line.
+    let err = eval_source("let boom = fn() {\n  1 / 0;\n};\nboom();").unwrap_err();
+    assert!(err.contains("in boom()"), "unexpected error: {}", err);
+    assert!(err.contains("(line 2:"), "unexpected error: {}", err);
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);

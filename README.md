@@ -8,6 +8,22 @@
 
 **AlloyScript** is our own programming language, named for Alloy. Bootstrap like every serious language (Rust from C++, Go from C): interpreter/compiler written in Rust first; AlloyScript immediately writes Photon **apps, plugins and workflows** (dogfooded through `/api/eval`); growing DSL → general-purpose; self-hosting the Photon core in AlloyScript is the explicit endgame, not day one.
 
+## Quickstart (test-drive it)
+
+```sh
+scripts/install.sh                 # builds release, installs photon + alloyscript to ~/.local/bin
+photon --version && photon doctor  # sanity: providers detected on PATH
+photon serve                       # prints the Photon Console URL (token included) — open it
+alloyscript run examples/loops.as  # the language, standalone
+photon new myapp                   # scaffold a new Photon app under apps/
+```
+
+Apps run inside the daemon: `POST /api/apps/<name>/run` executes the
+app's AlloyScript `main.as` with the `photon.*` host API, and
+`/apps/<name>/` serves its static UI. See `apps/hello` and
+`apps/testdrive` for working examples (testdrive's `real.as` drives a
+real OpenCode session — one model call).
+
 ## Layout
 
 ```
@@ -63,6 +79,7 @@ Budgets: daemon ≤60 MB PSS · store cache ≤20 MB · interpreter ≤30 MB · 
 - [x] S1 measurement (daemon + headless Chromium tree): **worst peak PSS 379 MB, PASS** (`docs/acceptance/measure-s1.json`)
 - [x] Hardening round: runtime errors carry innermost call context (`in fib(): ...`), daemon restart reaps orphan agent *processes* (pid persisted, pgid kill at startup — hard-kill proven in smoke), export/import endpoints (replace-all bundle roundtrip), HTTP body limit (1 MiB → 413) + read timeouts, multiline REPL, custom providers via `<data>/providers.toml` (any CLI becomes a provider), PTY interactive input endpoint, 30 s soak with **0 KB PSS growth**, S3 real-OpenCode tree measurement (**82.8 MB peak, done**, shared service excluded as vendor cost)
 - [x] S3 measurement (real OpenCode): worst tree peak PSS **82.8 MB, PASS** (`docs/acceptance/measure-s3.json`)
-- [ ] Remaining before app work resumes: Copilot/Claude/Codex live smokes (CLIs not installed on this box — adapters are fixture/headless-proven), runtime error line spans, actual crates.io publishes for remaining crates (needs registry token), Tauri shell spike (measurement-gated)
+- [x] Finish-line round: runtime **statement-level error spans** (`in fib(): division by zero (line 3:5)`), `photon`/`alloyscript --version`, `scripts/install.sh` (release binaries installed + verified on this machine), `scripts/publish.sh` (ordered, token-gated), CI workflow (test + fuzz + S0 budget), test-drive app (`apps/testdrive`, deterministic fake-provider workflow proven live through the installed binary; `real.as` variant for a real OpenCode run). SPEC updated to the full v0 surface (try/catch, pipe, ranges, stdlib, host API, deadline)
+- [ ] Remaining (blocked on user accounts/installs, or spike-gated): Copilot/Claude/Codex live smokes (CLIs not installed on this box — adapters are fixture/headless-proven), actual crates.io publishes (needs registry token), Tauri shell spike (measurement-gated; browser path stays)
 - [ ] Tauri shell over the same daemon/UI (spike-gated by the measurement contract)
 - [ ] AlloyScript growth: lists/records/modules/host capabilities (`photon.*`), then bytecode VM behind the same conformance corpus

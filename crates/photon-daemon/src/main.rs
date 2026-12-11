@@ -303,6 +303,13 @@ fn load_or_create_token(dir: &PathBuf) -> Result<String, String> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
+        Some("--version") | Some("version") => {
+            println!(
+                "photon {} (protocol v{})",
+                photon_core::FRAMEWORK_VERSION,
+                photon_core::PROTOCOL_VERSION
+            );
+        }
         Some("doctor") => doctor(),
         Some("new") => scaffold_app(args.get(2)),
         Some("eval") => {
@@ -383,30 +390,43 @@ fn scaffold_app(name: Option<&String>) {
 }
 
 fn doctor() {
+    // writeln! ignoring errors: piping to `head` must never panic.
+    let mut out = std::io::stdout().lock();
     let dir = data_dir();
-    println!("{} {}", photon_core::FRAMEWORK_NAME, photon_core::FRAMEWORK_VERSION);
-    println!("protocol: v{}", photon_core::PROTOCOL_VERSION);
-    println!("port: {} (PHOTON_PORT)", port());
-    println!("data dir: {}", dir.display());
+    let _ = writeln!(out, "{} {}", photon_core::FRAMEWORK_NAME, photon_core::FRAMEWORK_VERSION);
+    let _ = writeln!(out, "protocol: v{}", photon_core::PROTOCOL_VERSION);
+    let _ = writeln!(out, "port: {} (PHOTON_PORT)", port());
+    let _ = writeln!(out, "data dir: {}", dir.display());
     let db = dir.join("photon.db");
     if db.exists() {
         match Store::open(&db) {
             Ok(store) => match store.list_sessions() {
-                Ok(sessions) => println!("database: {} session(s) persisted", sessions.len()),
-                Err(e) => println!("database: error reading sessions: {}", e),
+                Ok(sessions) => {
+                    let _ = writeln!(out, "database: {} session(s) persisted", sessions.len());
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "database: error reading sessions: {}", e);
+                }
             },
-            Err(e) => println!("database: error opening: {}", e),
+            Err(e) => {
+                let _ = writeln!(out, "database: error opening: {}", e);
+            }
         }
     } else {
-        println!("database: not created yet (first serve creates it)");
+        let _ = writeln!(out, "database: not created yet (first serve creates it)");
     }
     match live_instance_pid(&dir) {
-        Some(pid) => println!("daemon: another instance is live (pid {})", pid),
-        None => println!("daemon: not running"),
+        Some(pid) => {
+            let _ = writeln!(out, "daemon: another instance is live (pid {})", pid);
+        }
+        None => {
+            let _ = writeln!(out, "daemon: not running");
+        }
     }
-    println!("providers:");
+    let _ = writeln!(out, "providers:");
     for p in photon_core::detect_all() {
-        println!(
+        let _ = writeln!(
+            out,
             "  {:<10} {:<18} {}",
             p.spec.id,
             p.spec.display_name,
