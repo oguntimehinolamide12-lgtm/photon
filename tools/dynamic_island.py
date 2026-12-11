@@ -64,9 +64,66 @@ def api_get(path, token):
 
 
 def ease_out_back(t):
-    c1 = 1.70158
+    # Gentler spring than the classic 1.70158: a whisper of overshoot,
+    # mostly smooth settle — the DI feel without the boing.
+    c1 = 1.15
     c3 = c1 + 1.0
     return 1 + c3 * (t - 1) ** 3 + c1 * (t - 1) ** 2
+
+
+class IslandBackground(Gtk.DrawingArea):
+    """Hand-drawn island shape: continuously morphing corner radius.
+
+    draw() fills a rounded rect (square top corners flush with the
+    panel, semicircular bottom in idle) plus a soft fake shadow.
+    The DynamicIsland animation updates `bottom_radius` every frame,
+    so the silhouette itself morphs instead of snapping classes.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.bottom_radius = 15.0
+        self.top_radius = 0.0
+        self.connect("draw", self._draw)
+
+    @staticmethod
+    def _rounded_path(cr, x, y, w, h, r_top, r_bottom):
+        import math as _math
+
+        cr.new_path()
+        cr.move_to(x + r_top, y)
+        cr.line_to(x + w - r_top, y)
+        if r_top > 0:
+            cr.arc(x + w - r_top, y + r_top, r_top, -_math.pi / 2, 0)
+        cr.line_to(x + w, y + h - r_bottom)
+        if r_bottom > 0:
+            cr.arc(x + w - r_bottom, y + h - r_bottom, r_bottom, 0, _math.pi / 2)
+        cr.line_to(x + r_bottom, y + h)
+        if r_bottom > 0:
+            cr.arc(x + r_bottom, y + h - r_bottom, r_bottom, _math.pi / 2, _math.pi)
+        cr.line_to(x, y + r_top)
+        if r_top > 0:
+            cr.arc(x + r_top, y + r_top, r_top, _math.pi, 3 * _math.pi / 2)
+        cr.close_path()
+
+    def _draw(self, _widget, cr):
+        alloc = self.get_allocation()
+        w, h = alloc.width, alloc.height
+        if w <= 2 or h <= 2:
+            return True
+        r_bottom = min(self.bottom_radius, h / 2, w / 2)
+        # soft shadow: offset, slightly larger, translucent
+        self._rounded_path(cr, 2, 5, w - 4, h - 6, self.top_radius, r_bottom)
+        cr.set_source_rgba(0, 0, 0, 0.35)
+        cr.fill()
+        # main body
+        self._rounded_path(cr, 1, 1, w - 2, h - 2, self.top_radius, r_bottom)
+        cr.set_source_rgba(*BG)
+        cr.fill_preserve()
+        cr.set_source_rgba(*TEAL[:3], 0.45)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        return True
 
 
 class MotionCanvas(Gtk.DrawingArea):
@@ -174,7 +231,6 @@ class DynamicIsland(Gtk.Window):
 
         # ── island card ──
         self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.card.get_style_context().add_class("island")
         self.card.set_margin_top(0)
         self.card.set_margin_bottom(0)
         self.card.set_margin_start(0)
@@ -253,9 +309,16 @@ class DynamicIsland(Gtk.Window):
             "alert": self.alert_box,
             "expanded": self.expanded_box,
         }
+        faces_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         for name, face in self.faces.items():
             face.set_visible(name == "idle")
-            self.card.pack_start(face, True, True, 0)
+            faces_box.pack_start(face, True, True, 0)
+        # Shape layer (drawn, morphing radius) under the content faces.
+        self.bg = IslandBackground()
+        overlay = Gtk.Overlay()
+        overlay.add(self.bg)
+        overlay.add_overlay(faces_box)
+        self.card.pack_start(overlay, True, True, 0)
         self.add(self.card)
 
         self.connect("button-press-event", self._on_click)
@@ -301,9 +364,10 @@ class DynamicIsland(Gtk.Window):
         self.state = target
         self._anim = {
             "t0": time.monotonic(),
-            "dur": 0.45,
+            "dur": 0.6,
             "from": (start_w, start_h),
             "to": (tw, th),
+            "from_r": self.bg.bottom_radius,
             "target": target,
             "switched": False,
         }
@@ -320,17 +384,27 @@ class DynamicIsland(Gtk.Window):
         h = int(round(fh + (th - fh) * eased))
         self.resize(max(w, 10), max(h, 10))
         self.move(int(self._screen_width() / 2 - w / 2), 32)
+        # Shape morph: bottom radius eases from semicircle to card radius.
+        target_r = {"idle": 15.0, "alert": 20.0, "expanded": 24.0}[anim["target"]]
+        self.bg.bottom_radius = anim.get("from_r", 15.0) + (
+            target_r - anim.get("from_r", 15.0)
+        ) * eased
+        self.bg.queue_draw()
         if p >= 0.45 and not anim["switched"]:
             anim["switched"] = True
             self._switch_face(anim["target"])
-            ctx = self.card.get_style_context()
-            if anim["target"] == "expanded":
-                ctx.add_class("expanded")
-            else:
-                ctx.remove_class("expanded")
+            self.faces[anim["target"]].set_opacity(0.0)
+        if anim["switched"]:
+            local = min(1.0, max(0.0, (p - 0.45) / 0.55))
+            self.faces[anim["target"]].set_opacity(local)
         if p >= 1.0:
             self.resize(tw, th)
             self.move(int(self._screen_width() / 2 - tw / 2), 32)
+            self.faces[anim["target"]].set_opacity(1.0)
+            self.bg.bottom_radius = {"idle": 15.0, "alert": 20.0, "expanded": 24.0}[
+                anim["target"]
+            ]
+            self.bg.queue_draw()
             self._anim = None
             return False
         return True
@@ -376,9 +450,28 @@ class DynamicIsland(Gtk.Window):
         self._collapse_source = GLib.timeout_add(300, self._maybe_collapse)
         return False
 
+    def _pointer_inside(self):
+        try:
+            pointer = Gdk.Display.get_default().get_device_manager().get_client_pointer()
+            _ok, x, y = pointer.get_position()
+            wx, wy = self.get_position()
+            alloc = self.get_allocation()
+            return wx <= x < wx + alloc.width and wy <= y < wy + alloc.height
+        except Exception:
+            return False
+
     def _maybe_collapse(self):
         self._collapse_source = None
-        if not self.hovered and self.state == "expanded":
+        # Window moves/resizes under a stationary pointer can fire
+        # spurious leave events mid-morph; trust the pointer itself.
+        if self._pointer_inside():
+            self.hovered = True
+            if self.state == "idle":
+                self.base_state = "expanded"
+                self._show("expanded")
+            return False
+        self.hovered = False
+        if self.state == "expanded":
             self.base_state = "idle"
             self._show("idle")
         return False
