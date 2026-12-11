@@ -82,6 +82,8 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div id="providers">loading…</div>
     <h2 style="margin-top:18px">Sessions</h2>
     <div id="sessions">loading…</div>
+    <h2 style="margin-top:18px">Apps</h2>
+    <div id="apps">loading…</div>
   </section>
   <section>
     <h2>New session</h2>
@@ -127,6 +129,19 @@ print(fib(10));</textarea>
   }
   var selected = null, lastEventId = 0;
   function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+  async function refreshApps() {
+    var apps = await (await api('/api/apps')).json();
+    document.getElementById('apps').innerHTML = apps.map(function (a) {
+      return '<div class="row"><span><a href="' + a.path + '/" target="_blank" style="color:#79c0ff">' + esc(a.name) + '</a> <span style="color:#7f8ba3">(' + esc(a.folder) + ')</span></span><button data-run="' + esc(a.folder) + '">run</button></div>';
+    }).join('') || '<div class="row">no apps yet — try: photon new myapp</div>';
+    document.querySelectorAll('[data-run]').forEach(function (el) {
+      el.onclick = async function () {
+        var res = await api('/api/apps/' + el.dataset.run + '/run', { method: 'POST' });
+        var data = await res.json();
+        document.getElementById('evalout').textContent = data.error ? ('error: ' + data.error) : ([].concat(data.output, ['= ' + data.result]).join('\n'));
+      };
+    });
+  }
   async function refreshProviders() {
     var status = await (await api('/api/status')).json();
     document.getElementById('providers').innerHTML = status.providers.map(function (p) {
@@ -209,8 +224,8 @@ print(fib(10));</textarea>
     var data = await res.json();
     document.getElementById('evalout').textContent = data.error ? ('error: ' + data.error) : ([].concat(data.output, ['= ' + data.result]).join('\n'));
   };
-  refreshProviders(); refreshSessions();
-  setInterval(function () { refreshSessions(); }, 1000);
+  refreshProviders(); refreshSessions(); refreshApps();
+  setInterval(function () { refreshSessions(); refreshApps(); }, 1000);
 })();
 </script>
 </body>
