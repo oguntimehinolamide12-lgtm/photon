@@ -914,7 +914,14 @@ fn serve_app_static(path: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
                 Some("svg") => "image/svg+xml",
                 _ => "application/octet-stream",
             };
-            (200, ct, String::from_utf8_lossy(&bytes).into_owned())
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if matches!(ct, "text/html; charset=utf-8") {
+                // Hosted apps get the loopback token injected so their
+                // API calls work without URL fragments (localhost dev
+                // tradeoff, documented in the app-hosting notes).
+                text = text.replace("__PHOTON_TOKEN__", &ctx.token);
+            }
+            (200, ct, text)
         }
         Err(_) => (404, "text/plain", "not found".to_string()),
     }

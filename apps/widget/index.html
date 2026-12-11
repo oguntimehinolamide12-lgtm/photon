@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Photon Widget</title>
+<style>
+  body { font-family: ui-monospace, monospace; background:#0b0e14; color:#d6deeb; padding:20px; margin:0; }
+  button { background:#1f6feb; color:#fff; border:0; border-radius:6px; padding:9px 16px; font:inherit; cursor:pointer; }
+  button:hover { background:#2b7fff; }
+  #status { color:#7f8ba3; font-size:12px; margin-top:10px; }
+  .row { display:flex; justify-content:space-between; padding:4px 0; border-bottom:1px solid #18202e; font-size:13px; }
+  .ok { color:#7ee787; } .dim { color:#7f8ba3; }
+</style></head>
+<body>
+<h1>Photon Widget</h1>
+<p>A live agent-status widget that floats <b>over your other apps</b> via Document
+Picture-in-Picture (Chromium). Pop it out, then go work in any other window —
+the widget stays on top, updating live.</p>
+<button id="toggle">Pop out widget</button>
+<div id="status">checking support…</div>
+<h3>Daemon</h3><div id="providers">…</div>
+<h3>Sessions</h3><div id="sessions">…</div>
+<script>
+var token = "__PHOTON_TOKEN__";
+var pip = null, timer = null;
+var supported = ('documentPictureInPicture' in window);
+document.getElementById('status').textContent = supported
+  ? 'Document Picture-in-Picture supported — this browser can float the widget.'
+  : 'Document Picture-in-Picture NOT supported in this browser (try Chromium/Chrome). The native Tauri shell will provide true OS overlays on all browsers.';
+function api(path) {
+  return fetch(path, { headers: { 'Authorization': 'Bearer ' + token } }).then(function (r) { return r.json(); });
+}
+function renderInto(doc) {
+  var p = doc.getElementById(doc === document ? 'providers' : 'w-providers');
+  var s = doc.getElementById(doc === document ? 'sessions' : 'w-sessions');
+  if (!p || !s) return;
+  api('/api/status').then(function (st) {
+    var found = st.providers.filter(function (x) { return x.found; }).length;
+    p.innerHTML = '<div class="row"><span>providers found</span><span class="ok">' + found + ' / ' + st.providers.length + '</span></div>';
+    return api('/api/sessions');
+  }).then(function (sessions) {
+    s.innerHTML = (sessions || []).map(function (x) {
+      return '<div class="row"><span>' + x.title + '</span><span class="dim">' + x.provider + ' · ' + x.state + '</span></div>';
+    }).join('') || '<div class="row"><span class="dim">no sessions yet</span></div>';
+  }).catch(function () {});
+}
+document.getElementById('toggle').onclick = async function () {
+  if (pip) { pip.close(); return; }
+  if (!supported) return;
+  try {
+    pip = await documentPictureInPicture.requestWindow({ width: 360, height: 250 });
+  } catch (e) {
+    document.getElementById('status').textContent = 'Pop-out failed here (' + e.message + ') — click in your desktop browser window, or use the Tauri shell when it lands.';
+    return;
+  }
+  var doc = pip.document;
+  doc.title = 'Photon Widget';
+  var style = doc.createElement('style');
+  style.textContent = 'body{font-family:ui-monospace,monospace;background:#0b0e14;color:#d6deeb;padding:12px;margin:0}h3{font-size:11px;letter-spacing:.1em;color:#7f8ba3;margin:10px 0 4px}.row{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #18202e;font-size:12px}.ok{color:#7ee787}.dim{color:#7f8ba3}';
+  doc.head.appendChild(style);
+  doc.body.innerHTML = '<h3 style="font-size:13px;letter-spacing:.1em;color:#7f8ba3;margin:0">PHOTON WIDGET</h3><h3>Providers</h3><div id="w-providers"></div><h3>Sessions</h3><div id="w-sessions"></div>';
+  document.getElementById('toggle').textContent = 'Close widget';
+  renderInto(doc);
+  timer = setInterval(function () { renderInto(doc); }, 1500);
+  pip.addEventListener('pagehide', function () {
+    pip = null; clearInterval(timer);
+    document.getElementById('toggle').textContent = 'Pop out widget';
+  });
+};
+renderInto(document);
+setInterval(function () { renderInto(document); }, 3000);
+</script>
+</body>
+</html>
