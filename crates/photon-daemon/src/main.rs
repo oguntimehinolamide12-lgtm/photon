@@ -84,6 +84,12 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div id="sessions">loading…</div>
     <h2 style="margin-top:18px">Apps</h2>
     <div id="apps">loading…</div>
+    <h2 style="margin-top:18px">Neon workflows</h2>
+    <div id="workflows">loading…</div>
+    <input id="wf-name" placeholder="workflow name">
+    <input id="wf-schedule" value="manual" placeholder="schedule: manual or every 60s">
+    <textarea id="wf-source" rows="3" placeholder="print(photon.sys.info())"></textarea>
+    <button id="wf-create">create workflow</button>
   </section>
   <section>
     <h2>New session</h2>
@@ -139,6 +145,19 @@ print(fib(10));</textarea>
         var res = await api('/api/apps/' + el.dataset.run + '/run', { method: 'POST' });
         var data = await res.json();
         document.getElementById('evalout').textContent = data.error ? ('error: ' + data.error) : ([].concat(data.output, ['= ' + data.result]).join('\n'));
+      };
+    });
+  }
+  async function refreshWorkflows() {
+    var workflows = await (await api('/api/workflows')).json();
+    document.getElementById('workflows').innerHTML = workflows.map(function (w) {
+      return '<div class="row"><span>' + esc(w.name) + ' <span style="color:#7f8ba3">(' + esc(w.schedule) + ')</span></span><button data-wfrun="' + esc(w.id) + '">run</button></div>';
+    }).join('') || '<div class="row">no workflows yet — create one below</div>';
+    document.querySelectorAll('[data-wfrun]').forEach(function (el) {
+      el.onclick = async function () {
+        var res = await api('/api/workflows/' + el.dataset.wfrun + '/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        var data = await res.json();
+        document.getElementById('evalout').textContent = data.error ? ('error: ' + data.error) : (data.output || data.status || '');
       };
     });
   }
@@ -224,8 +243,16 @@ print(fib(10));</textarea>
     var data = await res.json();
     document.getElementById('evalout').textContent = data.error ? ('error: ' + data.error) : ([].concat(data.output, ['= ' + data.result]).join('\n'));
   };
-  refreshProviders(); refreshSessions(); refreshApps();
-  setInterval(function () { refreshSessions(); refreshApps(); }, 1000);
+  document.getElementById('wf-create').onclick = async function () {
+    await api('/api/workflows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      name: document.getElementById('wf-name').value,
+      source: document.getElementById('wf-source').value,
+      schedule: document.getElementById('wf-schedule').value || 'manual'
+    })});
+    refreshWorkflows();
+  };
+  refreshProviders(); refreshSessions(); refreshApps(); refreshWorkflows();
+  setInterval(function () { refreshSessions(); refreshApps(); refreshWorkflows(); }, 1000);
 })();
 </script>
 </body>
@@ -238,6 +265,7 @@ struct Ctx {
     data_dir: PathBuf,
     apps_dir: PathBuf,
     custom_providers: Vec<photon_agent::AgentSpec>,
+    schedules: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 fn apps_dir() -> PathBuf {
@@ -549,7 +577,9 @@ fn serve() {
         custom_providers: load_custom_providers(&dir),
         data_dir: dir,
         apps_dir: apps_dir(),
+        schedules: Arc::new(Mutex::new(HashMap::new())),
     });
+    spawn_scheduler(Arc::clone(&ctx));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind photon daemon");
     println!(
         "{} {} (protocol v{}) listening on http://127.0.0.1:{} (token in data dir daemon.json)",
@@ -568,6 +598,45 @@ fn serve() {
             Err(_) => continue,
         }
     }
+}
+
+/// Decode a chunked transfer-encoded request body (cap 1 MiB).
+fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read chunk size: {}", e))?;
+        let size_str = line.trim().split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| format!("bad chunk size: {}", line.trim()))?;
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                let n = reader
+                    .read_line(&mut trailer)
+                    .map_err(|e| format!("read trailers: {}", e))?;
+                if n == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if buf.len() + size > 1_048_576 {
+            return Err("request body too large (max 1 MiB)".to_string());
+        }
+        let mut chunk = vec![0u8; size];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|e| format!("read chunk: {}", e))?;
+        buf.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| format!("read chunk terminator: {}", e))?;
+    }
+    Ok(buf)
 }
 
 fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
@@ -609,7 +678,25 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
             }
         }
     }
-    if content_length > 1_048_576 {
+    let body_text = if headers
+        .get("transfer-encoding")
+        .map(|v| v.to_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        match read_chunked(&mut reader) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                let payload = json!({ "error": e }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                return;
+            }
+        }
+    } else if content_length > 1_048_576 {
         let payload = json!({ "error": "request body too large (max 1 MiB)" }).to_string();
         let _ = write!(
             stream,
@@ -618,10 +705,11 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
             payload
         );
         return;
-    }
-    let mut body = vec![0u8; content_length];
-    let _ = reader.read_exact(&mut body);
-    let body_text = String::from_utf8_lossy(&body).into_owned();
+    } else {
+        let mut body = vec![0u8; content_length];
+        let _ = reader.read_exact(&mut body);
+        String::from_utf8_lossy(&body).into_owned()
+    };
 
     if method == "GET" && normalize(&path).ends_with("/events/stream") {
         handle_sse(stream, &ctx, &path, &query, &headers);
@@ -868,10 +956,59 @@ fn route(
                 ),
             }
         }
+        ("GET", Some("workflows")) if seg.len() == 3 => {
+            match ctx.store.list_workflows() {
+                Ok(w) => json(serde_json::to_value(w).unwrap()),
+                Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+            }
+        }
+        ("POST", Some("workflows")) if seg.len() == 3 => create_workflow_route(body, ctx),
+        ("GET", Some("workflows")) if seg.len() == 4 => match ctx.store.get_workflow(seg[3]) {
+            Ok(Some(w)) => (
+                200,
+                "application/json",
+                serde_json::to_string(&w).unwrap(),
+            ),
+            Ok(None) => (
+                404,
+                "application/json",
+                json!({ "error": "workflow not found" }).to_string(),
+            ),
+            Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+        },
+        ("DELETE", Some("workflows")) if seg.len() == 4 => delete_workflow_route(seg[3], ctx),
+        ("POST", Some("workflows")) if seg.len() == 5 && seg[4] == "run" => {
+            run_workflow_route(seg[3], body, ctx)
+        }
+        ("GET", Some("workflows")) if seg.len() == 5 && seg[4] == "runs" => {
+            let limit: usize = query_param(query, "limit")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20);
+            match ctx.store.list_runs(seg[3], limit) {
+                Ok(runs) => json(serde_json::to_value(runs).unwrap()),
+                Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+            }
+        }
+        ("POST", Some("hooks")) if seg.len() == 4 => match ctx.store.get_workflow(seg[3]) {
+            Ok(Some(wf)) => match run_workflow(ctx, &wf, body) {
+                Ok(row) => (
+                    200,
+                    "application/json",
+                    serde_json::to_string(&row).unwrap(),
+                ),
+                Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+            },
+            Ok(None) => (
+                404,
+                "application/json",
+                json!({ "error": "workflow not found" }).to_string(),
+            ),
+            Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+        },
         ("POST", Some("eval")) => {
             let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
             let source = value.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            match alloyscript::eval_source_with_host(source, make_host(Arc::clone(ctx))) {
+            match alloyscript::eval_source_with_host(source, make_host(Arc::clone(ctx), None)) {
                 Ok((result, output)) => {
                     json(json!({ "result": result.to_string(), "output": output }))
                 }
@@ -980,13 +1117,157 @@ fn run_app(name: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
             )
         }
     };
-    match alloyscript::eval_source_with_host(&source, make_host(Arc::clone(ctx))) {
+    match alloyscript::eval_source_with_host(&source, make_host(Arc::clone(ctx), None)) {
         Ok((result, output)) => (
             200,
             "application/json",
             json!({ "result": result, "output": output }).to_string(),
         ),
         Err(e) => (400, "application/json", json!({ "error": e }).to_string()),
+    }
+}
+
+/// Execute one Neon workflow run and record it. Synchronous in the
+/// caller (HTTP thread or scheduler thread); scripts are bounded by
+/// AlloyScript fuel/timeout and the host concurrency cap.
+fn run_workflow(
+    ctx: &Arc<Ctx>,
+    wf: &photon_store::Workflow,
+    payload: &str,
+) -> Result<photon_store::RunRow, String> {
+    let run_id = ctx.store.insert_run(&wf.id)?;
+    let payload_opt = if payload.is_empty() {
+        None
+    } else {
+        Some(payload.to_string())
+    };
+    match alloyscript::eval_source_with_host(
+        &wf.source,
+        make_host(Arc::clone(ctx), payload_opt),
+    ) {
+        Ok((result, output)) => {
+            let mut lines = output;
+            if result != "null" {
+                lines.push(format!("=> {}", result));
+            }
+            ctx.store.finish_run(run_id, "ok", &lines.join("\n"), "")?;
+        }
+        Err(e) => {
+            ctx.store.finish_run(run_id, "error", "", &e)?;
+        }
+    }
+    ctx.store
+        .list_runs(&wf.id, 5)?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .ok_or_else(|| "run vanished after finish".to_string())
+}
+
+fn parse_every_secs(schedule: &str) -> Option<u64> {
+    let rest = schedule.strip_prefix("every ")?;
+    let secs: u64 = rest.strip_suffix('s')?.parse().ok()?;
+    if secs == 0 {
+        None
+    } else {
+        Some(secs)
+    }
+}
+
+fn spawn_scheduler(ctx: Arc<Ctx>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let workflows = ctx.store.list_workflows().unwrap_or_default();
+        let now = std::time::Instant::now();
+        for wf in workflows.iter().filter(|w| w.enabled) {
+            let Some(secs) = parse_every_secs(&wf.schedule) else {
+                continue;
+            };
+            let due = {
+                let mut map = ctx.schedules.lock().unwrap();
+                let next = map
+                    .entry(wf.id.clone())
+                    .or_insert(now + std::time::Duration::from_secs(secs));
+                if now >= *next {
+                    *next = now + std::time::Duration::from_secs(secs);
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
+                let c = Arc::clone(&ctx);
+                let w = wf.clone();
+                std::thread::spawn(move || {
+                    let _ = run_workflow(&c, &w, "");
+                });
+            }
+        }
+    });
+}
+
+fn create_workflow_route(body: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let source = value.get("source").and_then(|v| v.as_str()).unwrap_or("");
+    let schedule = value
+        .get("schedule")
+        .and_then(|v| v.as_str())
+        .unwrap_or("manual");
+    if name.is_empty() || source.trim().is_empty() {
+        return (
+            400,
+            "application/json",
+            json!({ "error": "name and source are required" }).to_string(),
+        );
+    }
+    match ctx
+        .store
+        .create_workflow(name, source, schedule, schedule != "manual")
+    {
+        Ok(wf) => (
+            201,
+            "application/json",
+            serde_json::to_string(&wf).unwrap(),
+        ),
+        Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+    }
+}
+
+fn run_workflow_route(id: &str, body: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+    let wf = match ctx.store.get_workflow(id) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return (
+                404,
+                "application/json",
+                json!({ "error": "workflow not found" }).to_string(),
+            )
+        }
+        Err(e) => return (500, "application/json", json!({ "error": e }).to_string()),
+    };
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let payload = value
+        .get("payload")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match run_workflow(ctx, &wf, payload) {
+        Ok(row) => (
+            200,
+            "application/json",
+            serde_json::to_string(&row).unwrap(),
+        ),
+        Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+    }
+}
+
+fn delete_workflow_route(id: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+    match ctx.store.delete_workflow(id) {
+        Ok(deleted) => (
+            200,
+            "application/json",
+            json!({ "deleted": deleted }).to_string(),
+        ),
+        Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
     }
 }
 
@@ -1171,7 +1452,45 @@ fn spawn_prompt(
 /// The `photon.*` host surface exposed to AlloyScript programs.
 /// Capability-scoped by construction: scripts can only reach what is
 /// listed here, and only inside the workspace roots they are given.
-fn make_host(ctx: Arc<Ctx>) -> alloyscript::HostFn {
+fn sys_info() -> String {
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    format!(
+        "{} · {} · uptime {}s",
+        hostname,
+        std::env::consts::OS,
+        uptime
+    )
+}
+
+fn sys_exec(command: &str) -> String {
+    // `timeout 30` bounds every script-driven shell command.
+    let output = std::process::Command::new("timeout")
+        .args(["30", "sh", "-c", command])
+        .output()
+        .or_else(|_| std::process::Command::new("sh").args(["-c", command]).output());
+    match output {
+        Ok(out) => {
+            let mut text = String::new();
+            text.push_str(&String::from_utf8_lossy(&out.stdout));
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            let trimmed = text.trim_end().to_string();
+            match out.status.code() {
+                Some(0) | None => trimmed,
+                Some(code) => format!("{}\n[exit {}]", trimmed, code),
+            }
+        }
+        Err(e) => format!("exec failed: {}", e),
+    }
+}
+
+fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
     Box::new(move |name: &str, args: Vec<alloyscript::Object>| -> Result<alloyscript::Object, String> {
         use alloyscript::Object as O;
         match name {
@@ -1248,6 +1567,86 @@ fn make_host(ctx: Arc<Ctx>) -> alloyscript::HostFn {
                 }
                 _ => Err("photon.sleep(ms)".to_string()),
             },
+            "photon.sys.info" => Ok(O::Str(sys_info())),
+            "photon.sys.exec" => match args.as_slice() {
+                [O::Str(cmd)] => Ok(O::Str(sys_exec(cmd))),
+                _ => Err("photon.sys.exec(command)".to_string()),
+            },
+            "photon.fs.read" => match args.as_slice() {
+                [O::Str(path)] => std::fs::read_to_string(path)
+                    .map(O::Str)
+                    .map_err(|e| format!("read {}: {}", path, e)),
+                _ => Err("photon.fs.read(path)".to_string()),
+            },
+            "photon.fs.write" => match args.as_slice() {
+                [O::Str(path), O::Str(content)] => std::fs::write(path, content)
+                    .map(|_| O::Bool(true))
+                    .map_err(|e| format!("write {}: {}", path, e)),
+                _ => Err("photon.fs.write(path, content)".to_string()),
+            },
+            "photon.notify" => match args.as_slice() {
+                [O::Str(title), O::Str(msg)] => {
+                    match std::process::Command::new("notify-send")
+                        .args([title, msg])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        Ok(_) => Ok(O::Bool(true)),
+                        Err(e) => Err(format!("notify-send: {}", e)),
+                    }
+                }
+                _ => Err("photon.notify(title, message)".to_string()),
+            },
+            "photon.window.open_url" => match args.as_slice() {
+                [O::Str(url)] => {
+                    match std::process::Command::new("xdg-open")
+                        .arg(url)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        Ok(_) => Ok(O::Bool(true)),
+                        Err(e) => Err(format!("xdg-open: {}", e)),
+                    }
+                }
+                _ => Err("photon.window.open_url(url)".to_string()),
+            },
+            "photon.window.widget" => {
+                let root = ctx
+                    .data_dir
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let script = root.join("tools/widget_window.py");
+                match std::process::Command::new("python3")
+                    .args([script.as_os_str().to_owned(), "--root".into(), root.as_os_str().to_owned()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(_) => Ok(O::Bool(true)),
+                    Err(e) => Err(format!("spawn widget: {}", e)),
+                }
+            }
+            "photon.sessions.stop" => match args.as_slice() {
+                [O::Str(id)] => {
+                    if ctx.store.get_session(id)?.is_none() {
+                        return Err(format!("session not found: {}", id));
+                    }
+                    if let Some(handle) = ctx.handles.lock().unwrap().remove(id) {
+                        kill_process_group(handle.pid);
+                    }
+                    let _ = ctx.store.set_state(id, SessionState::Stopped);
+                    let _ = ctx.store.append_event(id, "system", "stopped by script");
+                    Ok(O::Bool(true))
+                }
+                _ => Err("photon.sessions.stop(id)".to_string()),
+            },
+            "photon.neon.payload" => Ok(match &payload {
+                Some(text) => O::Str(text.clone()),
+                None => O::Null,
+            }),
             other => Err(format!("unknown host function: {}", other)),
         }
     })

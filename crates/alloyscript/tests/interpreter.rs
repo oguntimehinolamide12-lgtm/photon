@@ -360,6 +360,33 @@ fn runtime_errors_carry_statement_spans() {
 }
 
 #[test]
+fn aliased_import_creates_module_namespace() {
+    let dir = std::env::temp_dir().join(format!("alloyscript-module-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("mathlib.as");
+    std::fs::write(&lib, "let base = 100; let double = fn(x) { x * 2 };\n").unwrap();
+
+    let source = format!("import \"{}\" as math; math.double(21);", lib.display());
+    eval_int(&source, 42);
+    let source = format!("import \"{}\" as math; math.base;", lib.display());
+    eval_int(&source, 100);
+
+    // Aliased imports do not leak bindings into the importer scope.
+    let source = format!("import \"{}\" as math; double(1);", lib.display());
+    let err = eval_source(&source).unwrap_err();
+    assert!(err.contains("identifier not found"), "unexpected: {}", err);
+
+    // Unknown module members are clean errors.
+    let source = format!("import \"{}\" as math; math.nope();", lib.display());
+    let err = eval_source(&source).unwrap_err();
+    assert!(err.contains("no member"), "unexpected: {}", err);
+
+    assert_eq!(eval_display(&format!("import \"{}\" as m; type(m);", lib.display())), "MODULE");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);

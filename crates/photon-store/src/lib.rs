@@ -32,6 +32,50 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
 ";
 
+const WORKFLOWS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS workflows (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    schedule TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    status TEXT NOT NULL,
+    output TEXT NOT NULL,
+    error TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_workflow ON runs(workflow_id, id);
+";
+
+static WORKFLOW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Workflow {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub schedule: String,
+    pub enabled: bool,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RunRow {
+    pub id: i64,
+    pub workflow_id: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub status: String,
+    pub output: String,
+    pub error: String,
+}
+
 pub use photon_protocol::EventRow;
 
 /// Full database snapshot for export/import (backup & restore).
@@ -77,19 +121,32 @@ impl Store {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| format!("user_version: {}", e))?;
-        if version == 0 {
+        let mut current = version;
+        if current == 0 {
             conn.execute_batch(SCHEMA_V1)
                 .map_err(|e| format!("schema v1: {}", e))?;
             conn.pragma_update(None, "user_version", 2)
                 .map_err(|e| format!("set user_version: {}", e))?;
-        } else if version == 1 {
+            current = 2;
+        }
+        if current == 1 {
             // v1 -> v2: sessions.pid for orphan-process cleanup.
             conn.execute("ALTER TABLE sessions ADD COLUMN pid INTEGER", [])
                 .map_err(|e| format!("migrate v1->v2: {}", e))?;
             conn.pragma_update(None, "user_version", 2)
                 .map_err(|e| format!("set user_version: {}", e))?;
-        } else if version != 2 {
-            return Err(format!("unsupported db schema version {}", version));
+            current = 2;
+        }
+        if current == 2 {
+            // v2 -> v3: Neon workflows + runs.
+            conn.execute_batch(WORKFLOWS_SCHEMA)
+                .map_err(|e| format!("migrate v2->v3: {}", e))?;
+            conn.pragma_update(None, "user_version", 3)
+                .map_err(|e| format!("set user_version: {}", e))?;
+            current = 3;
+        }
+        if current != 3 {
+            return Err(format!("unsupported db schema version {}", current));
         }
         Ok(Store {
             conn: Mutex::new(conn),
@@ -269,6 +326,142 @@ impl Store {
         Ok((bundle.sessions.len(), bundle.events.len()))
     }
 
+    pub fn create_workflow(
+        &self,
+        name: &str,
+        source: &str,
+        schedule: &str,
+        enabled: bool,
+    ) -> Result<Workflow, String> {
+        let n = WORKFLOW_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let workflow = Workflow {
+            id: format!("wf_{:x}_{}", now_ms, n),
+            name: name.to_string(),
+            source: source.to_string(),
+            schedule: schedule.to_string(),
+            enabled,
+            created_at: now_ms / 1000,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workflows (id, name, source, schedule, enabled, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                workflow.id,
+                workflow.name,
+                workflow.source,
+                workflow.schedule,
+                enabled as i64,
+                workflow.created_at as i64,
+            ],
+        )
+        .map_err(|e| format!("insert workflow: {}", e))?;
+        Ok(workflow)
+    }
+
+    pub fn list_workflows(&self) -> Result<Vec<Workflow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, source, schedule, enabled, created_at FROM workflows \
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| format!("prepare workflows: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Workflow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    source: r.get(2)?,
+                    schedule: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get::<_, i64>(5)? as u64,
+                })
+            })
+            .map_err(|e| format!("workflows query: {}", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("workflow row: {}", e))?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_workflow(&self, id: &str) -> Result<Option<Workflow>, String> {
+        Ok(self
+            .list_workflows()?
+            .into_iter()
+            .find(|w| w.id == id))
+    }
+
+    pub fn delete_workflow(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM runs WHERE workflow_id = ?1", params![id])
+            .map_err(|e| format!("delete runs: {}", e))?;
+        let changed = conn
+            .execute("DELETE FROM workflows WHERE id = ?1", params![id])
+            .map_err(|e| format!("delete workflow: {}", e))?;
+        Ok(changed > 0)
+    }
+
+    pub fn insert_run(&self, workflow_id: &str) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO runs (workflow_id, started_at, finished_at, status, output, error) \
+             VALUES (?1, ?2, NULL, 'running', '', '')",
+            params![workflow_id, now_secs() as i64],
+        )
+        .map_err(|e| format!("insert run: {}", e))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn finish_run(
+        &self,
+        run_id: i64,
+        status: &str,
+        output: &str,
+        error: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE runs SET finished_at = ?1, status = ?2, output = ?3, error = ?4 WHERE id = ?5",
+            params![now_secs() as i64, status, output, error, run_id],
+        )
+        .map_err(|e| format!("finish run: {}", e))?;
+        Ok(())
+    }
+
+    pub fn list_runs(&self, workflow_id: &str, limit: usize) -> Result<Vec<RunRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workflow_id, started_at, finished_at, status, output, error \
+                 FROM runs WHERE workflow_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare runs: {}", e))?;
+        let rows = stmt
+            .query_map(params![workflow_id, limit as i64], |r| {
+                Ok(RunRow {
+                    id: r.get(0)?,
+                    workflow_id: r.get(1)?,
+                    started_at: r.get::<_, i64>(2)? as u64,
+                    finished_at: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    status: r.get(4)?,
+                    output: r.get(5)?,
+                    error: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("runs query: {}", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("run row: {}", e))?);
+        }
+        Ok(out)
+    }
+
     pub fn clear_worktree(&self, id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
         let changed = conn
@@ -375,6 +568,22 @@ mod tests {
             assert_eq!(restored.pid, Some(4242));
             assert_eq!(restored.title, "persist me");
             assert_eq!(store2.events_since(&session.id, 0, 10).unwrap().len(), 2);
+
+            // Neon workflow + run records.
+            let wf = store2
+                .create_workflow("morning", "print(1);", "every 60s", true)
+                .unwrap();
+            assert!(wf.id.starts_with("wf_"));
+            let run_id = store2.insert_run(&wf.id).unwrap();
+            store2.finish_run(run_id, "ok", "1", "").unwrap();
+            let runs = store2.list_runs(&wf.id, 10).unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].status, "ok");
+            assert!(runs[0].finished_at.is_some());
+            assert_eq!(store2.list_workflows().unwrap().len(), 1);
+            assert!(store2.delete_workflow(&wf.id).unwrap());
+            assert!(store2.list_workflows().unwrap().is_empty());
+            assert!(store2.list_runs(&wf.id, 10).unwrap().is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

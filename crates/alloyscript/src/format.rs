@@ -45,7 +45,10 @@ fn format_stmt(stmt: &Stmt, indent: usize) -> String {
         Stmt::Expr { value: expr, .. } => format!("{}{};", p, format_expr(expr, indent)),
         Stmt::Break { .. } => format!("{}break;", p),
         Stmt::Continue { .. } => format!("{}continue;", p),
-        Stmt::Import { path, .. } => format!("{}import {:?};", p, path),
+        Stmt::Import { path, alias, .. } => match alias {
+            Some(a) => format!("{}import {:?} as {};", p, path, a),
+            None => format!("{}import {:?};", p, path),
+        },
         Stmt::Try {
             body,
             catch_name,

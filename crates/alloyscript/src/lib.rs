@@ -387,6 +387,7 @@ pub enum Stmt {
     },
     Import {
         path: String,
+        alias: Option<String>,
         span: (usize, usize),
     },
     Try {
@@ -623,10 +624,24 @@ impl Parser {
             Token::Str(s) => s.clone(),
             other => return Err(format!("expected string path after import, got {:?}", other)),
         };
+        let mut alias = None;
+        if matches!(&self.peek, Token::Ident(n) if n == "as") {
+            self.next_token(); // cur = `as`
+            self.next_token(); // cur = alias
+            match &self.cur {
+                Token::Ident(n) => alias = Some(n.clone()),
+                other => {
+                    return Err(format!(
+                        "expected module alias after `as`, got {:?}",
+                        other
+                    ))
+                }
+            }
+        }
         if self.peek == Token::Semicolon {
             self.next_token();
         }
-        Ok(Stmt::Import { path, span })
+        Ok(Stmt::Import { path, alias, span })
     }
 
     fn parse_string_literal(&self, s: String) -> Result<Expr, String> {
@@ -979,6 +994,7 @@ pub enum Object {
     Break,
     Continue,
     Namespace(String),
+    Module(std::collections::BTreeMap<String, Object>),
     Builtin(String),
 }
 
@@ -997,6 +1013,10 @@ impl fmt::Display for Object {
             Object::Break => write!(f, "break"),
             Object::Continue => write!(f, "continue"),
             Object::Namespace(name) => write!(f, "<namespace {}>", name),
+            Object::Module(entries) => {
+                let keys: Vec<&String> = entries.keys().collect();
+                write!(f, "<module [{}]>", keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "))
+            }
             Object::Function { .. } => write!(f, "<fn>"),
             Object::Builtin(name) => write!(f, "<builtin {}>", name),
         }
@@ -1068,6 +1088,11 @@ impl Env {
             Some(outer) => outer.assign(name, value),
             None => false,
         }
+    }
+
+    /// This scope's OWN bindings only (for module exports).
+    pub fn own_bindings(&self) -> std::collections::BTreeMap<String, Object> {
+        self.inner.borrow().store.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     /// Sorted (name, rendered value) pairs visible from this scope,
@@ -1231,7 +1256,7 @@ impl Interpreter {
                 Ok(Object::Return(Box::new(self.eval_expr(expr, env)?)))
             }
             Stmt::Expr { value: expr, .. } => self.eval_expr(expr, env),
-            Stmt::Import { path, .. } => {
+            Stmt::Import { path, alias, .. } => {
                 let canon = std::path::Path::new(path)
                     .canonicalize()
                     .map_err(|e| format!("import {}: {}", path, e))?;
@@ -1244,9 +1269,22 @@ impl Interpreter {
                     .parse_program()
                     .map_err(|e| format!("{} (in imported file {})", e, path))?;
                 self.import_stack.push(canon);
-                let result = self.eval_program(&program, env);
+                let (result, exports) = match alias {
+                    Some(_) => {
+                        // Aliased import: evaluate in a child scope and
+                        // bind only its own top-level names as a module.
+                        let module_env = Env::enclosed(env.clone());
+                        let r = self.eval_program(&program, &module_env);
+                        let exported = module_env.own_bindings();
+                        (r, Some(exported))
+                    }
+                    None => (self.eval_program(&program, env), None),
+                };
                 self.import_stack.pop();
                 result?;
+                if let (Some(alias_name), Some(exports)) = (alias, exports) {
+                    env.set(alias_name, Object::Module(exports));
+                }
                 Ok(Object::Null)
             }
             Stmt::Break { .. } => Ok(Object::Break),
@@ -1429,6 +1467,10 @@ impl Interpreter {
                     Object::Builtin(path) if path.contains('.') => {
                         Ok(Object::Builtin(format!("{}.{}", path, name)))
                     }
+                    Object::Module(entries) => entries
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("module has no member '{}'", name)),
                     other => Err(format!(
                         "member access only works on namespaces, got {}",
                         type_name(&other)
@@ -1744,6 +1786,7 @@ fn type_name(obj: &Object) -> &'static str {
         Object::Break => "BREAK",
         Object::Continue => "CONTINUE",
         Object::Namespace(_) => "NAMESPACE",
+        Object::Module(_) => "MODULE",
         Object::Array(_) => "ARRAY",
         Object::Builtin(_) => "BUILTIN",
     }
