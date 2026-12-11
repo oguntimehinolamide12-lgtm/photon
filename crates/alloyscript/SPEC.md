@@ -89,9 +89,10 @@ and wrong-type indexing are errors.
 
 ## Errors
 
-Parse errors carry `(line:col)` spans. Runtime errors (type errors,
-undeclared identifiers, arity, limits) are message-only in v0 — runtime
-spans are a post-v0 refinement. The interpreter never panics on user
+Parse errors carry `(line:col)` spans. Runtime errors are annotated
+with the innermost named call frame (`in fib(): division by zero`) but
+have no line spans yet — runtime spans are a post-v0 refinement. The
+interpreter never panics on user
 input (verified by a 300-case parser fuzz; see `tools/fuzz_check.py`).
 
 ## Host API (injected by the Photon daemon)

@@ -492,6 +492,11 @@ fn serve() {
     if let Ok(sessions) = store.list_sessions() {
         for session in &sessions {
             if matches!(session.state, SessionState::Running | SessionState::Blocked) {
+                if let Some(pid) = session.pid {
+                    if pid > 0 {
+                        kill_process_group(pid as u32);
+                    }
+                }
                 let next = photon_core::transition(session.state, photon_core::SessionEvent::Restarted);
                 let _ = store.set_state(&session.id, next);
                 let _ = store.append_event(
@@ -531,6 +536,7 @@ fn serve() {
 }
 
 fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -568,6 +574,16 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
             }
         }
     }
+    if content_length > 1_048_576 {
+        let payload = json!({ "error": "request body too large (max 1 MiB)" }).to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        return;
+    }
     let mut body = vec![0u8; content_length];
     let _ = reader.read_exact(&mut body);
     let body_text = String::from_utf8_lossy(&body).into_owned();
@@ -597,6 +613,7 @@ fn http_reason(code: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "OK",
@@ -797,6 +814,23 @@ fn route(
             match ctx.store.events_since(seg[3], after, 500) {
                 Ok(events) => json(serde_json::to_value(events).unwrap()),
                 Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+            }
+        }
+        ("GET", Some("export")) => match ctx.store.export_all() {
+            Ok(bundle) => json(serde_json::to_value(bundle).unwrap()),
+            Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+        },
+        ("POST", Some("import")) => {
+            match serde_json::from_str::<photon_store::Bundle>(body) {
+                Ok(bundle) => match ctx.store.import_bundle(&bundle) {
+                    Ok((sc, ec)) => json(json!({ "sessions": sc, "events": ec })),
+                    Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+                },
+                Err(e) => (
+                    400,
+                    "application/json",
+                    json!({ "error": format!("invalid bundle: {}", e) }).to_string(),
+                ),
             }
         }
         ("POST", Some("eval")) => {
@@ -1053,6 +1087,7 @@ fn spawn_prompt(
         SessionHandle { pid, input },
     );
     let _ = ctx.store.set_state(&session_id, SessionState::Running);
+    let _ = ctx.store.set_pid(&session_id, pid as i64);
     let _ = ctx.store.append_event(&session_id, "prompt", text);
 
     let store2 = Arc::clone(&ctx.store);

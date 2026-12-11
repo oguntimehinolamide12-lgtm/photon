@@ -338,6 +338,17 @@ fn wall_clock_deadline_bounds_loops() {
 }
 
 #[test]
+fn runtime_errors_carry_call_context() {
+    let err = eval_source("let boom = fn() { 1 / 0; }; boom();").unwrap_err();
+    assert!(err.contains("in boom()"), "unexpected error: {}", err);
+    assert!(err.contains("division by zero"), "unexpected: {}", err);
+    // Deep recursion annotates once (innermost frame), not per level.
+    let err = eval_source("let f = fn(x) { if (x <= 0) { 1 / 0; } else { f(x - 1) } }; f(5);")
+        .unwrap_err();
+    assert_eq!(err.matches("in f()").count(), 1, "error: {}", err);
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);

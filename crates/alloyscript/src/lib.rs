@@ -1390,12 +1390,25 @@ impl Interpreter {
                 }
             }
             Expr::Call { function, args } => {
+                let frame_name = match &**function {
+                    Expr::Ident(name) => name.clone(),
+                    _ => "<fn>".to_string(),
+                };
                 let func = self.eval_expr(function, env)?;
                 let mut evaluated = Vec::with_capacity(args.len());
                 for arg in args {
                     evaluated.push(self.eval_expr(arg, env)?);
                 }
-                self.apply_function(func, evaluated, env)
+                let result = self.apply_function(func, evaluated, env);
+                // Innermost named frame annotates the error once:
+                // "in fib(): division by zero" instead of a bare message.
+                result.map_err(|e| {
+                    if frame_name == "<fn>" || e.starts_with("in ") {
+                        e
+                    } else {
+                        format!("in {}(): {}", frame_name, e)
+                    }
+                })
             }
         }
     }

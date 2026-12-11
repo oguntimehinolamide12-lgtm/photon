@@ -83,6 +83,8 @@ pub struct Session {
     pub worktree_path: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub pid: Option<i64>,
 }
 
 /// One persisted transcript/system event belonging to a session.

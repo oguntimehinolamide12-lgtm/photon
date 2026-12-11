@@ -98,25 +98,66 @@ fn read_file(path: &str) -> String {
     })
 }
 
+/// Net open-brace depth, ignoring braces inside strings and // comments.
+fn brace_depth(source: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+        } else if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            in_comment = true;
+        } else if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    depth
+}
+
 fn repl() {
-    println!("AlloyScript REPL — persistent environment. Ctrl-C to exit.");
+    println!("AlloyScript REPL — persistent environment, multiline blocks supported. Ctrl-C to exit.");
     let env = Env::new();
     let mut interpreter = Interpreter::new();
     let mut shown = 0usize;
     let stdin = std::io::stdin();
+    let mut buffer = String::new();
     loop {
-        print!("> ");
+        print!("{}", if buffer.is_empty() { "> " } else { "... " });
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let line = line.trim();
-        if line.is_empty() {
+        buffer.push_str(&line);
+        if brace_depth(&buffer) > 0 {
             continue;
         }
-        match run_source(&mut interpreter, line, &env) {
+        let source = std::mem::take(&mut buffer);
+        if source.trim().is_empty() {
+            continue;
+        }
+        match run_source(&mut interpreter, &source, &env) {
             Ok(result) => {
                 drain_output(&mut interpreter, &mut shown);
                 if result.to_string() != "null" {

@@ -158,6 +158,7 @@ impl SessionStore {
             created_at: now_ms / 1000,
             worktree_path: None,
             branch: None,
+            pid: None,
         };
         self.sessions.push(session.clone());
         session
