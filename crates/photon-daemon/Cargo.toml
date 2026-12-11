@@ -1,0 +1,19 @@
+[package]
+name = "photon-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Photon daemon: thick Rust server hosting Alloy and driving coding-agent CLIs."
+
+[[bin]]
+name = "photon"
+path = "src/main.rs"
+
+[dependencies]
+photon-core = { version = "0.1.0", path = "../photon-core" }
+photon-store = { version = "0.1.0", path = "../photon-store" }
+photon-agent = { version = "0.1.0", path = "../photon-agent" }
+alloyscript = { version = "0.1.0", path = "../alloyscript" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"

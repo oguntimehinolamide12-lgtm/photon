@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1152 320" role="img" aria-label="Photon — AlloyScript engine">
+  <title>Photon</title>
+  <defs>
+    <linearGradient id="strandA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="strandB" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <radialGradient id="core" cx="35%" cy="35%" r="80%">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.45" stop-color="#7dd3fc"/>
+      <stop offset="1" stop-color="#2563eb"/>
+    </radialGradient>
+  </defs>
+  <g transform="translate(16 16) scale(0.5625)">
+    <ellipse cx="256" cy="256" rx="185" ry="92" fill="none" stroke="url(#strandA)" stroke-width="30" transform="rotate(-28 256 256)"/>
+    <ellipse cx="256" cy="256" rx="185" ry="92" fill="none" stroke="url(#strandB)" stroke-width="30" opacity="0.92" transform="rotate(28 256 256)"/>
+    <circle cx="419" cy="169" r="17" fill="#2dd4bf" stroke="#0b0e14" stroke-width="5"/>
+    <circle cx="93" cy="343" r="14" fill="#a78bfa" stroke="#0b0e14" stroke-width="5"/>
+    <circle cx="256" cy="256" r="36" fill="url(#core)" stroke="#0b0e14" stroke-width="6"/>
+  </g>
+  <text x="336" y="158" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="92" font-weight="700" letter-spacing="14" fill="#e6edf3">PHOTON</text>
+  <text x="340" y="212" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="26" letter-spacing="9" fill="#2dd4bf">ALLOYSCRIPT · BRAID ENGINE</text>
+</svg>

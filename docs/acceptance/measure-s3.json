@@ -1,0 +1,21 @@
+{
+  "scenario": "S3",
+  "description": "daemon + one real OpenCode headless session, daemon tree sampled (shared opencode service excluded, vendor cost)",
+  "seconds_per_run": 90.0,
+  "runs": [
+    {
+      "daemon_peak_pss_kb": 5086,
+      "tree_peak_pss_kb": 84731,
+      "samples": 32,
+      "elapsed_s": 31.0,
+      "final_state": "done",
+      "cpu_pct_of_one_core_daemon": 0.032,
+      "note": "shared opencode background service (pre-existing, not a daemon descendant) excluded; vendor cost"
+    }
+  ],
+  "worst_tree_peak_pss_mb": 82.75,
+  "gate_tree_pss_mb": 600,
+  "pass": true,
+  "timestamp": 1796998097,
+  "binary": "/home/ola/Documents/Default Project/photon/target/debug/photon"
+}

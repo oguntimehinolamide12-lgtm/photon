@@ -1,0 +1,9 @@
+[package]
+name = "alloyscript"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "AlloyScript — a small, safe programming language with a zero-dependency Rust interpreter."
+
+[dependencies]
+# Intentionally zero-dependency: the language core must stay portable.

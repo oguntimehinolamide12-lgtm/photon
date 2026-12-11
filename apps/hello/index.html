@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>hello — Photon app</title></head>
+<body style="font-family:monospace;background:#0b0e14;color:#d6deeb;padding:24px">
+<h1>hello</h1>
+<p>Reference Photon app: static UI served by the daemon, logic in <code>main.as</code> (AlloyScript).</p>
+<pre id="out">loading…</pre>
+<script>
+fetch('/api/health').then(function (r) { return r.json(); }).then(function (d) {
+  document.getElementById('out').textContent = JSON.stringify(d, null, 2);
+}).catch(function (e) { document.getElementById('out').textContent = String(e); });
+</script>
+</body>
+</html>

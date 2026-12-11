@@ -1,0 +1,13 @@
+[package]
+name = "alloyscript-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Command-line runner, checker, and REPL for the AlloyScript language."
+
+[[bin]]
+name = "alloyscript"
+path = "src/main.rs"
+
+[dependencies]
+alloyscript = { version = "0.1.0", path = "../alloyscript" }

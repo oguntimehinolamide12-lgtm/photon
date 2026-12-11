@@ -1,0 +1,14 @@
+[package]
+name = "photon-agent"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Photon agent execution: headless, ACP, and PTY drivers for coding-agent CLIs."
+
+[dependencies]
+photon-core = { version = "0.1.0", path = "../photon-core" }
+serde_json = "1"
+portable-pty = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

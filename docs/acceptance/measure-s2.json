@@ -1,0 +1,26 @@
+{
+  "scenario": "S2",
+  "description": "daemon + one blocked FakeAgent session alive, whole process tree sampled (debug build)",
+  "seconds_per_run": 4.0,
+  "runs": [
+    {
+      "daemon_peak_pss_kb": 3845,
+      "tree_peak_pss_kb": 8183,
+      "tree_median_pss_kb": 8183,
+      "samples": 14,
+      "cpu_pct_of_one_core_daemon": 0.0
+    },
+    {
+      "daemon_peak_pss_kb": 3833,
+      "tree_peak_pss_kb": 8171,
+      "tree_median_pss_kb": 8171,
+      "samples": 14,
+      "cpu_pct_of_one_core_daemon": 0.0
+    }
+  ],
+  "worst_tree_peak_pss_mb": 7.99,
+  "gate_tree_pss_mb": 600,
+  "pass": true,
+  "timestamp": 1796993126,
+  "binary": "/home/ola/Documents/Default Project/photon/target/debug/photon"
+}

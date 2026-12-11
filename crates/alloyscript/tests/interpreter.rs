@@ -1,0 +1,353 @@
+use alloyscript::eval_source;
+
+fn eval_display(source: &str) -> String {
+    let (result, _) = eval_source(source).unwrap_or_else(|e| panic!("eval error for {:?}: {}", source, e));
+    result.to_string()
+}
+
+fn eval_int(source: &str, expected: i64) {
+    assert_eq!(eval_display(source), expected.to_string(), "source: {}", source);
+}
+
+#[test]
+fn arithmetic_and_precedence() {
+    eval_int("5 + 5 * 2;", 15);
+    eval_int("(5 + 5) * 2;", 20);
+    eval_int("50 / 2 * 2 + 10 - 5;", 55);
+    eval_int("5 * 2 + 10;", 20);
+    eval_int("10 % 3;", 1);
+    eval_int("-5;", -5);
+}
+
+#[test]
+fn let_bindings() {
+    eval_int("let a = 5; a;", 5);
+    eval_int("let a = 5; let b = a * 2; b;", 10);
+    eval_int("let a = 5; let b = a; let c = a + b + 5; c;", 15);
+}
+
+#[test]
+fn conditionals() {
+    eval_int("if (true) { 10 };", 10);
+    eval_int("if (false) { 10 } else { 20 };", 20);
+    eval_int("if (1 < 2) { 10 } else { 20 };", 10);
+    eval_int("if (1 > 2) { 10 } else { 20 };", 20);
+    assert_eq!(eval_display("if (1 > 2) { 10 };"), "null");
+}
+
+#[test]
+fn booleans() {
+    assert_eq!(eval_display("1 < 2;"), "true");
+    assert_eq!(eval_display("1 > 2;"), "false");
+    assert_eq!(eval_display("1 == 1;"), "true");
+    assert_eq!(eval_display("1 != 1;"), "false");
+    assert_eq!(eval_display("!true;"), "false");
+    assert_eq!(eval_display("!(1 < 2);"), "false");
+}
+
+#[test]
+fn functions_and_closures() {
+    eval_int("let identity = fn(x) { x; }; identity(5);", 5);
+    eval_int("let add = fn(x, y) { x + y; }; add(5, 5);", 10);
+    eval_int("let add = fn(x, y) { x + y; }; add(5 + 5, 5 + 5);", 20);
+    eval_int("let x = 10; let addx = fn(y) { x + y; }; addx(5);", 15);
+    eval_int("fn(x) { x; }(5);", 5);
+}
+
+#[test]
+fn recursion_fibonacci() {
+    eval_int(
+        "let fib = fn(x) { if (x < 2) { x } else { fib(x - 1) + fib(x - 2) } }; fib(10);",
+        55,
+    );
+}
+
+#[test]
+fn strings_and_builtins() {
+    assert_eq!(eval_display("\"hello\" + \" \" + \"world\";"), "hello world");
+    eval_int("len(\"alloyscript\");", 11);
+    assert_eq!(eval_display("type(42);"), "INTEGER");
+    assert_eq!(eval_display("type(\"x\");"), "STRING");
+}
+
+#[test]
+fn print_is_captured() {
+    let (_, output) = eval_source("print(\"hello photon\"); print(40 + 2);").unwrap();
+    assert_eq!(output, vec!["hello photon".to_string(), "42".to_string()]);
+}
+
+#[test]
+fn return_early_exits_program() {
+    eval_int("return 10; 9;", 10);
+    eval_int("9; return 2 * 5; 9;", 10);
+}
+
+#[test]
+fn arrays_and_indexing() {
+    eval_int("[1, 2 * 2, 3][1];", 4);
+    eval_int("len([1, 2, 3]);", 3);
+    eval_int("let a = [10, 20, 30]; a[0] + a[2];", 40);
+    eval_int("[[1, 2], [3, 4]][1][0];", 3);
+    assert_eq!(eval_display("\"alloyscript\"[0];"), "a");
+    assert_eq!(eval_display("type([1, 2]);"), "ARRAY");
+
+    let err = eval_source("[1, 2][5];").unwrap_err();
+    assert!(err.contains("out of bounds"), "unexpected error: {}", err);
+}
+
+#[test]
+fn runaway_recursion_is_contained() {
+    let err = eval_source("let f = fn(x) { f(x + 1) }; f(0);").unwrap_err();
+    assert!(
+        err.contains("recursion limit"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn assignment_and_loops() {
+    eval_int("let x = 5; x = x + 1; x;", 6);
+    eval_int("let i = 0; let sum = 0; while (i < 5) { sum = sum + i; i = i + 1; }; sum;", 10);
+    eval_int("let total = 0; for (x in [1, 2, 3, 4]) { total = total + x; }; total;", 10);
+    assert_eq!(
+        eval_display("let s = \"\"; for (c in \"abc\") { s = s + c; }; s;"),
+        "abc"
+    );
+    // Assignment inside a function mutates the captured outer binding.
+    eval_int(
+        "let n = 0; let inc = fn() { n = n + 1; }; inc(); inc(); n;",
+        2,
+    );
+}
+
+#[test]
+fn assignment_to_undeclared_is_an_error() {
+    let err = eval_source("nope = 5;").unwrap_err();
+    assert!(err.contains("undeclared"), "unexpected error: {}", err);
+}
+
+#[test]
+fn fuel_limit_errors_instead_of_hanging() {
+    use alloyscript::{Env, Interpreter, Lexer, Parser};
+    let program = Parser::new(Lexer::new("let i = 0; while (true) { i = i + 1; }"))
+        .parse_program()
+        .unwrap();
+    let mut interp = Interpreter::with_limits(2_000, 256);
+    let err = interp.eval_program(&program, &Env::new()).unwrap_err();
+    assert!(err.contains("fuel"), "unexpected error: {}", err);
+}
+
+#[test]
+fn string_escapes() {
+    assert_eq!(eval_display("\"a\\n\\tb\";"), "a\n\tb");
+    assert_eq!(eval_display("\"quote: \\\"hi\\\"\";"), "quote: \"hi\"");
+    assert_eq!(eval_display("\"back\\\\slash\";"), "back\\slash");
+    assert_eq!(eval_display("\"unknown escape \\q\";"), "unknown escape q");
+}
+
+#[test]
+fn deep_nesting_does_not_overflow() {
+    let source = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
+    eval_int(&source, 1);
+    let source = format!("let x = [{}]; x[0];", "1, ".repeat(200) + "1");
+    eval_int(&source, 1);
+}
+
+#[test]
+fn host_namespace_calls_delegate_to_host() {
+    use alloyscript::{eval_source_with_host, Object};
+    let host = |name: &str, args: Vec<Object>| -> Result<Object, String> {
+        match name {
+            "photon.echo" => Ok(args.into_iter().next().unwrap_or(Object::Null)),
+            "photon.answer" => Ok(Object::Int(42)),
+            other => Err(format!("unknown host fn {}", other)),
+        }
+    };
+    let (result, _) = eval_source_with_host("photon.echo(\"hi\");", host).unwrap();
+    assert_eq!(result, "hi");
+
+    let host2 = |_name: &str, _args: Vec<Object>| -> Result<Object, String> {
+        Ok(Object::Int(42))
+    };
+    let (result, _) = eval_source_with_host("photon.answer();", host2).unwrap();
+    assert_eq!(result, "42");
+
+    // Nested namespaces chain: photon.sessions.create(...)
+    let host3 = |name: &str, _args: Vec<Object>| -> Result<Object, String> {
+        match name {
+            "photon.sessions.create" => Ok(Object::Str("ses_test_1".to_string())),
+            other => Err(format!("unknown host fn {}", other)),
+        }
+    };
+    let (result, _) =
+        eval_source_with_host("photon.sessions.create(\"fake\", \"/tmp\");", host3).unwrap();
+    assert_eq!(result, "ses_test_1");
+}
+
+#[test]
+fn core_photon_builtins_work_without_host() {
+    let (result, output) = eval_source("photon.log(\"hello\");").unwrap();
+    assert_eq!(result, "null");
+    assert_eq!(output, vec!["[photon] hello".to_string()]);
+
+    let (result, _) = eval_source("photon.time();").unwrap();
+    let secs: i64 = result.parse().unwrap();
+    assert!(secs > 1_000_000_000, "expected unix seconds, got {}", secs);
+
+    let err = eval_source("photon.providers();").unwrap_err();
+    assert!(err.contains("unavailable"), "unexpected error: {}", err);
+
+    let err = eval_source("let x = 5; x.foo;").unwrap_err();
+    assert!(err.contains("member access"), "unexpected error: {}", err);
+}
+
+#[test]
+fn logic_operators_short_circuit() {
+    assert_eq!(eval_display("true && true;"), "true");
+    assert_eq!(eval_display("true && false;"), "false");
+    assert_eq!(eval_display("false || true;"), "true");
+    // Right side must not run when the outcome is already decided.
+    eval_int("let x = 0; let inc = fn() { x = x + 1; true }; false && inc(); x;", 0);
+    eval_int("let x = 0; let inc = fn() { x = x + 1; true }; true || inc(); x;", 0);
+    eval_int("let x = 0; let inc = fn() { x = x + 1; true }; false || inc(); x;", 1);
+}
+
+#[test]
+fn break_and_continue() {
+    eval_int("let i = 0; while (true) { i = i + 1; if (i >= 3) { break; } }; i;", 3);
+    eval_int(
+        "let s = 0; for (x in [1, 2, 3, 4]) { if (x == 2) { continue; }; s = s + x; }; s;",
+        8,
+    );
+    let err = eval_source("break;").unwrap_err();
+    assert!(err.contains("outside loop"), "unexpected error: {}", err);
+}
+
+#[test]
+fn string_interpolation_and_escapes_expand() {
+    assert_eq!(eval_display("let n = \"photon\"; \"hi ${n}!\";"), "hi photon!");
+    assert_eq!(eval_display("\"sum=${1 + 2}\";"), "sum=3");
+    assert_eq!(eval_display("\"lit \\${not code}\";"), "lit ${not code}");
+}
+
+#[test]
+fn stdlib_strings_and_math() {
+    assert_eq!(eval_display("upper(\"aBc\");"), "ABC");
+    assert_eq!(eval_display("lower(\"AbC\");"), "abc");
+    assert_eq!(eval_display("trim(\"  x  \");"), "x");
+    assert_eq!(eval_display("contains(\"alloyscript\", \"script\");"), "true");
+    assert_eq!(eval_display("replace(\"a-b-a\", \"a\", \"x\");"), "x-b-x");
+    assert_eq!(eval_display("join(split(\"a,b,c\", \",\"), \"-\");"), "a-b-c");
+    eval_int("abs(-7);", 7);
+    eval_int("min(3, 9);", 3);
+    eval_int("max(3, 9);", 9);
+    eval_int("len(split(\"a,b\", \",\"));", 2);
+}
+
+#[test]
+fn parse_errors_carry_line_numbers() {
+    let err = eval_source("let a = 5;\nlet = 3;").unwrap_err();
+    assert!(err.contains("line 2"), "unexpected error: {}", err);
+}
+
+#[test]
+fn import_shares_environment_and_detects_cycles() {
+    let dir = std::env::temp_dir().join(format!("alloyscript-import-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.as");
+    std::fs::write(&lib, "let greeting = \" imported\"; let double = fn(x) { x * 2 };\n").unwrap();
+    let source = format!("import \"{}\"; greeting;", lib.display());
+    assert_eq!(eval_display(&source), " imported");
+
+    let a = dir.join("a.as");
+    let b = dir.join("b.as");
+    std::fs::write(&a, format!("import \"{}\";\n", b.display())).unwrap();
+    std::fs::write(&b, format!("import \"{}\";\n", a.display())).unwrap();
+    let err = eval_source(&format!("import \"{}\";", a.display())).unwrap_err();
+    assert!(err.contains("cycle"), "unexpected error: {}", err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn formatter_is_idempotent_and_preserves_semantics() {
+    use alloyscript::{format::format_program, Lexer, Parser};
+    let source = "let fib=fn(x){if(x<2){x}else{fib(x-1)+fib(x-2)}};let r=fib(10);r;";
+    let program = Parser::new(Lexer::new(source)).parse_program().unwrap();
+    let once = format_program(&program);
+    let reparsed = Parser::new(Lexer::new(&once)).parse_program().unwrap();
+    let twice = format_program(&reparsed);
+    assert_eq!(once, twice, "formatter not idempotent:\n{}", once);
+    let (result, _) = eval_source(&once).unwrap();
+    assert_eq!(result, "55");
+}
+
+#[test]
+fn try_catch_recovers_errors() {
+    assert_eq!(
+        eval_display("let msg = \"no\"; try { msg = 1 / 0; } catch (e) { msg = e; }; msg;")
+            .contains("division by zero")
+            .then(|| "caught".to_string())
+            .unwrap_or_default(),
+        "caught"
+    );
+    eval_int("try { 1 / 0; } catch (e) { 7 };", 7);
+    // Return inside try still returns from the function.
+    eval_int("let f = fn() { try { return 3; } catch (e) { 9 } }; f();", 3);
+}
+
+#[test]
+fn pipe_operator_chains_calls() {
+    eval_int("3 |> abs;", 3);
+    eval_int("\"a,b,c\" |> split(\",\") |> len();", 3);
+    eval_int("let double = fn(x) { x * 2 }; 21 |> double;", 42);
+    assert_eq!(eval_display("\" x \" |> trim() |> upper();"), "X");
+}
+
+#[test]
+fn ranges_build_arrays() {
+    assert_eq!(eval_display("(1..4);"), "[1, 2, 3]");
+    assert_eq!(eval_display("(1..=3);"), "[1, 2, 3]");
+    eval_int("len(5..5);", 0);
+    eval_int("let s = 0; for (i in 1..=4) { s = s + i; }; s;", 10);
+    let err = eval_source("[0..999999];").unwrap_err();
+    assert!(err.contains("too large"), "unexpected error: {}", err);
+}
+
+#[test]
+fn assert_and_locals_builtins() {
+    assert_eq!(eval_display("assert(1 < 2);"), "null");
+    let err = eval_source("assert(false, \"nope\");").unwrap_err();
+    assert!(err.contains("assertion failed: nope"), "unexpected: {}", err);
+
+    let shown = eval_display("let alpha = 1; let beta = \"two\"; locals();");
+    assert!(shown.contains("alpha=1"), "locals: {}", shown);
+    assert!(shown.contains("beta=two"), "locals: {}", shown);
+}
+
+#[test]
+fn wall_clock_deadline_bounds_loops() {
+    use alloyscript::{Env, Interpreter, Lexer, Parser};
+    let program = Parser::new(Lexer::new("let i = 0; while (true) { i = i + 1; }"))
+        .parse_program()
+        .unwrap();
+    let mut interp = Interpreter::with_limits(100_000_000, 256).with_timeout(0);
+    let err = interp.eval_program(&program, &Env::new()).unwrap_err();
+    assert!(err.contains("time limit"), "unexpected error: {}", err);
+}
+
+#[test]
+fn errors_are_reported() {
+    let err = eval_source("foobar;").unwrap_err();
+    assert!(err.contains("foobar"), "unexpected error: {}", err);
+
+    let err = eval_source("5 + true;").unwrap_err();
+    assert!(err.contains("type mismatch"), "unexpected error: {}", err);
+
+    let err = eval_source("1 / 0;").unwrap_err();
+    assert!(err.contains("division by zero"), "unexpected error: {}", err);
+
+    let err = eval_source("let = 5;").unwrap_err();
+    assert!(!err.is_empty());
+}

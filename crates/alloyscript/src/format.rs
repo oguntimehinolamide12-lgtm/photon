@@ -1,0 +1,186 @@
+//! Canonical AlloyScript formatter (`alloyscript fmt`).
+//!
+//! Conservative by design: formatting never changes semantics.
+//! Sub-expressions are parenthesized where precedence could otherwise
+//! re-associate; blocks indent by four spaces. Idempotent:
+//! `format(format(parse(x))) == format(parse(x))`.
+
+use crate::{Expr, Program, Stmt};
+
+pub fn format_program(program: &Program) -> String {
+    if program.stmts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for stmt in &program.stmts {
+        out.push_str(&format_stmt(stmt, 0));
+        out.push('\n');
+    }
+    out
+}
+
+fn pad(indent: usize) -> String {
+    "    ".repeat(indent)
+}
+
+fn format_block(stmts: &[Stmt], indent: usize) -> String {
+    if stmts.is_empty() {
+        return "{}".to_string();
+    }
+    let mut out = String::from("{\n");
+    for stmt in stmts {
+        out.push_str(&format_stmt(stmt, indent + 1));
+        out.push('\n');
+    }
+    out.push_str(&pad(indent));
+    out.push('}');
+    out
+}
+
+fn format_stmt(stmt: &Stmt, indent: usize) -> String {
+    let p = pad(indent);
+    match stmt {
+        Stmt::Let { name, value } => format!("{}let {} = {};", p, name, format_expr(value, indent)),
+        Stmt::Return(expr) => format!("{}return {};", p, format_expr(expr, indent)),
+        Stmt::Expr(expr) => format!("{}{};", p, format_expr(expr, indent)),
+        Stmt::Break => format!("{}break;", p),
+        Stmt::Continue => format!("{}continue;", p),
+        Stmt::Import(path) => format!("{}import {:?};", p, path),
+        Stmt::Try {
+            body,
+            catch_name,
+            catch_body,
+        } => format!(
+            "{}try {} catch ({}) {}",
+            p,
+            format_block(body, indent),
+            catch_name,
+            format_block(catch_body, indent)
+        ),
+        Stmt::While { cond, body } => format!(
+            "{}while ({}) {}",
+            p,
+            format_expr(cond, indent),
+            format_block(body, indent)
+        ),
+        Stmt::For {
+            name,
+            iterable,
+            body,
+        } => format!(
+            "{}for ({} in {}) {}",
+            p,
+            name,
+            format_expr(iterable, indent),
+            format_block(body, indent)
+        ),
+    }
+}
+
+fn format_operand(expr: &Expr, indent: usize) -> String {
+    match expr {
+        Expr::Infix(..) | Expr::Assign { .. } => format!("({})", format_expr(expr, indent)),
+        other => format_expr(other, indent),
+    }
+}
+
+fn escape_literal(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn quote_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    escape_literal(text, &mut out);
+    out.push('"');
+    out
+}
+
+fn format_expr(expr: &Expr, indent: usize) -> String {
+    match expr {
+        Expr::Int(v) => v.to_string(),
+        Expr::Str(s) => quote_string(s),
+        Expr::Bool(v) => v.to_string(),
+        Expr::Ident(name) => name.clone(),
+        Expr::Prefix(op, right) => format!("{}{}", op, format_operand(right, indent)),
+        Expr::Infix(left, op, right) => format!(
+            "{} {} {}",
+            format_operand(left, indent),
+            op,
+            format_operand(right, indent)
+        ),
+        Expr::Assign { name, value } => format!("{} = {}", name, format_expr(value, indent)),
+        Expr::Range {
+            start,
+            end,
+            inclusive,
+        } => format!(
+            "{}{}{}",
+            format_expr(start, indent),
+            if *inclusive { "..=" } else { ".." },
+            format_expr(end, indent)
+        ),
+        Expr::Interpolated(parts) => {
+            let mut out = String::from("\"");
+            for part in parts {
+                match part {
+                    Expr::Str(lit) => escape_literal(lit, &mut out),
+                    other => {
+                        out.push_str("${");
+                        out.push_str(&format_expr(other, indent));
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('"');
+            out
+        }
+        Expr::If {
+            cond,
+            consequence,
+            alternative,
+        } => {
+            let mut out = format!(
+                "if ({}) {}",
+                format_expr(cond, indent),
+                format_block(consequence, indent)
+            );
+            if let Some(alt) = alternative {
+                out.push_str(" else ");
+                out.push_str(&format_block(alt, indent));
+            }
+            out
+        }
+        Expr::Fn { params, body } => format!(
+            "fn({}) {}",
+            params.join(", "),
+            format_block(body, indent)
+        ),
+        Expr::Call { function, args } => {
+            let rendered: Vec<String> = args.iter().map(|a| format_expr(a, indent)).collect();
+            format!("{}({})", format_expr(function, indent), rendered.join(", "))
+        }
+        Expr::Array(elements) => {
+            let rendered: Vec<String> =
+                elements.iter().map(|e| format_expr(e, indent)).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        Expr::Index { left, index } => format!(
+            "{}[{}]",
+            format_expr(left, indent),
+            format_expr(index, indent)
+        ),
+        Expr::Member { object, name } => {
+            format!("{}.{}", format_expr(object, indent), name)
+        }
+    }
+}

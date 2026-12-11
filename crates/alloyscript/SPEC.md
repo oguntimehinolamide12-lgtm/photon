@@ -1,0 +1,120 @@
+# AlloyScript v0 Specification (frozen)
+
+AlloyScript is a small, dynamically-typed scripting language with a
+zero-dependency Rust interpreter. This document freezes v0 semantics;
+anything not listed here is an error, not a feature.
+
+## Values
+
+- Integers (`i64`): `42`, `-7` (prefix minus)
+- Strings: `"text"` with escapes `\n \t \r \\ \"` and `\${` for a literal
+  `${`; unknown escapes yield the escaped character literally.
+  Interpolation `"hi ${name}!"` evaluates embedded expressions (brace
+  depth tracked). Unterminated strings run to EOF.
+- Booleans: `true`, `false`
+- Arrays: `[1, 2, 3]`, heterogeneous, indexed from 0
+- Functions: first-class closures with lexical scoping
+- `null`: result of `if` without else on a false condition, `print`, loops
+
+## Statements & expressions
+
+- `let name = expr;` — declare (rebinding with `let` in the same scope
+  shadows the previous value)
+- `name = expr;` — assign to an existing binding in this or an enclosing
+  scope; assigning an undeclared name is an error
+- `return expr;` — exit the enclosing function/program early
+- `if (cond) { ... } else { ... }` — expression; truthiness: only
+  `false` and `null` are falsy
+- `while (cond) { ... }` — statement
+- `for (name in iterable) { ... }` — statement; iterable is an array
+  (elements) or string (characters); the loop variable is (re)bound per
+  iteration in the current environment
+- `break;` / `continue;` — loop control; outside a loop (or crossing a
+  function boundary) they are errors
+- `try { ... } catch (e) { ... }` — statement; runtime errors in the try
+  block bind `e` (the error message string) in the current environment
+  and run the catch block. `return`/`break`/`continue` propagate normally
+- `import "path.as";` — statement; parses and evaluates the file in the
+  current environment (shared globals, no namespace isolation). Import
+  cycles and missing files are errors. Paths resolve against the host
+  process working directory
+- Operators by precedence (low→high): assignment, pipe `|>` (below),
+  `||`, `&&`, `== !=`, `< > <= >=`, `+ -`, `* / %`, ranges `..`/`..=`,
+  prefix `! -`, call/index/member. `&&`/`||` short-circuit and return
+  booleans. `+` concatenates strings, `==`/`!=` work on integers,
+  booleans, strings. Division/modulo by zero is an error
+- Pipe: `value |> f(a)` ≡ `f(value, a)`, `value |> f` ≡ `f(value)`;
+  chains left-to-right at the lowest precedence above assignment
+- Ranges: `1..4` → `[1, 2, 3]`, `1..=3` → `[1, 2, 3]` (ascending only;
+  descending ranges are empty; >100001 elements is an error)
+- Comments: `//` to end of line. Semicolons after statements optional
+  where unambiguous.
+
+## Functions
+
+`let add = fn(x, y) { x + y; };` — closures capture their defining
+environment by reference; recursion works because the function name is
+bound in that same environment. Wrong arity is an error. Calls of
+non-functions are errors.
+
+## Builtins
+
+- `print(value, ...)` — appends each argument's display form to the
+  host-visible output list; returns `null`
+- `len(string|array)` → integer
+- `type(value)` → `"INTEGER" | "BOOLEAN" | "STRING" | "ARRAY" | "FUNCTION" | "BUILTIN" | "NAMESPACE" | "NULL" | "RETURN_VALUE" | "BREAK" | "CONTINUE"`
+- `assert(cond[, message])` — `null` when true; error otherwise
+- `locals()` → sorted array of `"name=value"` strings visible in scope
+- Strings: `upper(s)`, `lower(s)`, `trim(s)`, `contains(s, sub)`,
+  `replace(s, from, to)`, `split(s, sep)` → array (empty sep splits
+  into characters), `join(array, sep)` → string (display form of items)
+- Math: `abs(int)`, `min(int, int)`, `max(int, int)`
+
+## Indexing
+
+`array[int]` and `string[int]` (single-character string). Out-of-bounds
+and wrong-type indexing are errors.
+
+## Resource limits (always enforced)
+
+- **Fuel**: default 1,000,000 steps per evaluation; every statement and
+  expression node spends 1. Exhaustion is an error, never a hang.
+- **Call depth**: default 256 nested function calls. Exceeding it is an
+  error, never a stack overflow (evaluation runs on a big-stack worker
+  thread; see `eval_source`).
+- **Wall clock**: `eval_source` additionally enforces a 30 s deadline,
+  checked every 1024 steps; expiry is an error, never a hang. Library
+  users can set their own via `Interpreter::with_timeout(secs)`; the
+  clock resets per `eval_program` run.
+
+## Errors
+
+Parse errors carry `(line:col)` spans. Runtime errors (type errors,
+undeclared identifiers, arity, limits) are message-only in v0 — runtime
+spans are a post-v0 refinement. The interpreter never panics on user
+input (verified by a 300-case parser fuzz; see `tools/fuzz_check.py`).
+
+## Host API (injected by the Photon daemon)
+
+Member access on namespaces (`photon.sessions.create(...)`) resolves to
+host functions. Outside a daemon none are available (clean error).
+Core-provided anywhere: `photon.log(...)` (tagged host output),
+`photon.time()` (unix seconds). Daemon-provided:
+
+- `photon.providers()` → array of provider id strings
+- `photon.sessions.list()` → array of `"id|provider|state"` strings
+- `photon.sessions.create(provider, cwd)` → new session id string
+- `photon.sessions.prompt(id, text)` → `true` once the turn is running
+- `photon.sessions.state(id)` → state string
+- `photon.sessions.events(id)` → array of `"kind: content"` strings
+- `photon.sleep(ms)` → sleeps, clamped to 0–5000 ms
+
+Scripts are untrusted input: host calls are capability-scoped to the
+list above, concurrency-capped by the daemon, and always subject to
+fuel limits.
+
+## Explicitly out of scope for v0
+
+Floats, objects/records, modules/imports, string interpolation,
+classes, coroutines/async, `break`/`continue`, logical `&&`/`||`
+(use nested `if`), edit-distance sugar of any kind.

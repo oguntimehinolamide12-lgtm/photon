@@ -1,0 +1,12 @@
+[package]
+name = "photon-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Photon persistence: SQLite WAL store for sessions and event transcripts."
+
+[dependencies]
+photon-core = { version = "0.1.0", path = "../photon-core" }
+photon-protocol = { version = "0.1.0", path = "../photon-protocol" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }

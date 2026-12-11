@@ -1,0 +1,30 @@
+{
+  "scenario": "S0",
+  "description": "daemon only, cold start, idle sampling window (debug build unless --bin says otherwise)",
+  "seconds_per_run": 3.0,
+  "runs": [
+    {
+      "peak_pss_kb": 2906,
+      "median_pss_kb": 2906,
+      "samples": 12,
+      "cpu_pct_of_one_core": 0.0
+    },
+    {
+      "peak_pss_kb": 2930,
+      "median_pss_kb": 2930,
+      "samples": 12,
+      "cpu_pct_of_one_core": 0.0
+    },
+    {
+      "peak_pss_kb": 2946,
+      "median_pss_kb": 2946,
+      "samples": 12,
+      "cpu_pct_of_one_core": 0.0
+    }
+  ],
+  "worst_peak_pss_mb": 2.88,
+  "gate_daemon_pss_mb": 60,
+  "pass": true,
+  "timestamp": 1796996117,
+  "binary": "target/release/photon"
+}
