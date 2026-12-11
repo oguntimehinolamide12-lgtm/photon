@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Harness — Kyoudai Lite</title>
+<style>
+  body { font-family: ui-monospace, monospace; background:#0b0e14; color:#d6deeb; padding:20px; margin:0; }
+  button { background:#1f6feb; color:#fff; border:0; border-radius:6px; padding:9px 16px; font:inherit; cursor:pointer; }
+  button:hover { background:#2b7fff; }
+  pre { background:#11161f; border:1px solid #1c2433; border-radius:8px; padding:12px; white-space:pre-wrap; }
+  code { color:#79c0ff; }
+</style></head>
+<body>
+<h1>Harness <span style="color:#7f8ba3">(Kyoudai Lite)</span></h1>
+<p>Provider chain + circuit breakers, token budget, judge with repair
+rounds, loop detection, and a hash-chained ledger — running as an
+AlloyScript app on Photon. Edit <code>TASK</code>/<code>PROVIDER</code>
+in <code>main.as</code> to aim it at real work.</p>
+<button id="run">Run harness</button>
+<pre id="out">output appears here</pre>
+<script>
+var token = "__PHOTON_TOKEN__";
+document.getElementById('run').onclick = async function () {
+  var out = document.getElementById('out');
+  out.textContent = 'running…';
+  try {
+    var res = await fetch('/api/apps/harness/run', { method: 'POST', headers: { 'Authorization': 'Bearer ' + token } });
+    var data = await res.json();
+    out.textContent = data.error ? ('error: ' + data.error) : ([].concat(data.output, ['= ' + data.result]).join('\n'));
+  } catch (e) { out.textContent = 'error: ' + e; }
+};
+</script>
+</body>
+</html>

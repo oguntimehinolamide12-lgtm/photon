@@ -341,6 +341,11 @@ pub enum Expr {
         name: String,
         value: Box<Expr>,
     },
+    IndexAssign {
+        target: Box<Expr>,
+        index: Box<Expr>,
+        value: Box<Expr>,
+    },
     Interpolated(Vec<Expr>),
     Range {
         start: Box<Expr>,
@@ -813,16 +818,20 @@ impl Parser {
             });
         }
         if self.peek == Token::Assign {
-            let name = match left {
-                Expr::Ident(n) => n,
-                _ => return Err("assignment target must be an identifier".to_string()),
-            };
             self.next_token(); // cur = '='
             self.next_token(); // cur = value start
             let value = self.parse_expression(Prec::Lowest)?;
-            return Ok(Expr::Assign {
-                name,
-                value: Box::new(value),
+            return Ok(match left {
+                Expr::Ident(name) => Expr::Assign {
+                    name,
+                    value: Box::new(value),
+                },
+                Expr::Index { left: target, index } => Expr::IndexAssign {
+                    target,
+                    index,
+                    value: Box::new(value),
+                },
+                _ => return Err("assignment target must be an identifier or index".to_string()),
             });
         }
         if self.peek == Token::LBracket {
@@ -1358,7 +1367,8 @@ impl Interpreter {
             Expr::Ident(name) => match env.get(name) {
                 Some(v) => Ok(v),
                 None => match name.as_str() {
-                    "print" | "len" | "type" | "assert" | "locals" | "upper" | "lower" | "trim" | "split"
+                    "print" | "len" | "type" | "assert" | "locals" | "str" | "code_at"
+                    | "index_of" | "upper" | "lower" | "trim" | "split"
                     | "join" | "contains" | "replace" | "abs" | "min" | "max" => {
                         Ok(Object::Builtin(name.clone()))
                     }
@@ -1457,6 +1467,44 @@ impl Interpreter {
                     out.push_str(&self.eval_expr(part, env)?.to_string());
                 }
                 Ok(Object::Str(out))
+            }
+            Expr::IndexAssign {
+                target,
+                index,
+                value,
+            } => {
+                let name = match &**target {
+                    Expr::Ident(n) => n.clone(),
+                    _ => return Err("index assignment target must be a variable".to_string()),
+                };
+                let mut items = match env.get(&name) {
+                    Some(Object::Array(items)) => items,
+                    Some(_) => return Err("index assignment expects an ARRAY variable".to_string()),
+                    None => return Err(format!("identifier not found: {}", name)),
+                };
+                let idx = match self.eval_expr(index, env)? {
+                    Object::Int(i) => i,
+                    other => {
+                        return Err(format!(
+                            "index assignment expects INTEGER index, got {}",
+                            type_name(&other)
+                        ))
+                    }
+                };
+                if idx < 0 || idx as usize >= items.len() {
+                    return Err(format!(
+                        "index assignment out of bounds: {} (len {})",
+                        idx,
+                        items.len()
+                    ));
+                }
+                let val = self.eval_expr(value, env)?;
+                items[idx as usize] = val.clone();
+                if env.assign(&name, Object::Array(items)) {
+                    Ok(val)
+                } else {
+                    Err(format!("assignment to undeclared identifier: {}", name))
+                }
             }
             Expr::Member { object, name } => {
                 let obj = self.eval_expr(object, env)?;
@@ -1562,6 +1610,14 @@ impl Interpreter {
     fn eval_infix(&mut self, op: &str, left: Object, right: Object) -> Result<Object, String> {
         match (left.clone(), right.clone()) {
             (Object::Int(l), Object::Int(r)) => self.eval_int_infix(op, l, r),
+            (Object::Array(l), Object::Array(r)) => match op {
+                "+" => {
+                    let mut out = l;
+                    out.extend(r);
+                    Ok(Object::Array(out))
+                }
+                _ => Err(format!("unknown operator: ARRAY {} ARRAY", op)),
+            },
             (Object::Str(l), Object::Str(r)) => match op {
                 "+" => Ok(Object::Str(format!("{}{}", l, r))),
                 "==" => Ok(Object::Bool(l == r)),
@@ -1699,6 +1755,32 @@ impl Interpreter {
                 }
                 [Object::Bool(false), ..] => Err("assertion failed".to_string()),
                 _ => Err("assert expects (BOOLEAN[, STRING])".to_string()),
+            },
+            "str" => match args.as_slice() {
+                [value] => Ok(Object::Str(value.to_string())),
+                _ => Err("str expects a single argument".to_string()),
+            },
+            "code_at" => match args.as_slice() {
+                [Object::Str(s), Object::Int(i)] => {
+                    let chars: Vec<char> = s.chars().collect();
+                    if *i < 0 || *i as usize >= chars.len() {
+                        Err(format!("code_at out of bounds: {} (len {})", i, chars.len()))
+                    } else {
+                        Ok(Object::Int(chars[*i as usize] as i64))
+                    }
+                }
+                _ => Err("code_at expects (STRING, INTEGER)".to_string()),
+            },
+            "index_of" => match args.as_slice() {
+                [Object::Str(s), Object::Str(sub)] => {
+                    let found = if sub.is_empty() {
+                        0
+                    } else {
+                        s.find(sub.as_str()).map(|byte| s[..byte].chars().count() as i64).unwrap_or(-1)
+                    };
+                    Ok(Object::Int(found))
+                }
+                _ => Err("index_of expects (STRING, STRING)".to_string()),
             },
             "upper" => match args.as_slice() {
                 [Object::Str(s)] => Ok(Object::Str(s.to_uppercase())),

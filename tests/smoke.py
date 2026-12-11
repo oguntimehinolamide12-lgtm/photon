@@ -179,6 +179,14 @@ def main():
         assert code == 200 and "pc-manager pass done" in pc_out and "uptime" in pc_out, (code, pc_out[:600])
         print("PASS pc manager: management pass via photon.sys.*")
 
+        # Kyoudai-Lite harness app (AlloyScript loop, fake provider)
+        code, harness = req("POST", "/api/apps/harness/run", token, {})
+        hout = "\n".join(harness.get("output", []))
+        assert code == 200 and "HARNESS PASS" in hout and "ledger verified=true" in hout, (code, hout[:800])
+        ledger_text = open("/tmp/photon-harness-ledger.txt").read()
+        assert "genesis" in ledger_text and "verdict" in ledger_text, ledger_text[:400]
+        print("PASS harness: Kyoudai-Lite loop passed, ledger chained + verified")
+
         code, wf = req("POST", "/api/workflows", token,
                        {"name": "smoke-wf", "source": "print(photon.neon.payload()); print(photon.sys.info());", "schedule": "manual"})
         assert code == 201, (code, wf)

@@ -124,6 +124,16 @@ fn format_expr(expr: &Expr, indent: usize) -> String {
             format_operand(right, indent)
         ),
         Expr::Assign { name, value } => format!("{} = {}", name, format_expr(value, indent)),
+        Expr::IndexAssign {
+            target,
+            index,
+            value,
+        } => format!(
+            "{}[{}] = {}",
+            format_expr(target, indent),
+            format_expr(index, indent),
+            format_expr(value, indent)
+        ),
         Expr::Range {
             start,
             end,

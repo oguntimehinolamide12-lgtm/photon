@@ -387,6 +387,18 @@ fn aliased_import_creates_module_namespace() {
 }
 
 #[test]
+fn index_assignment_concat_and_new_builtins() {
+    eval_int("let a = [1, 2, 3]; a[1] = 99; a[1];", 99);
+    assert_eq!(eval_display("let a = [1, 2]; a = a + [3]; a;"), "[1, 2, 3]");
+    assert_eq!(eval_display("str(40 + 2);"), "42");
+    eval_int("code_at(\"ABC\", 1);", 66);
+    eval_int("index_of(\"hello\", \"ll\");", 2);
+    eval_int("index_of(\"hello\", \"zz\");", -1);
+    let err = eval_source("let a = [1]; a[5] = 9;").unwrap_err();
+    assert!(err.contains("out of bounds"), "unexpected: {}", err);
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);
