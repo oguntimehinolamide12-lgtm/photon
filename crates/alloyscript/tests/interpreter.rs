@@ -399,6 +399,95 @@ fn index_assignment_concat_and_new_builtins() {
 }
 
 #[test]
+fn floats_hex_and_math() {
+    assert_eq!(eval_display("1.5 + 2.25;"), "3.75");
+    assert_eq!(eval_display("1 + 0.5;"), "1.5");
+    assert_eq!(eval_display("2.5 * 2;"), "5");
+    assert_eq!(eval_display("0xff;"), "255");
+    assert_eq!(eval_display("0x2dd4bf;"), "3003583");
+    assert_eq!(eval_display("1.5 > 1;"), "true");
+    assert_eq!(eval_display("type(1.5);"), "FLOAT");
+    assert_eq!(eval_display("sin(0.0);"), "0");
+    assert_eq!(eval_display("sqrt(16.0);"), "4");
+    eval_int("floor(1.9);", 1);
+    eval_int("ceil(1.1);", 2);
+    eval_int("round(2.5);", 3);
+    assert_eq!(eval_display("pow(2.0, 10.0);"), "1024");
+    assert_eq!(eval_display("abs(-1.5);"), "1.5");
+    assert_eq!(eval_display("min(1, 2.5);"), "1");
+    // Range still lexes as range, not float member access.
+    assert_eq!(eval_display("(1..3);"), "[1, 2]");
+}
+
+#[test]
+fn records_are_first_class_shapes() {
+    eval_int("let p = {x: 3, y: 4}; p.x + p.y;", 7);
+    eval_int("let p = {x: 3, y: 4}; p[\"y\"];", 4);
+    assert_eq!(eval_display("type({x: 1});"), "RECORD");
+    assert_eq!(eval_display("{x: 1, y: 2};"), "{x: 1, y: 2}");
+    let err = eval_source("let p = {x: 1}; p.z;").unwrap_err();
+    assert!(err.contains("no field"), "unexpected: {}", err);
+}
+
+#[test]
+fn canvas_drawing_and_png_export() {
+    let dir = std::env::temp_dir().join(format!("alloyscript-canvas-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("drawing.png");
+    let source = format!(
+        "let c = canvas(32, 24); fill(c, [10, 20, 30]); px(c, 3, 4, [255, 0, 0]); \
+         line(c, 0, 0, 31, 23, [0, 255, 0]); rect_fill(c, 20, 2, 6, 5, 0x2dd4bf); \
+         circle_fill(c, 8, 16, 4, [255, 255, 255]); ellipse_fill(c, 24, 16, 6, 3, [255, 255, 0]); \
+         save_png(c, \"{}\"); px_get(c, 3, 4);",
+        path.display()
+    );
+    assert_eq!(eval_display(&source), "[255, 0, 0, 255]");
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "PNG signature");
+    assert_eq!(&bytes[12..16], b"IHDR");
+    // IHDR width/height big-endian at bytes 16..24.
+    assert_eq!(&bytes[16..20], &32u32.to_be_bytes());
+    assert_eq!(&bytes[20..24], &24u32.to_be_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mesh_generation_and_export() {
+    let dir = std::env::temp_dir().join(format!("alloyscript-mesh-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    assert_eq!(eval_display("type(mesh_cube(2.0));"), "MESH");
+    // cube 8 verts / 12 faces — verified through OBJ text.
+    let obj = dir.join("cube.obj");
+    eval_display(&format!("save_obj(mesh_cube(2.0), \"{}\");", obj.display()));
+    let text = std::fs::read_to_string(&obj).unwrap();
+    assert_eq!(text.matches("\nv ").count() + usize::from(text.starts_with("v ")), 8);
+    assert_eq!(text.matches("\nf ").count(), 12);
+    assert!(text.contains("f 1 2 3") || text.contains("\nf "), "obj faces: {}", &text[..120.min(text.len())]);
+
+    let stl = dir.join("ball.stl");
+    let moved = format!(
+        "let m = mesh_sphere(1.0, 8); m = mesh_translate(m, 1.0, 2.0, 3.0); m = mesh_merge(m, mesh_cube(1.0)); \
+         save_stl(m, \"{}\"); save_obj(m, \"{}\"); type(m);",
+        stl.display(),
+        dir.join("ball.obj").display()
+    );
+    assert_eq!(eval_display(&moved), "MESH");
+    let bytes = std::fs::read(&stl).unwrap();
+    let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+    assert_eq!(bytes.len(), 84 + count as usize * 50);
+    assert!(count > 50, "sphere+cube faces: {}", count);
+
+    eval_int("let m = mesh_cube(2.0); m = mesh_scale(m, 2.0); 1;", 1);
+    let err = eval_source("mesh_rotate(mesh_cube(1.0), \"w\", 45.0);").unwrap_err();
+    assert!(err.contains("axis"), "unexpected: {}", err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);

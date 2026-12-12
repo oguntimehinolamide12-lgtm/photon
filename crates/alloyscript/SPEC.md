@@ -12,6 +12,10 @@ anything not listed here is an error, not a feature.
   Interpolation `"hi ${name}!"` evaluates embedded expressions (brace
   depth tracked). Unterminated strings run to EOF.
 - Booleans: `true`, `false`
+- Floats (`f64`): `1.5`, `2.0`, `1e3`; hex integers `0xRRGGBB` parse as ints.
+  Int/float arithmetic promotes to float; comparisons work across both.
+- Records: `{x: 1, y: 2}` — named fields via `.field` or `["field"]`;
+  field access on a missing field is an error
 - Arrays: `[1, 2, 3]`, heterogeneous, indexed from 0
 - Functions: first-class closures with lexical scoping
 - `null`: result of `if` without else on a false condition, `print`, loops
@@ -95,6 +99,29 @@ are annotated with the innermost named call frame
 (`in fib(): division by zero (line 3:5)`). The
 interpreter never panics on user
 input (verified by a 300-case parser fuzz; see `tools/fuzz_check.py`).
+
+## Graphics & meshes (core builtins, host-independent)
+
+- `canvas(w, h)` → CANVAS (1..8192 per side, ≤16.7M px, dark fill);
+  `fill(c, color)`, `px(c, x, y, color)`, `px_get(c, x, y)` → `[r,g,b,a]`
+  (out-of-bounds reads `[0,0,0,0]`; writes clip silently)
+- `line(c, x0, y0, x1, y1, color)`, `rect`/`rect_fill(c, x, y, w, h, color)`,
+  `circle`/`circle_fill(c, cx, cy, r, color)`,
+  `ellipse`/`ellipse_fill(c, cx, cy, rx, ry, color)`,
+  `polygon`/`polygon_fill(c, points, color)` where points are `[x,y]`
+  arrays or `{x, y}` records. All draw calls return the canvas.
+- Colors: `[r,g,b]`, `[r,g,b,a]`, packed `0xRRGGBB` int, or
+  `{r, g, b[, a]}` record; components clamp 0–255.
+- `save_png(c, path)` — PNG written by a zero-dependency encoder
+  (stored DEFLATE blocks; parent directories created).
+  `save_text(path, content)` for SVG/OBJ/text output.
+- Meshes: `mesh_cube(size)`, `mesh_sphere(r, seg)`,
+  `mesh_cylinder(r, h, seg)`, `mesh_cone(r, h, seg)` → MESH;
+  `mesh_translate(m, x, y, z)`, `mesh_rotate(m, "x"|"y"|"z", deg)`,
+  `mesh_scale(m, s)` / `(m, x, y, z)`, `mesh_merge(a, b)` return new
+  meshes; `save_obj(m, path)` (text), `save_stl(m, path)` (binary,
+  normals computed from winding).
+- Math: `sin cos tan sqrt pow` → FLOAT; `floor ceil round` → INTEGER.
 
 ## Host API (injected by the Photon daemon)
 

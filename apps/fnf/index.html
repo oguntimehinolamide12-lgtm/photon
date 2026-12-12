@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FNF Launcher — Photon</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family: system-ui, sans-serif; background:#0d0d17; color:#e8e8f2; }
+  header { padding:14px 20px; background:#171730; border-bottom:2px solid #2c2c52; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h1 .next { color:#ffd94d; }
+  .sub { color:#9a9ac0; font-size:13px; }
+  main { padding:16px 20px; max-width:1100px; margin:0 auto; }
+  section { margin-bottom:22px; }
+  h2 { font-size:15px; color:#b9b9e8; margin:0 0 10px; text-transform:uppercase; letter-spacing:.06em; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input[type=text] { background:#1c1c34; border:1px solid #3a3a66; color:#eee; border-radius:6px; padding:8px 10px; min-width:280px; font:inherit; }
+  button { background:#3d5af1; color:#fff; border:0; border-radius:6px; padding:8px 14px; font:inherit; cursor:pointer; }
+  button:hover { background:#5671ff; }
+  button.secondary { background:#2a2a4a; }
+  button.danger { background:#7a2a3a; }
+  button:disabled { opacity:.45; cursor:wait; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px; }
+  .card { background:#171730; border:1px solid #2c2c52; border-radius:10px; padding:12px; }
+  .card h3 { margin:0 0 6px; font-size:15px; word-break:break-word; }
+  .meta { font-size:12px; color:#9a9ac0; line-height:1.5; }
+  .badge { display:inline-block; padding:1px 7px; border-radius:8px; font-size:11px; margin-right:4px; }
+  .b-ready { background:#1e5c2e; } .b-sparse { background:#7a5a12; } .b-none { background:#6e2430; }
+  .b-light { background:#234a5e; } .b-standard { background:#5e4a23; } .b-heavy { background:#6e2430; }
+  .b-kind { background:#33335e; } .b-lua { background:#1e5c2e; } .b-haxe { background:#6e2430; } .b-mixed { background:#7a5a12; }
+  .actions { display:flex; gap:6px; margin-top:10px; flex-wrap:wrap; }
+  .actions button { padding:6px 10px; font-size:13px; }
+  .result { background:#171730; border:1px solid #2c2c52; border-radius:8px; padding:8px 12px; margin-top:6px; display:flex; justify-content:space-between; gap:8px; align-items:center; }
+  .result .nm { font-size:14px; } .result .au { color:#9a9ac0; font-size:12px; }
+  #status { white-space:pre-wrap; background:#12122a; border:1px solid #2c2c52; border-radius:8px; padding:10px 12px; font-size:13px; min-height:20px; }
+  .err { color:#ff8a9a; } .ok { color:#8affb0; }
+  .file-row { margin-left:18px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FNF Launcher <span class="next">(Photon app)</span></h1>
+  <div class="sub" id="engines">engines: loading… · API: fnf serve on 127.0.0.1:7421</div>
+</header>
+<main>
+  <section>
+    <h2>GameBanana — one-click install</h2>
+    <div class="row">
+      <input type="text" id="q" placeholder="Search FNF mods (e.g. vs sonic exe)">
+      <button id="search">Search</button>
+    </div>
+    <div id="results"></div>
+  </section>
+  <section>
+    <h2>Import local zip (path on this machine)</h2>
+    <div class="row">
+      <input type="text" id="path" placeholder="/home/you/Downloads/some-mod.zip">
+      <button id="import" class="secondary">Import</button>
+    </div>
+  </section>
+  <section>
+    <h2>Library <button id="reload" class="secondary" style="font-size:12px;padding:4px 10px">reload</button></h2>
+    <div class="grid" id="mods"></div>
+  </section>
+  <section>
+    <h2>Status</h2>
+    <div id="status">ready</div>
+  </section>
+</main>
+<script>
+var token = "__PHOTON_TOKEN__"; // replaced by Photon daemon when hosted by it; fnf sidecar API needs no auth (loopback)
+var API = 'http://127.0.0.1:7421';
+var statusEl = document.getElementById('status');
+function setStatus(msg, cls) {
+  statusEl.textContent = msg;
+  statusEl.className = cls || '';
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
+  });
+}
+function fmtSize(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+async function api(path, opts) {
+  var res = await fetch(API + path, opts);
+  var data = await res.json();
+  if (!res.ok) {
+    var msg = data.error || ('HTTP ' + res.status);
+    if (data.missing_libs) msg += '\nmissing libs:\n' + data.missing_libs.join('\n');
+    throw new Error(msg);
+  }
+  return data;
+}
+function post(path, obj) {
+  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
+}
+function coopBadge(r) {
+  var cls = r === 'ready' ? 'b-ready' : (r === 'sparse' ? 'b-sparse' : 'b-none');
+  var label = r === 'ready' ? '2P-ready' : (r === 'sparse' ? '2P sparse Dad' : 'no Dad chart');
+  return '<span class="badge ' + cls + '">' + esc(label) + '</span>';
+}
+function perfBadge(p) {
+  return '<span class="badge b-' + esc(p) + '">perf: ' + esc(p) + '</span>';
+}
+function scriptBadge(s) {
+  var cls = s === 'lua' ? 'b-lua' : (s === 'haxe' ? 'b-haxe' : (s === 'mixed' ? 'b-mixed' : 'b-kind'));
+  return '<span class="badge ' + cls + '">' + esc(s) + '</span>';
+}
+async function loadEngines() {
+  try {
+    var d = await api('/api/engines');
+    var el = document.getElementById('engines');
+    if (!d.engines.length) { el.textContent = 'no engine registered — register Psych in fnf CLI first'; return; }
+    el.textContent = 'engines: ' + d.engines.map(function (e) { return e.name + ' v' + e.version + ' [' + e.kind + ']'; }).join(' · ');
+  } catch (e) {
+    document.getElementById('engines').textContent = 'fnf serve not reachable on 127.0.0.1:7421 — run: fnf serve';
+  }
+}
+async function loadMods() {
+  var grid = document.getElementById('mods');
+  try {
+    var d = await api('/api/mods');
+    if (!d.mods.length) { grid.innerHTML = '<div class="meta">no mods installed yet — search GameBanana above or import a zip.</div>'; return; }
+    grid.innerHTML = d.mods.map(function (m) {
+      var bal = (m.balance_ratio === null || m.balance_ratio === undefined) ? '—' : Number(m.balance_ratio).toFixed(2);
+      return '<div class="card">' +
+        '<h3>' + esc(m.name) + '</h3>' +
+        '<div class="meta">' + esc(m.slug) + '<br>' +
+        '<span class="badge b-kind">' + esc(m.kind) + '</span>' + coopBadge(m.coop_rating) + perfBadge(m.perf_tier) + scriptBadge(m.script_kind) + '<br>' +
+        'charts: ' + m.chart_count + ' · balance: ' + bal + ' · size: ' + fmtSize(m.size_bytes) +
+        (m.has_binaries ? '<br><span class="err">contains binaries</span>' : '') +
+        (m.enabled ? '' : '<br><span class="err">disabled</span>') +
+        '</div>' +
+        '<div class="actions">' +
+          '<button data-act="play" data-slug="' + esc(m.slug) + '">▶ Play as BF</button>' +
+          '<button class="secondary" data-act="analyze" data-slug="' + esc(m.slug) + '">Analyze</button>' +
+          '<button class="secondary" data-act="toggle" data-slug="' + esc(m.slug) + '">' + (m.enabled ? 'Disable' : 'Enable') + '</button>' +
+        '</div></div>';
+    }).join('');
+  } catch (e) {
+    grid.innerHTML = '<div class="meta err">cannot reach fnf serve (127.0.0.1:7421): ' + esc(e.message) + '</div>';
+  }
+}
+document.getElementById('mods').addEventListener('click', async function (ev) {
+  var btn = ev.target.closest('button[data-act]');
+  if (!btn) return;
+  var slug = btn.getAttribute('data-slug');
+  var act = btn.getAttribute('data-act');
+  btn.disabled = true;
+  try {
+    if (act === 'play') {
+      setStatus('launching ' + slug + ' …');
+      var d = await post('/api/play', { slug: slug });
+      setStatus('launched ' + slug + ' (pid ' + d.pid + ') — song time. GG.', 'ok');
+    } else if (act === 'analyze') {
+      var a = await post('/api/analyze', { slug: slug });
+      setStatus('analyzed ' + slug + ': coop=' + a.coop_rating + ' balance=' + a.balance_ratio + ' perf=' + a.perf_tier + ' charts=' + a.chart_count);
+      await loadMods();
+    } else if (act === 'toggle') {
+      var mods = (await api('/api/mods')).mods;
+      var cur = mods.filter(function (m) { return m.slug === slug; })[0];
+      await post(cur && cur.enabled ? '/api/disable' : '/api/enable', { slug: slug });
+      await loadMods();
+    }
+  } catch (e) {
+    setStatus('error on ' + slug + ': ' + e.message, 'err');
+  }
+  btn.disabled = false;
+});
+document.getElementById('reload').onclick = loadMods;
+document.getElementById('import').onclick = async function () {
+  var p = document.getElementById('path').value.trim();
+  if (!p) { setStatus('enter a zip path first', 'err'); return; }
+  setStatus('importing ' + p + ' …');
+  try {
+    var d = await post('/api/import', { path: p });
+    setStatus('installed: ' + d.installed.join(', '), 'ok');
+    await loadMods();
+  } catch (e) { setStatus('import failed: ' + e.message, 'err'); }
+};
+document.getElementById('search').onclick = async function () {
+  var q = document.getElementById('q').value.trim();
+  var box = document.getElementById('results');
+  if (!q) return;
+  box.innerHTML = '<div class="meta">searching GameBanana…</div>';
+  try {
+    var d = await post('/api/gb/search', { query: q });
+    if (!d.results.length) { box.innerHTML = '<div class="meta">no results</div>'; return; }
+    box.innerHTML = d.results.map(function (r) {
+      return '<div class="result"><div><div class="nm">' + esc(r.name) + '</div><div class="au">#' + r.id + (r.author ? ' by ' + esc(r.author) : '') + '</div>' +
+        '<div class="files" id="files-' + r.id + '"></div></div>' +
+        '<button data-mod="' + r.id + '">Files</button></div>';
+    }).join('');
+  } catch (e) {
+    box.innerHTML = '<div class="meta err">search failed: ' + esc(e.message) + '</div>';
+  }
+};
+document.getElementById('results').addEventListener('click', async function (ev) {
+  var btn = ev.target.closest('button');
+  if (!btn) return;
+  if (btn.getAttribute('data-install')) {
+    var mid = btn.getAttribute('data-mod');
+    var fid = btn.getAttribute('data-install');
+    btn.disabled = true;
+    setStatus('downloading file ' + fid + ' (resumable — slow links OK) …');
+    try {
+      var d = await post('/api/gb/install', { mod_id: Number(mid), file_id: Number(fid) });
+      setStatus('installed: ' + d.installed.join(', '), 'ok');
+      await loadMods();
+    } catch (e) { setStatus('install failed: ' + e.message, 'err'); }
+    btn.disabled = false;
+    return;
+  }
+  var mid2 = btn.getAttribute('data-mod');
+  if (!mid2) return;
+  var slot = document.getElementById('files-' + mid2);
+  slot.innerHTML = '<div class="meta">loading files…</div>';
+  try {
+    var d = await post('/api/gb/files', { mod_id: Number(mid2) });
+    if (!d.files.length) { slot.innerHTML = '<div class="meta file-row">no downloadable files</div>'; return; }
+    slot.innerHTML = d.files.map(function (f) {
+      return '<div class="file-row">' + esc(f.filename) + ' · ' + fmtSize(f.size) +
+        ' <button data-install="' + f.id + '" data-mod="' + mid2 + '">Install</button></div>';
+    }).join('');
+  } catch (e) {
+    slot.innerHTML = '<div class="meta file-row err">files failed: ' + esc(e.message) + '</div>';
+  }
+});
+loadEngines();
+loadMods();
+</script>
+</body>
+</html>

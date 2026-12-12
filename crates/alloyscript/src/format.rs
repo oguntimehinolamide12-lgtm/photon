@@ -113,6 +113,20 @@ fn quote_string(text: &str) -> String {
 fn format_expr(expr: &Expr, indent: usize) -> String {
     match expr {
         Expr::Int(v) => v.to_string(),
+        Expr::Float(v) => {
+            if v.fract() == 0.0 && v.is_finite() {
+                format!("{:.1}", v)
+            } else {
+                format!("{}", v)
+            }
+        }
+        Expr::Record(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(k, val)| format!("{}: {}", k, format_expr(val, indent)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
         Expr::Str(s) => quote_string(s),
         Expr::Bool(v) => v.to_string(),
         Expr::Ident(name) => name.clone(),

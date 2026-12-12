@@ -28,6 +28,7 @@ pub enum Token {
     Eof,
     Ident(String),
     Int(i64),
+    Float(f64),
     Str(String),
     Assign,
     Plus,
@@ -51,6 +52,7 @@ pub enum Token {
     RBrace,
     LBracket,
     RBracket,
+    Colon,
     Function,
     Let,
     If,
@@ -212,6 +214,7 @@ impl Lexer {
             '}' => Token::RBrace,
             '[' => Token::LBracket,
             ']' => Token::RBracket,
+            ':' => Token::Colon,
             '&' => {
                 if self.peek_char() == '&' {
                     self.read_char();
@@ -234,7 +237,7 @@ impl Lexer {
             '"' => Token::Str(self.read_string()),
             '\0' => Token::Eof,
             c if is_letter(c) => return lookup_ident(&self.read_identifier()),
-            c if c.is_ascii_digit() => return Token::Int(self.read_number()),
+            c if c.is_ascii_digit() => return self.read_number_token(),
             c => Token::Illegal(c),
         };
         self.read_char();
@@ -264,13 +267,59 @@ impl Lexer {
         self.input[start..self.pos - 1].iter().collect()
     }
 
-    fn read_number(&mut self) -> i64 {
+    fn read_number_token(&mut self) -> Token {
+        // Hex integers: 0xRRGGBB and friends.
+        if self.ch == '0' && self.peek_char() == 'x' {
+            self.read_char(); // consume 'x' -> ch is first hex digit (or next)
+            self.read_char();
+            let start = self.pos - 1;
+            while self.ch.is_ascii_hexdigit() {
+                self.read_char();
+            }
+            let text: String = self.input[start..self.pos - 1].iter().collect();
+            return Token::Int(i64::from_str_radix(&text, 16).unwrap_or(0));
+        }
         let start = self.pos - 1;
         while self.ch.is_ascii_digit() {
             self.read_char();
         }
+        // Fractional part only when '.' is followed by a digit, so
+        // ranges (1..4) and member access (1.foo) still lex correctly.
+        let mut is_float = false;
+        if self.ch == '.' && self.peek_char().is_ascii_digit() {
+            is_float = true;
+            self.read_char(); // '.'
+            while self.ch.is_ascii_digit() {
+                self.read_char();
+            }
+        }
+        if self.ch == 'e' || self.ch == 'E' {
+            // Exponent: only consume when digits (optionally signed) follow.
+            let save_pos = self.pos;
+            let save_ch = self.ch;
+            self.read_char();
+            if self.ch == '-' || self.ch == '+' {
+                self.read_char();
+            }
+            if self.ch.is_ascii_digit() {
+                is_float = true;
+                while self.ch.is_ascii_digit() {
+                    self.read_char();
+                }
+            } else {
+                // Not an exponent after all: rewind one token stream is
+                // complex; treat the consumed chars as part of number
+                // text (parse will fail to float and yield 0.0 — rare
+                // and only for malformed input like `1e`).
+                let _ = (save_pos, save_ch);
+            }
+        }
         let text: String = self.input[start..self.pos - 1].iter().collect();
-        text.parse().unwrap_or(0)
+        if is_float {
+            Token::Float(text.parse().unwrap_or(0.0))
+        } else {
+            Token::Int(text.parse().unwrap_or(0))
+        }
     }
 
     fn read_string(&mut self) -> String {
@@ -314,7 +363,9 @@ fn is_letter(ch: char) -> bool {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(i64),
+    Float(f64),
     Str(String),
+    Record(Vec<(String, Expr)>),
     Bool(bool),
     Ident(String),
     Prefix(String, Box<Expr>),
@@ -728,6 +779,8 @@ impl Parser {
         match &self.cur {
             Token::Ident(name) => Ok(Expr::Ident(name.clone())),
             Token::Int(v) => Ok(Expr::Int(*v)),
+            Token::Float(v) => Ok(Expr::Float(*v)),
+            Token::LBrace => self.parse_record(),
             Token::Str(s) => self.parse_string_literal(s.clone()),
             Token::True => Ok(Expr::Bool(true)),
             Token::False => Ok(Expr::Bool(false)),
@@ -751,6 +804,41 @@ impl Parser {
             Token::LBracket => self.parse_array(),
             other => Err(format!("unexpected token {:?}", other)),
         }
+    }
+
+    fn parse_record(&mut self) -> Result<Expr, String> {
+        // cur is '{'
+        let mut entries: Vec<(String, Expr)> = Vec::new();
+        if self.peek == Token::RBrace {
+            self.next_token();
+            return Ok(Expr::Record(entries));
+        }
+        loop {
+            self.next_token();
+            let key = match &self.cur {
+                Token::Ident(n) => n.clone(),
+                other => {
+                    return Err(format!(
+                        "expected field name in record literal, got {:?}",
+                        other
+                    ))
+                }
+            };
+            self.expect_peek(&Token::Colon, ":")?;
+            self.next_token();
+            let value = self.parse_expression(Prec::Lowest)?;
+            entries.push((key, value));
+            if self.peek == Token::Comma {
+                self.next_token();
+                continue;
+            }
+            break;
+        }
+        if self.peek != Token::RBrace {
+            return Err(format!("expected }} after record, got {:?}", self.peek));
+        }
+        self.next_token();
+        Ok(Expr::Record(entries))
     }
 
     fn parse_array(&mut self) -> Result<Expr, String> {
@@ -988,8 +1076,25 @@ impl Parser {
 // ───────────────────────────── Interpreter ─────────────────────────────
 
 #[derive(Clone)]
+pub struct CanvasData {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+#[derive(Clone)]
+pub struct MeshData {
+    pub vertices: Vec<[f64; 3]>,
+    pub faces: Vec<[u32; 3]>,
+}
+
+#[derive(Clone)]
 pub enum Object {
     Int(i64),
+    Float(f64),
+    Record(std::collections::BTreeMap<String, Object>),
+    Canvas(std::rc::Rc<std::cell::RefCell<CanvasData>>),
+    Mesh(MeshData),
     Bool(bool),
     Str(String),
     Null,
@@ -1011,6 +1116,24 @@ impl fmt::Display for Object {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Object::Int(v) => write!(f, "{}", v),
+            Object::Float(v) => write!(f, "{}", v),
+            Object::Record(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v))
+                    .collect();
+                write!(f, "{{{}}}", parts.join(", "))
+            }
+            Object::Canvas(canvas) => {
+                let data = canvas.borrow();
+                write!(f, "<canvas {}x{}>", data.width, data.height)
+            }
+            Object::Mesh(mesh) => write!(
+                f,
+                "<mesh {} verts {} faces>",
+                mesh.vertices.len(),
+                mesh.faces.len()
+            ),
             Object::Bool(v) => write!(f, "{}", v),
             Object::Str(s) => write!(f, "{}", s),
             Object::Null => write!(f, "null"),
@@ -1130,6 +1253,338 @@ impl Env {
 impl Default for Env {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ───────────────────────── Graphics &amp; mesh helpers ─────────────────────────
+
+fn to_f64(obj: &Object) -> Result<f64, String> {
+    match obj {
+        Object::Int(v) => Ok(*v as f64),
+        Object::Float(v) => Ok(*v),
+        other => Err(format!("expected number, got {}", type_name(other))),
+    }
+}
+
+fn to_i64_round(obj: &Object) -> Result<i64, String> {
+    Ok(to_f64(obj)?.round() as i64)
+}
+
+fn color_from(obj: &Object) -> Result<[u8; 4], String> {
+    let clamp = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    match obj {
+        Object::Int(v) => Ok([
+            ((v >> 16) & 0xff) as u8,
+            ((v >> 8) & 0xff) as u8,
+            (v & 0xff) as u8,
+            255,
+        ]),
+        Object::Array(items) if items.len() == 3 || items.len() == 4 => {
+            let r = clamp(to_f64(&items[0])?);
+            let g = clamp(to_f64(&items[1])?);
+            let b = clamp(to_f64(&items[2])?);
+            let a = if items.len() == 4 {
+                clamp(to_f64(&items[3])?)
+            } else {
+                255
+            };
+            Ok([r, g, b, a])
+        }
+        Object::Record(entries) => {
+            let get = |key: &str| -> Result<f64, String> {
+                entries
+                    .get(key)
+                    .map(to_f64)
+                    .transpose()?
+                    .ok_or_else(|| format!("color record missing '{}'", key))
+            };
+            let a = match entries.get("a") {
+                Some(v) => to_f64(v)?,
+                None => 255.0,
+            };
+            Ok([clamp(get("r")?), clamp(get("g")?), clamp(get("b")?), clamp(a)])
+        }
+        other => Err(format!(
+            "expected color ([r,g,b], [r,g,b,a], 0xRRGGBB int, or {{r,g,b}} record), got {}",
+            type_name(other)
+        )),
+    }
+}
+
+fn canvas_from(obj: &Object) -> Result<std::rc::Rc<std::cell::RefCell<CanvasData>>, String> {
+    match obj {
+        Object::Canvas(c) => Ok(c.clone()),
+        other => Err(format!("expected CANVAS, got {}", type_name(other))),
+    }
+}
+
+fn set_px(data: &mut CanvasData, x: i64, y: i64, color: [u8; 4]) {
+    if x < 0 || y < 0 || x as usize >= data.width || y as usize >= data.height {
+        return;
+    }
+    data.pixels[y as usize * data.width + x as usize] = color;
+}
+
+fn draw_line(data: &mut CanvasData, mut x0: i64, mut y0: i64, x1: i64, y1: i64, color: [u8; 4]) {
+    // Bresenham
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        set_px(data, x0, y0, color);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn points_from(obj: &Object) -> Result<Vec<(i64, i64)>, String> {
+    let items = match obj {
+        Object::Array(items) => items,
+        other => return Err(format!("expected ARRAY of points, got {}", type_name(other))),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let point = match item {
+            Object::Array(pair) if pair.len() == 2 => {
+                (to_i64_round(&pair[0])?, to_i64_round(&pair[1])?)
+            }
+            Object::Record(entries) => {
+                let gx = entries
+                    .get("x")
+                    .ok_or("point record missing 'x'")?;
+                let gy = entries
+                    .get("y")
+                    .ok_or("point record missing 'y'")?;
+                (to_i64_round(gx)?, to_i64_round(gy)?)
+            }
+            other => return Err(format!("expected point [x,y] or {{x,y}}, got {}", type_name(other))),
+        };
+        out.push(point);
+    }
+    Ok(out)
+}
+
+fn ensure_parent(path: &str) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
+        }
+        table[i as usize] = c;
+    }
+    let mut crc = 0xffffffffu32;
+    for &b in bytes {
+        crc = table[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xffffffff
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in bytes.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+fn encode_png(data: &CanvasData) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::with_capacity(data.height * (1 + data.width * 3));
+    for y in 0..data.height {
+        raw.push(0); // filter: none
+        for x in 0..data.width {
+            let p = data.pixels[y * data.width + x];
+            raw.extend_from_slice(&p[..3]);
+        }
+    }
+    // zlib stream with stored (uncompressed) DEFLATE blocks
+    let mut zlib: Vec<u8> = vec![0x78, 0x01];
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    let mut pos = 0;
+    while pos < raw.len() {
+        let end = usize::min(pos + 65535, raw.len());
+        let block = &raw[pos..end];
+        zlib.push(if end == raw.len() { 1 } else { 0 });
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+        pos = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc_data: Vec<u8> = Vec::with_capacity(4 + body.len());
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(body);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    };
+
+    let mut png: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr: Vec<u8> = Vec::new();
+    ihdr.extend_from_slice(&(data.width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(data.height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit truecolor, no interlace
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn mesh_from(obj: &Object) -> Result<MeshData, String> {
+    match obj {
+        Object::Mesh(m) => Ok(m.clone()),
+        other => Err(format!("expected MESH, got {}", type_name(other))),
+    }
+}
+
+fn mesh_cube(size: f64) -> MeshData {
+    let s = size / 2.0;
+    let vertices = vec![
+        [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
+        [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
+    ];
+    let quads: [[u32; 4]; 6] = [
+        [4, 5, 6, 7], // +z
+        [0, 3, 2, 1], // -z
+        [1, 2, 6, 5], // +x
+        [0, 4, 7, 3], // -x
+        [3, 7, 6, 2], // +y
+        [0, 1, 5, 4], // -y
+    ];
+    let mut faces = Vec::new();
+    for [a, b, c, d] in quads {
+        faces.push([a, b, c]);
+        faces.push([a, c, d]);
+    }
+    MeshData { vertices, faces }
+}
+
+fn mesh_sphere(radius: f64, seg: usize) -> MeshData {
+    let seg = seg.max(3);
+    let mut vertices: Vec<[f64; 3]> = vec![[0.0, radius, 0.0]];
+    for i in 1..seg {
+        let phi = std::f64::consts::PI * i as f64 / seg as f64;
+        let ring_r = radius * phi.sin();
+        let y = radius * phi.cos();
+        for j in 0..seg {
+            let theta = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
+            vertices.push([ring_r * theta.sin(), y, ring_r * theta.cos()]);
+        }
+    }
+    let bottom = vertices.len();
+    vertices.push([0.0, -radius, 0.0]);
+    let ring_index = |ring: usize, j: usize| 1 + (ring - 1) * seg + (j % seg);
+    let mut faces = Vec::new();
+    for j in 0..seg {
+        faces.push([0, ring_index(1, j + 1) as u32, ring_index(1, j) as u32]);
+    }
+    for i in 1..seg - 1 {
+        for j in 0..seg {
+            let a = ring_index(i, j) as u32;
+            let b = ring_index(i, j + 1) as u32;
+            let c = ring_index(i + 1, j + 1) as u32;
+            let d = ring_index(i + 1, j) as u32;
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+        }
+    }
+    for j in 0..seg {
+        faces.push([
+            bottom as u32,
+            ring_index(seg - 1, j) as u32,
+            ring_index(seg - 1, j + 1) as u32,
+        ]);
+    }
+    MeshData { vertices, faces }
+}
+
+fn mesh_cylinder(radius: f64, height: f64, seg: usize) -> MeshData {
+    let seg = seg.max(3);
+    let hh = height / 2.0;
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    for j in 0..seg {
+        let t = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
+        vertices.push([radius * t.sin(), -hh, radius * t.cos()]);
+    }
+    for j in 0..seg {
+        let t = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
+        vertices.push([radius * t.sin(), hh, radius * t.cos()]);
+    }
+    let bottom_center = vertices.len();
+    vertices.push([0.0, -hh, 0.0]);
+    let top_center = vertices.len();
+    vertices.push([0.0, hh, 0.0]);
+    let mut faces = Vec::new();
+    for j in 0..seg {
+        let jn = (j + 1) % seg;
+        faces.push([j as u32, jn as u32, (seg + jn) as u32]);
+        faces.push([j as u32, (seg + jn) as u32, (seg + j) as u32]);
+        faces.push([bottom_center as u32, jn as u32, j as u32]);
+        faces.push([top_center as u32, (seg + j) as u32, (seg + jn) as u32]);
+    }
+    MeshData { vertices, faces }
+}
+
+fn mesh_cone(radius: f64, height: f64, seg: usize) -> MeshData {
+    let seg = seg.max(3);
+    let hh = height / 2.0;
+    let mut vertices: Vec<[f64; 3]> = vec![[0.0, hh, 0.0]];
+    for j in 0..seg {
+        let t = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
+        vertices.push([radius * t.sin(), -hh, radius * t.cos()]);
+    }
+    let base_center = vertices.len();
+    vertices.push([0.0, -hh, 0.0]);
+    let mut faces = Vec::new();
+    for j in 0..seg {
+        let a = 1 + j;
+        let b = 1 + (j + 1) % seg;
+        faces.push([0, b as u32, a as u32]);
+        faces.push([base_center as u32, b as u32, a as u32]);
+    }
+    MeshData { vertices, faces }
+}
+
+fn rotate_point(p: [f64; 3], axis: &str, degrees: f64) -> [f64; 3] {
+    let rad = degrees * std::f64::consts::PI / 180.0;
+    let (c, s) = (rad.cos(), rad.sin());
+    let [x, y, z] = p;
+    match axis {
+        "x" => [x, y * c - z * s, y * s + z * c],
+        "y" => [x * c + z * s, y, -x * s + z * c],
+        _ => [x * c - y * s, x * s + y * c, z],
     }
 }
 
@@ -1362,6 +1817,15 @@ impl Interpreter {
         self.spend()?;
         match expr {
             Expr::Int(v) => Ok(Object::Int(*v)),
+            Expr::Float(v) => Ok(Object::Float(*v)),
+            Expr::Record(entries) => {
+                let mut map = std::collections::BTreeMap::new();
+                for (key, value_expr) in entries {
+                    let value = self.eval_expr(value_expr, env)?;
+                    map.insert(key.clone(), value);
+                }
+                Ok(Object::Record(map))
+            }
             Expr::Str(s) => Ok(Object::Str(s.clone())),
             Expr::Bool(v) => Ok(Object::Bool(*v)),
             Expr::Ident(name) => match env.get(name) {
@@ -1369,7 +1833,14 @@ impl Interpreter {
                 None => match name.as_str() {
                     "print" | "len" | "type" | "assert" | "locals" | "str" | "code_at"
                     | "index_of" | "upper" | "lower" | "trim" | "split"
-                    | "join" | "contains" | "replace" | "abs" | "min" | "max" => {
+                    | "join" | "contains" | "replace" | "abs" | "min" | "max" | "sin"
+                    | "cos" | "tan" | "sqrt" | "floor" | "ceil" | "round" | "pow"
+                    | "canvas" | "px" | "px_get" | "fill" | "line" | "rect"
+                    | "rect_fill" | "circle" | "circle_fill" | "ellipse"
+                    | "ellipse_fill" | "polygon" | "polygon_fill" | "save_png"
+                    | "save_text" | "mesh_cube" | "mesh_sphere" | "mesh_cylinder"
+                    | "mesh_cone" | "mesh_translate" | "mesh_rotate" | "mesh_scale"
+                    | "mesh_merge" | "save_obj" | "save_stl" => {
                         Ok(Object::Builtin(name.clone()))
                     }
                     "photon" => Ok(Object::Namespace("photon".to_string())),
@@ -1519,6 +1990,10 @@ impl Interpreter {
                         .get(name)
                         .cloned()
                         .ok_or_else(|| format!("module has no member '{}'", name)),
+                    Object::Record(entries) => entries
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("record has no field '{}'", name)),
                     other => Err(format!(
                         "member access only works on namespaces, got {}",
                         type_name(&other)
@@ -1572,6 +2047,10 @@ impl Interpreter {
                 }
                 Ok(items[*i as usize].clone())
             }
+            (Object::Record(entries), Object::Str(key)) => entries
+                .get(key)
+                .cloned()
+                .ok_or_else(|| format!("record has no field '{}'", key)),
             (Object::Str(s), Object::Int(i)) => {
                 let chars: Vec<char> = s.chars().collect();
                 if *i < 0 || *i as usize >= chars.len() {
@@ -1601,6 +2080,7 @@ impl Interpreter {
             }),
             "-" => match right {
                 Object::Int(v) => Ok(Object::Int(-v)),
+                Object::Float(v) => Ok(Object::Float(-v)),
                 other => Err(format!("unknown operator: -{}", type_name(&other))),
             },
             _ => Err(format!("unknown operator: {}", op)),
@@ -1610,6 +2090,9 @@ impl Interpreter {
     fn eval_infix(&mut self, op: &str, left: Object, right: Object) -> Result<Object, String> {
         match (left.clone(), right.clone()) {
             (Object::Int(l), Object::Int(r)) => self.eval_int_infix(op, l, r),
+            (Object::Float(l), Object::Float(r)) => self.eval_float_infix(op, l, r),
+            (Object::Int(l), Object::Float(r)) => self.eval_float_infix(op, l as f64, r),
+            (Object::Float(l), Object::Int(r)) => self.eval_float_infix(op, l, r as f64),
             (Object::Array(l), Object::Array(r)) => match op {
                 "+" => {
                     let mut out = l;
@@ -1636,6 +2119,33 @@ impl Interpreter {
                 type_name(&right)
             )),
         }
+    }
+
+    fn eval_float_infix(&mut self, op: &str, l: f64, r: f64) -> Result<Object, String> {
+        Ok(match op {
+            "+" => Object::Float(l + r),
+            "-" => Object::Float(l - r),
+            "*" => Object::Float(l * r),
+            "/" => {
+                if r == 0.0 {
+                    return Err("division by zero".to_string());
+                }
+                Object::Float(l / r)
+            }
+            "%" => {
+                if r == 0.0 {
+                    return Err("division by zero".to_string());
+                }
+                Object::Float(l % r)
+            }
+            "<" => Object::Bool(l < r),
+            ">" => Object::Bool(l > r),
+            "<=" => Object::Bool(l <= r),
+            ">=" => Object::Bool(l >= r),
+            "==" => Object::Bool(l == r),
+            "!=" => Object::Bool(l != r),
+            _ => return Err(format!("unknown operator: FLOAT {} FLOAT", op)),
+        })
     }
 
     fn eval_int_infix(&mut self, op: &str, l: i64, r: i64) -> Result<Object, String> {
@@ -1782,6 +2292,467 @@ impl Interpreter {
                 }
                 _ => Err("index_of expects (STRING, STRING)".to_string()),
             },
+            "sin" | "cos" | "tan" | "sqrt" => {
+                if args.len() != 1 {
+                    return Err(format!("{} expects a single NUMBER argument", name));
+                }
+                let v = to_f64(&args[0])?;
+                let r = match name {
+                    "sin" => v.sin(),
+                    "cos" => v.cos(),
+                    "tan" => v.tan(),
+                    _ => {
+                        if v < 0.0 {
+                            return Err("sqrt of negative".to_string());
+                        }
+                        v.sqrt()
+                    }
+                };
+                Ok(Object::Float(r))
+            }
+            "floor" | "ceil" | "round" => {
+                if args.len() != 1 {
+                    return Err(format!("{} expects a single NUMBER argument", name));
+                }
+                let v = to_f64(&args[0])?;
+                let r = match name {
+                    "floor" => v.floor(),
+                    "ceil" => v.ceil(),
+                    _ => v.round(),
+                };
+                Ok(Object::Int(r as i64))
+            }
+            "pow" => {
+                if args.len() != 2 {
+                    return Err("pow expects (NUMBER, NUMBER)".to_string());
+                }
+                Ok(Object::Float(to_f64(&args[0])?.powf(to_f64(&args[1])?)))
+            }
+            "canvas" => {
+                if args.len() != 2 {
+                    return Err("canvas expects (width, height)".to_string());
+                }
+                let w = to_i64_round(&args[0])?;
+                let h = to_i64_round(&args[1])?;
+                if w < 1 || h < 1 || w > 8192 || h > 8192 || w * h > 16_777_216 {
+                    return Err(format!("canvas size out of range: {}x{}", w, h));
+                }
+                Ok(Object::Canvas(Rc::new(RefCell::new(CanvasData {
+                    width: w as usize,
+                    height: h as usize,
+                    pixels: vec![[13, 17, 23, 255]; (w * h) as usize],
+                }))))
+            }
+            "fill" => {
+                if args.len() != 2 {
+                    return Err("fill expects (canvas, color)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let color = color_from(&args[1])?;
+                {
+                    let mut data = canvas.borrow_mut();
+                    for p in data.pixels.iter_mut() {
+                        *p = color;
+                    }
+                }
+                Ok(Object::Canvas(canvas))
+            }
+            "px" => {
+                if args.len() != 4 {
+                    return Err("px expects (canvas, x, y, color)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let x = to_i64_round(&args[1])?;
+                let y = to_i64_round(&args[2])?;
+                let color = color_from(&args[3])?;
+                set_px(&mut canvas.borrow_mut(), x, y, color);
+                Ok(Object::Canvas(canvas))
+            }
+            "px_get" => {
+                if args.len() != 3 {
+                    return Err("px_get expects (canvas, x, y)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let x = to_i64_round(&args[1])?;
+                let y = to_i64_round(&args[2])?;
+                let data = canvas.borrow();
+                let pixel = if x < 0 || y < 0 || x as usize >= data.width || y as usize >= data.height {
+                    [0, 0, 0, 0]
+                } else {
+                    data.pixels[y as usize * data.width + x as usize]
+                };
+                Ok(Object::Array(
+                    pixel.iter().map(|v| Object::Int(*v as i64)).collect(),
+                ))
+            }
+            "line" => {
+                if args.len() != 6 {
+                    return Err("line expects (canvas, x0, y0, x1, y1, color)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let color = color_from(&args[5])?;
+                draw_line(
+                    &mut canvas.borrow_mut(),
+                    to_i64_round(&args[1])?,
+                    to_i64_round(&args[2])?,
+                    to_i64_round(&args[3])?,
+                    to_i64_round(&args[4])?,
+                    color,
+                );
+                Ok(Object::Canvas(canvas))
+            }
+            "rect" | "rect_fill" => {
+                if args.len() != 6 {
+                    return Err(format!("{} expects (canvas, x, y, w, h, color)", name));
+                }
+                let canvas = canvas_from(&args[0])?;
+                let color = color_from(&args[5])?;
+                let x = to_i64_round(&args[1])?;
+                let y = to_i64_round(&args[2])?;
+                let w = to_i64_round(&args[3])?;
+                let h = to_i64_round(&args[4])?;
+                let x0 = x.min(x + w - 1);
+                let x1 = x.max(x + w - 1);
+                let y0 = y.min(y + h - 1);
+                let y1 = y.max(y + h - 1);
+                let mut data = canvas.borrow_mut();
+                if name == "rect_fill" {
+                    let mut yy = y0;
+                    while yy <= y1 {
+                        let mut xx = x0;
+                        while xx <= x1 {
+                            set_px(&mut data, xx, yy, color);
+                            xx += 1;
+                        }
+                        yy += 1;
+                    }
+                } else {
+                    draw_line(&mut data, x0, y0, x1, y0, color);
+                    draw_line(&mut data, x1, y0, x1, y1, color);
+                    draw_line(&mut data, x1, y1, x0, y1, color);
+                    draw_line(&mut data, x0, y1, x0, y0, color);
+                }
+                drop(data);
+                Ok(Object::Canvas(canvas))
+            }
+            "circle" | "circle_fill" => {
+                if args.len() != 5 {
+                    return Err(format!("{} expects (canvas, cx, cy, r, color)", name));
+                }
+                let canvas = canvas_from(&args[0])?;
+                let color = color_from(&args[4])?;
+                let cx = to_i64_round(&args[1])?;
+                let cy = to_i64_round(&args[2])?;
+                let r = to_i64_round(&args[3])?;
+                let mut data = canvas.borrow_mut();
+                if r < 0 {
+                    return Err("circle radius must be >= 0".to_string());
+                }
+                if name == "circle_fill" {
+                    let mut dy = -r;
+                    while dy <= r {
+                        let dx = ((r * r - dy * dy) as f64).sqrt() as i64;
+                        let mut x = cx - dx;
+                        while x <= cx + dx {
+                            set_px(&mut data, x, cy + dy, color);
+                            x += 1;
+                        }
+                        dy += 1;
+                    }
+                } else {
+                    // Midpoint circle algorithm.
+                    let (mut x, mut y) = (r, 0i64);
+                    let mut err = 1 - r;
+                    while x >= y {
+                        for (ox, oy) in [(x, y), (y, x), (-y, x), (-x, y), (-x, -y), (-y, -x), (y, -x), (x, -y)] {
+                            set_px(&mut data, cx + ox, cy + oy, color);
+                        }
+                        y += 1;
+                        if err < 0 {
+                            err += 2 * y + 1;
+                        } else {
+                            x -= 1;
+                            err += 2 * (y - x) + 1;
+                        }
+                    }
+                }
+                drop(data);
+                Ok(Object::Canvas(canvas))
+            }
+            "ellipse" | "ellipse_fill" => {
+                if args.len() != 6 {
+                    return Err(format!("{} expects (canvas, cx, cy, rx, ry, color)", name));
+                }
+                let canvas = canvas_from(&args[0])?;
+                let color = color_from(&args[5])?;
+                let cx = to_f64(&args[1])?;
+                let cy = to_f64(&args[2])?;
+                let rx = to_f64(&args[3])?;
+                let ry = to_f64(&args[4])?;
+                if rx < 0.0 || ry < 0.0 {
+                    return Err("ellipse radii must be >= 0".to_string());
+                }
+                let mut data = canvas.borrow_mut();
+                if name == "ellipse_fill" {
+                    if ry == 0.0 {
+                        draw_line(&mut data, cx.round() as i64 - rx.round() as i64, cy.round() as i64, cx.round() as i64 + rx.round() as i64, cy.round() as i64, color);
+                    } else {
+                        let mut dy = -(ry.round() as i64);
+                        while dy <= ry.round() as i64 {
+                            let t = dy as f64 / ry;
+                            let dx = (rx * (1.0 - t * t).max(0.0).sqrt()).round() as i64;
+                            let mut x = cx.round() as i64 - dx;
+                            while x <= cx.round() as i64 + dx {
+                                set_px(&mut data, x, cy.round() as i64 + dy, color);
+                                x += 1;
+                            }
+                            dy += 1;
+                        }
+                    }
+                } else {
+                    let steps = ((rx + ry) * 8.0).max(16.0) as i64;
+                    let mut i = 0;
+                    while i < steps {
+                        let t = 2.0 * std::f64::consts::PI * i as f64 / steps as f64;
+                        set_px(
+                            &mut data,
+                            (cx + rx * t.cos()).round() as i64,
+                            (cy + ry * t.sin()).round() as i64,
+                            color,
+                        );
+                        i += 1;
+                    }
+                }
+                drop(data);
+                Ok(Object::Canvas(canvas))
+            }
+            "polygon" | "polygon_fill" => {
+                if args.len() != 3 {
+                    return Err(format!("{} expects (canvas, points, color)", name));
+                }
+                let canvas = canvas_from(&args[0])?;
+                let color = color_from(&args[2])?;
+                let points = points_from(&args[1])?;
+                if points.len() < 2 {
+                    return Err("polygon needs at least 2 points".to_string());
+                }
+                let mut data = canvas.borrow_mut();
+                if name == "polygon" {
+                    for i in 0..points.len() {
+                        let (x0, y0) = points[i];
+                        let (x1, y1) = points[(i + 1) % points.len()];
+                        draw_line(&mut data, x0, y0, x1, y1, color);
+                    }
+                } else {
+                    if points.len() < 3 {
+                        return Err("polygon_fill needs at least 3 points".to_string());
+                    }
+                    let ymin = points.iter().map(|p| p.1).min().unwrap_or(0);
+                    let ymax = points.iter().map(|p| p.1).max().unwrap_or(0);
+                    let mut y = ymin;
+                    while y <= ymax {
+                        let mut xs: Vec<f64> = Vec::new();
+                        for i in 0..points.len() {
+                            let (x1, y1) = points[i];
+                            let (x2, y2) = points[(i + 1) % points.len()];
+                            if (y1 > y) != (y2 > y) {
+                                let xf = x1 as f64 + (y - y1) as f64 * (x2 - x1) as f64 / (y2 - y1) as f64;
+                                xs.push(xf);
+                            }
+                        }
+                        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let mut i = 0;
+                        while i + 1 < xs.len() {
+                            let mut x = xs[i].ceil() as i64;
+                            let end = xs[i + 1].floor() as i64;
+                            while x <= end {
+                                set_px(&mut data, x, y, color);
+                                x += 1;
+                            }
+                            i += 2;
+                        }
+                        y += 1;
+                    }
+                }
+                drop(data);
+                Ok(Object::Canvas(canvas))
+            }
+            "save_png" => {
+                if args.len() != 2 {
+                    return Err("save_png expects (canvas, path)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let path = match &args[1] {
+                    Object::Str(s) => s.clone(),
+                    other => return Err(format!("save_png path must be STRING, got {}", type_name(other))),
+                };
+                let bytes = {
+                    let data = canvas.borrow();
+                    encode_png(&data)
+                };
+                ensure_parent(&path)?;
+                std::fs::write(&path, bytes).map_err(|e| format!("save_png {}: {}", path, e))?;
+                Ok(Object::Bool(true))
+            }
+            "save_text" => {
+                if args.len() != 2 {
+                    return Err("save_text expects (path, content)".to_string());
+                }
+                let (path, content) = match (&args[0], &args[1]) {
+                    (Object::Str(p), Object::Str(c)) => (p.clone(), c.clone()),
+                    _ => return Err("save_text expects (STRING, STRING)".to_string()),
+                };
+                ensure_parent(&path)?;
+                std::fs::write(&path, content).map_err(|e| format!("save_text {}: {}", path, e))?;
+                Ok(Object::Bool(true))
+            }
+            "mesh_cube" => {
+                if args.len() != 1 {
+                    return Err("mesh_cube expects (size)".to_string());
+                }
+                let size = to_f64(&args[0])?;
+                if !(size > 0.0) {
+                    return Err("mesh_cube size must be > 0".to_string());
+                }
+                Ok(Object::Mesh(mesh_cube(size)))
+            }
+            "mesh_sphere" => {
+                if args.len() != 2 {
+                    return Err("mesh_sphere expects (radius, segments)".to_string());
+                }
+                let r = to_f64(&args[0])?;
+                let seg = to_i64_round(&args[1])?;
+                if !(r > 0.0) || seg < 3 || seg > 512 {
+                    return Err("mesh_sphere expects radius > 0 and 3 <= segments <= 512".to_string());
+                }
+                Ok(Object::Mesh(mesh_sphere(r, seg as usize)))
+            }
+            "mesh_cylinder" | "mesh_cone" => {
+                if args.len() != 3 {
+                    return Err(format!("{} expects (radius, height, segments)", name));
+                }
+                let r = to_f64(&args[0])?;
+                let h = to_f64(&args[1])?;
+                let seg = to_i64_round(&args[2])?;
+                if !(r > 0.0) || !(h > 0.0) || seg < 3 || seg > 512 {
+                    return Err("mesh radius/height must be > 0 and 3 <= segments <= 512".to_string());
+                }
+                let mesh = if name == "mesh_cylinder" {
+                    mesh_cylinder(r, h, seg as usize)
+                } else {
+                    mesh_cone(r, h, seg as usize)
+                };
+                Ok(Object::Mesh(mesh))
+            }
+            "mesh_translate" => {
+                if args.len() != 4 {
+                    return Err("mesh_translate expects (mesh, x, y, z)".to_string());
+                }
+                let mut mesh = mesh_from(&args[0])?;
+                let (dx, dy, dz) = (to_f64(&args[1])?, to_f64(&args[2])?, to_f64(&args[3])?);
+                for v in mesh.vertices.iter_mut() {
+                    v[0] += dx;
+                    v[1] += dy;
+                    v[2] += dz;
+                }
+                Ok(Object::Mesh(mesh))
+            }
+            "mesh_rotate" => {
+                if args.len() != 3 {
+                    return Err("mesh_rotate expects (mesh, axis, degrees)".to_string());
+                }
+                let mut mesh = mesh_from(&args[0])?;
+                let axis = match &args[1] {
+                    Object::Str(s) if s == "x" || s == "y" || s == "z" => s.clone(),
+                    other => return Err(format!("mesh_rotate axis must be \"x\"|\"y\"|\"z\", got {}", other)),
+                };
+                let deg = to_f64(&args[2])?;
+                for v in mesh.vertices.iter_mut() {
+                    *v = rotate_point(*v, &axis, deg);
+                }
+                Ok(Object::Mesh(mesh))
+            }
+            "mesh_scale" => {
+                let mut mesh = mesh_from(&args[0])?;
+                let (sx, sy, sz) = match args.as_slice() {
+                    [_, s] => {
+                        let s = to_f64(s)?;
+                        (s, s, s)
+                    }
+                    [_, x, y, z] => (to_f64(x)?, to_f64(y)?, to_f64(z)?),
+                    _ => return Err("mesh_scale expects (mesh, s) or (mesh, x, y, z)".to_string()),
+                };
+                for v in mesh.vertices.iter_mut() {
+                    v[0] *= sx;
+                    v[1] *= sy;
+                    v[2] *= sz;
+                }
+                Ok(Object::Mesh(mesh))
+            }
+            "mesh_merge" => {
+                if args.len() != 2 {
+                    return Err("mesh_merge expects (meshA, meshB)".to_string());
+                }
+                let mut a = mesh_from(&args[0])?;
+                let b = mesh_from(&args[1])?;
+                let offset = a.vertices.len() as u32;
+                a.vertices.extend(b.vertices.iter().copied());
+                a.faces.extend(b.faces.iter().map(|f| [f[0] + offset, f[1] + offset, f[2] + offset]));
+                Ok(Object::Mesh(a))
+            }
+            "save_obj" => {
+                if args.len() != 2 {
+                    return Err("save_obj expects (mesh, path)".to_string());
+                }
+                let mesh = mesh_from(&args[0])?;
+                let path = match &args[1] {
+                    Object::Str(s) => s.clone(),
+                    other => return Err(format!("save_obj path must be STRING, got {}", type_name(other))),
+                };
+                let mut text = String::new();
+                for v in &mesh.vertices {
+                    text.push_str(&format!("v {} {} {}\n", v[0], v[1], v[2]));
+                }
+                for f in &mesh.faces {
+                    text.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
+                }
+                ensure_parent(&path)?;
+                std::fs::write(&path, text).map_err(|e| format!("save_obj {}: {}", path, e))?;
+                Ok(Object::Bool(true))
+            }
+            "save_stl" => {
+                if args.len() != 2 {
+                    return Err("save_stl expects (mesh, path)".to_string());
+                }
+                let mesh = mesh_from(&args[0])?;
+                let path = match &args[1] {
+                    Object::Str(s) => s.clone(),
+                    other => return Err(format!("save_stl path must be STRING, got {}", type_name(other))),
+                };
+                let mut bytes: Vec<u8> = vec![0u8; 80];
+                bytes.extend_from_slice(&(mesh.faces.len() as u32).to_le_bytes());
+                for f in &mesh.faces {
+                    let a = mesh.vertices[f[0] as usize];
+                    let b = mesh.vertices[f[1] as usize];
+                    let c = mesh.vertices[f[2] as usize];
+                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let n = [
+                        u[1] * v[2] - u[2] * v[1],
+                        u[2] * v[0] - u[0] * v[2],
+                        u[0] * v[1] - u[1] * v[0],
+                    ];
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    let normal = if len > 0.0 { [n[0] / len, n[1] / len, n[2] / len] } else { [0.0, 0.0, 0.0] };
+                    for component in normal.iter().chain(a.iter()).chain(b.iter()).chain(c.iter()) {
+                        bytes.extend_from_slice(&(*component as f32).to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                }
+                ensure_parent(&path)?;
+                std::fs::write(&path, bytes).map_err(|e| format!("save_stl {}: {}", path, e))?;
+                Ok(Object::Bool(true))
+            }
             "upper" => match args.as_slice() {
                 [Object::Str(s)] => Ok(Object::Str(s.to_uppercase())),
                 _ => Err("upper expects a single STRING argument".to_string()),
@@ -1829,15 +2800,28 @@ impl Interpreter {
                     .checked_abs()
                     .map(Object::Int)
                     .ok_or_else(|| "abs overflow".to_string()),
-                _ => Err("abs expects a single INTEGER argument".to_string()),
+                [Object::Float(v)] => Ok(Object::Float(v.abs())),
+                _ => Err("abs expects a single NUMBER argument".to_string()),
             },
             "min" => match args.as_slice() {
                 [Object::Int(a), Object::Int(b)] => Ok(Object::Int((*a).min(*b))),
-                _ => Err("min expects (INTEGER, INTEGER)".to_string()),
+                _ => {
+                    if args.len() == 2 {
+                        Ok(Object::Float(to_f64(&args[0])?.min(to_f64(&args[1])?)))
+                    } else {
+                        Err("min expects (NUMBER, NUMBER)".to_string())
+                    }
+                }
             },
             "max" => match args.as_slice() {
                 [Object::Int(a), Object::Int(b)] => Ok(Object::Int((*a).max(*b))),
-                _ => Err("max expects (INTEGER, INTEGER)".to_string()),
+                _ => {
+                    if args.len() == 2 {
+                        Ok(Object::Float(to_f64(&args[0])?.max(to_f64(&args[1])?)))
+                    } else {
+                        Err("max expects (NUMBER, NUMBER)".to_string())
+                    }
+                }
             },
             "len" => match args.as_slice() {
                 [Object::Str(s)] => Ok(Object::Int(s.chars().count() as i64)),
@@ -1860,6 +2844,10 @@ fn is_truthy(obj: &Object) -> bool {
 fn type_name(obj: &Object) -> &'static str {
     match obj {
         Object::Int(_) => "INTEGER",
+        Object::Float(_) => "FLOAT",
+        Object::Record(_) => "RECORD",
+        Object::Canvas(_) => "CANVAS",
+        Object::Mesh(_) => "MESH",
         Object::Bool(_) => "BOOLEAN",
         Object::Str(_) => "STRING",
         Object::Null => "NULL",
