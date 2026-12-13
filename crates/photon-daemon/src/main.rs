@@ -2396,6 +2396,31 @@ fn make_host(
                 [] => openbot_read_states(),
                 _ => Err("photon.openbot.read_states() takes no arguments".to_string()),
             },
+            "photon.openbot.react" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(message_id), O::Str(emoji)] => {
+                    openbot_react(agent_id, message_id, Some(emoji))
+                }
+                [O::Str(agent_id), O::Str(message_id), O::Null] => {
+                    openbot_react(agent_id, message_id, None)
+                }
+                _ => Err("photon.openbot.react(agentId, messageId, emoji|null)".to_string()),
+            },
+            "photon.openbot.delete_message" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(message_id)] => {
+                    openbot_delete_message(agent_id, message_id)
+                }
+                _ => Err("photon.openbot.delete_message(agentId, messageId)".to_string()),
+            },
+            "photon.openbot.set_pinned" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(message_id), O::Bool(pinned)] => {
+                    openbot_set_pinned(agent_id, message_id, *pinned)
+                }
+                _ => Err("photon.openbot.set_pinned(agentId, messageId, pinned)".to_string()),
+            },
+            "photon.openbot.pinned" => match args.as_slice() {
+                [O::Str(agent_id)] => openbot_pinned(agent_id),
+                _ => Err("photon.openbot.pinned(agentId)".to_string()),
+            },
             "photon.openbot.send" => match args.as_slice() {
                 [O::Str(agent_id), O::Str(text)] => openbot_send(agent_id, text, None),
                 [O::Str(agent_id), O::Str(text), O::Str(client_id)] => {
@@ -4830,6 +4855,361 @@ fn opencode_catalog() -> Result<alloyscript::Object, String> {
         }
     }
     Ok(alloyscript::Object::Array(out))
+}
+
+fn openbot_write_conn() -> Result<rusqlite::Connection, String> {
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+fn openbot_check_pin(conn: &rusqlite::Connection) -> Result<(), String> {
+    let schema_version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), -1) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if schema_version != 73 {
+        return Err(format!(
+            "unsupported OpenBot schema version {} (port pinned to 73)",
+            schema_version
+        ));
+    }
+    Ok(())
+}
+
+fn openbot_react(
+    agent_id: &str,
+    message_id: &str,
+    emoji: Option<&str>,
+) -> Result<alloyscript::Object, String> {
+    openbot_write_gate().map_err(|e| e.to_string())?;
+    let conn = openbot_write_conn().map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<alloyscript::Object, String> {
+        openbot_check_pin(&conn).map_err(|e| e.to_string())?;
+        let thread_id = openbot_thread_for_agent(&conn, agent_id).map_err(|e| e.to_string())?;
+        let msg_json: String = conn
+            .query_row(
+                "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                rusqlite::params![thread_id, message_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| format!("message not found: {}", message_id))?;
+        let mut obj: Value =
+            serde_json::from_str(&msg_json).map_err(|e| format!("message json: {}", e))?;
+        let mut reactions: Vec<Value> = obj
+            .get("reactions")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        reactions.retain(|r| {
+            r.get("actor").and_then(|a| a.get("kind")).and_then(|k| k.as_str()) != Some("user")
+        });
+        let reaction_value = match emoji {
+            Some(e) if !e.is_empty() => {
+                reactions.push(serde_json::json!({"emoji": e, "actor": {"kind": "user"}}));
+                Value::String(e.to_string())
+            }
+            _ => Value::Null,
+        };
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("reactions".into(), Value::Array(reactions));
+            map.insert("reaction".into(), reaction_value);
+        }
+        let (_, now) = now_iso_ms();
+        conn.execute(
+            "UPDATE projection_thread_messages SET message_json = ?1 WHERE thread_id = ?2 AND message_id = ?3",
+            rusqlite::params![obj.to_string(), thread_id, message_id],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM projection_reactions WHERE agent_id = ?1 AND message_id = ?2 AND actor_kind = 'user'",
+            rusqlite::params![agent_id, message_id],
+        ).map_err(|e| e.to_string())?;
+        if let Some(e) = emoji.filter(|e| !e.is_empty()) {
+            let max_seq: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+                [],
+                |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO projection_reactions (agent_id, message_id, emoji, actor_kind, actor_agent_id, updated_at, last_event_sequence) VALUES (?1, ?2, ?3, 'user', '', ?4, ?5)",
+                rusqlite::params![agent_id, message_id, e, now, max_seq],
+            ).map_err(|e| e.to_string())?;
+        }
+        Ok(alloyscript::Object::Bool(true))
+    })();
+    match result {
+        Ok(v) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn openbot_delete_message(
+    agent_id: &str,
+    message_id: &str,
+) -> Result<alloyscript::Object, String> {
+    openbot_write_gate().map_err(|e| e.to_string())?;
+    let conn = openbot_write_conn().map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<alloyscript::Object, String> {
+        openbot_check_pin(&conn).map_err(|e| e.to_string())?;
+        let thread_id = openbot_thread_for_agent(&conn, agent_id).map_err(|e| e.to_string())?;
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            rusqlite::params![thread_id, message_id],
+            |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return Err(format!("message not found: {}", message_id));
+        }
+        let (_, now) = now_iso_ms();
+        conn.execute(
+            "INSERT OR IGNORE INTO projection_deleted_thread_messages (thread_id, message_id, deleted_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![thread_id, message_id, now],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM projection_reactions WHERE agent_id = ?1 AND message_id = ?2",
+            rusqlite::params![agent_id, message_id],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM projection_pinned_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            rusqlite::params![thread_id, message_id],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            rusqlite::params![thread_id, message_id],
+        ).map_err(|e| e.to_string())?;
+        Ok(alloyscript::Object::Bool(true))
+    })();
+    match result {
+        Ok(v) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn openbot_set_pinned(
+    agent_id: &str,
+    message_id: &str,
+    pinned: bool,
+) -> Result<alloyscript::Object, String> {
+    openbot_write_gate().map_err(|e| e.to_string())?;
+    let conn = openbot_write_conn().map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<alloyscript::Object, String> {
+        openbot_check_pin(&conn).map_err(|e| e.to_string())?;
+        let thread_id = openbot_thread_for_agent(&conn, agent_id).map_err(|e| e.to_string())?;
+        if pinned {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                rusqlite::params![thread_id, message_id],
+                |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if exists == 0 {
+                return Err(format!("message not found: {}", message_id));
+            }
+            // Pinner identity: latest user senderMember in thread,
+            // else both-null person pin (schema CHECK allows pairs).
+            let (pinner_id, pinner_name): (Option<String>, Option<String>) = {
+                let mut found = (None, None);
+                let mut stmt = conn.prepare(
+                    "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND author = 'user' ORDER BY ordinal DESC LIMIT 20",
+                ).map_err(|e| e.to_string())?;
+                if let Ok(rows) =
+                    stmt.query_map(rusqlite::params![thread_id], |r| r.get::<_, String>(0))
+                {
+                    for row in rows.flatten() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&row) {
+                            if let Some(sm) = v.get("senderMember") {
+                                let id = sm.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                let name = sm.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                                if !id.is_empty() && !name.is_empty() {
+                                    found = (Some(id.to_string()), Some(name.to_string()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            let (_, now) = now_iso_ms();
+            conn.execute(
+                "INSERT INTO projection_pinned_thread_messages (thread_id, message_id, pinned_at, pinned_by_kind, pinned_by_id, pinned_by_name) VALUES (?1, ?2, ?3, 'person', ?4, ?5) ON CONFLICT(thread_id, message_id) DO UPDATE SET pinned_at = excluded.pinned_at, pinned_by_id = excluded.pinned_by_id, pinned_by_name = excluded.pinned_by_name",
+                rusqlite::params![thread_id, message_id, now, pinner_id, pinner_name],
+            ).map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "DELETE FROM projection_pinned_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                rusqlite::params![thread_id, message_id],
+            ).map_err(|e| e.to_string())?;
+        }
+        Ok(alloyscript::Object::Bool(true))
+    })();
+    match result {
+        Ok(v) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn openbot_pinned(agent_id: &str) -> Result<alloyscript::Object, String> {
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    let thread_id = openbot_thread_for_agent(&conn, agent_id).map_err(|e| e.to_string())?;
+    let thread_title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM projection_threads WHERE thread_id = ?1",
+            rusqlite::params![thread_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let mut stmt = conn.prepare(
+        "SELECT p.message_id, p.pinned_at, p.pinned_by_kind, p.pinned_by_id, p.pinned_by_name, m.author, m.message_json FROM projection_pinned_thread_messages p JOIN projection_thread_messages m ON m.thread_id = p.thread_id AND m.message_id = p.message_id WHERE p.thread_id = ?1 ORDER BY p.pinned_at ASC",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(rusqlite::params![thread_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    }).map_err(|e| e.to_string())?;
+    let mut out: Vec<alloyscript::Object> = Vec::new();
+    for row in rows.flatten() {
+        let (message_id, pinned_at, pinner_kind, pinner_id, pinner_name, author, msg_json) = row;
+        let msg: Value = serde_json::from_str(&msg_json).unwrap_or(Value::Null);
+        let sender = msg.get("senderMember").cloned().unwrap_or(Value::Null);
+        let sender_agent = msg
+            .get("senderAgentId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let pinned_by = if pinner_kind == "agent" {
+            serde_json::json!({"kind": "agent", "agentId": pinner_id.clone().unwrap_or_default()})
+        } else {
+            let sender_val = match (&pinner_id, &pinner_name) {
+                (Some(id), Some(name)) => {
+                    serde_json::json!({"id": id, "name": name})
+                }
+                _ => Value::Null,
+            };
+            serde_json::json!({"kind": "person", "sender": sender_val})
+        };
+        let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+        rec.insert(
+            "messageId".into(),
+            alloyscript::Object::Str(message_id),
+        );
+        rec.insert("taskId".into(), alloyscript::Object::Null);
+        rec.insert(
+            "threadTitle".into(),
+            thread_title
+                .clone()
+                .map(alloyscript::Object::Str)
+                .unwrap_or(alloyscript::Object::Null),
+        );
+        rec.insert("pinnedAt".into(), alloyscript::Object::Str(pinned_at));
+        rec.insert(
+            "pinnedBy".into(),
+            AlloyscriptValue::from_json_value(pinned_by.clone()),
+        );
+        rec.insert(
+            "author".into(),
+            alloyscript::Object::Str(
+                if author == "user" { "user".into() } else { "agent".into() },
+            ),
+        );
+        rec.insert(
+            "sender".into(),
+            AlloyscriptValue::from_json_value(sender.clone()),
+        );
+        rec.insert(
+            "senderAgentId".into(),
+            sender_agent
+                .map(alloyscript::Object::Str)
+                .unwrap_or(alloyscript::Object::Null),
+        );
+        rec.insert(
+            "createdAt".into(),
+            alloyscript::Object::Str(
+                msg.get("createdAt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+        );
+        let text_full = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        rec.insert(
+            "text".into(),
+            alloyscript::Object::Str(text_full.chars().take(1000).collect()),
+        );
+        out.push(alloyscript::Object::Record(rec));
+    }
+    Ok(alloyscript::Object::Array(out))
+}
+
+struct AlloyscriptValue(alloyscript::Object);
+impl AlloyscriptValue {
+    fn from_json_value(v: Value) -> alloyscript::Object {
+        match v {
+            Value::Null => alloyscript::Object::Null,
+            Value::Bool(b) => alloyscript::Object::Bool(b),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    alloyscript::Object::Int(i)
+                } else {
+                    alloyscript::Object::Float(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            Value::String(s) => alloyscript::Object::Str(s),
+            Value::Array(items) => alloyscript::Object::Array(
+                items.into_iter().map(Self::from_json_value).collect(),
+            ),
+            Value::Object(map) => alloyscript::Object::Record(
+                map.into_iter()
+                    .map(|(k, v)| (k, Self::from_json_value(v)))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 fn max_working() -> usize {
