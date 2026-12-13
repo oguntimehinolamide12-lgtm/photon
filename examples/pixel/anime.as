@@ -31,9 +31,7 @@ ellipse_fill(c, 180, 215, 118, 152, hair);
 ellipse_fill(c, 80, 250, 27, 88, hair);
 ellipse_fill(c, 280, 250, 27, 88, hair_dark);
 
-// ears (before face so face overlaps inner edges)
-circle_fill(c, 98, 218, 13, skin);
-circle_fill(c, 262, 218, 13, skin);
+// (ears stay covered by hair, as in the reference)
 
 // neck + body/shirt
 rect_fill(c, 164, 322, 32, 36, skin_shadow);
@@ -46,59 +44,59 @@ polygon_fill(c, [[158, 350], [202, 350], [180, 376]], white);
 line(c, 156, 384, 150, 418, shirt_dark);
 line(c, 204, 384, 210, 418, shirt_dark);
 
-// face
+// face + gently pointed chin (reference proportion)
 ellipse_fill(c, 180, 205, 84, 94, skin);
+polygon_fill(c, [[138, 248], [222, 248], [180, 306]], skin);
 
-// fringe: overlapping hair circles across the forehead + center point
-circle_fill(c, 180, 120, 36, hair);
-circle_fill(c, 132, 134, 30, hair);
-circle_fill(c, 228, 134, 30, hair);
-circle_fill(c, 104, 162, 24, hair);
-circle_fill(c, 256, 162, 24, hair);
-polygon_fill(c, [[170, 116], [190, 116], [180, 154]], hair_dark);
-// hair shine
-ellipse_fill(c, 118, 122, 20, 5, hair_hi);
-ellipse_fill(c, 244, 146, 10, 4, hair_hi);
+// fringe: straight band with scalloped lower edge (reference bangs)
+rect_fill(c, 100, 102, 160, 46, hair);
+circle_fill(c, 114, 146, 15, hair);
+circle_fill(c, 142, 150, 15, hair);
+circle_fill(c, 170, 152, 15, hair);
+circle_fill(c, 198, 150, 15, hair);
+circle_fill(c, 226, 146, 15, hair);
+circle_fill(c, 250, 140, 14, hair);
+// strand highlights (thin lines, not patches)
+line(c, 120, 112, 116, 150, hair_hi);
+line(c, 150, 108, 148, 146, hair_hi);
+line(c, 240, 116, 244, 148, hair_hi);
 
-// brows (double-stroke for weight)
-line(c, 148, 180, 172, 176, hair_dark);
-line(c, 148, 183, 172, 179, hair_dark);
-line(c, 188, 176, 212, 180, hair_dark);
-line(c, 188, 179, 212, 183, hair_dark);
+// (brows hidden under the fringe, as in the reference)
 
-// eyes: white, iris, pupil, highlight, upper lash
-ellipse_fill(c, 146, 210, 17, 22, white);
-ellipse_fill(c, 214, 210, 17, 22, white);
-circle_fill(c, 146, 212, 11, eye_blue);
-circle_fill(c, 214, 212, 11, eye_blue);
-circle_fill(c, 146, 214, 5, eye_dark);
-circle_fill(c, 214, 214, 5, eye_dark);
-circle_fill(c, 142, 206, 3, white);
-circle_fill(c, 210, 206, 3, white);
-line(c, 131, 196, 146, 189, hair_dark);
-line(c, 146, 189, 161, 197, hair_dark);
-line(c, 199, 197, 214, 189, hair_dark);
-line(c, 214, 189, 229, 196, hair_dark);
+// eyes (reference proportion: huge, low, close together):
+// white, iris, dark top shade, pupil, highlights, upper lash
+ellipse_fill(c, 152, 230, 20, 29, white);
+ellipse_fill(c, 208, 230, 20, 29, white);
+circle_fill(c, 152, 232, 14, eye_blue);
+circle_fill(c, 208, 232, 14, eye_blue);
+ellipse_fill(c, 152, 224, 12, 8, eye_dark);
+ellipse_fill(c, 208, 224, 12, 8, eye_dark);
+circle_fill(c, 152, 235, 6, eye_dark);
+circle_fill(c, 208, 235, 6, eye_dark);
+circle_fill(c, 146, 226, 4, white);
+circle_fill(c, 202, 226, 4, white);
+line(c, 132, 216, 152, 207, hair_dark);
+line(c, 152, 207, 172, 216, hair_dark);
+line(c, 188, 216, 208, 207, hair_dark);
+line(c, 208, 207, 228, 216, hair_dark);
 
-// nose + mouth + blush
-line(c, 181, 230, 177, 240, skin_shadow);
-ellipse_fill(c, 180, 260, 10, 5, mouth_c);
-ellipse_fill(c, 180, 263, 6, 3, [255, 130, 140]);
-// iris rings + extra sparkle in the eyes
-circle(c, 146, 212, 11, eye_dark);
-circle(c, 214, 212, 11, eye_dark);
-px(c, 149, 218, white);
-px(c, 217, 218, white);
-// eyelid creases
-line(c, 134, 188, 158, 184, hair_dark);
-line(c, 202, 184, 226, 188, hair_dark);
+// nose + mouth (small, low) + iris rings + secondary sparkle
+line(c, 181, 246, 177, 256, skin_shadow);
+// smile: two-stroke open grin + tongue tip
+line(c, 168, 262, 180, 269, mouth_c);
+line(c, 180, 269, 192, 262, mouth_c);
+ellipse_fill(c, 180, 267, 5, 2, [255, 130, 140]);
+circle(c, 152, 232, 14, eye_dark);
+circle(c, 208, 232, 14, eye_dark);
+px(c, 157, 242, white);
+px(c, 213, 242, white);
 // hair strand lines following the bob
 line(c, 96, 160, 88, 300, hair_dark);
 line(c, 264, 160, 272, 300, hair_dark);
 line(c, 112, 140, 104, 250, hair_hi);
 line(c, 248, 140, 256, 250, hair_hi);
-ellipse_fill(c, 117, 246, 16, 7, blush);
-ellipse_fill(c, 243, 246, 16, 7, blush);
+ellipse_fill(c, 116, 262, 15, 6, blush);
+ellipse_fill(c, 244, 262, 15, 6, blush);
 
 // ribbon (right side) + sparkles
 ellipse_fill(c, 250, 112, 20, 11, [255, 90, 120]);
