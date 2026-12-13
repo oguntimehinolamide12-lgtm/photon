@@ -63,6 +63,10 @@
     <h2>Library <button id="reload" class="secondary" style="font-size:12px;padding:4px 10px">reload</button></h2>
     <div class="grid" id="mods"></div>
   </section>
+  <section id="detail" hidden>
+    <h2>Mod detail <button id="detail-close" class="secondary" style="font-size:12px;padding:4px 10px">close</button></h2>
+    <div id="detail-body" class="meta"></div>
+  </section>
   <section>
     <h2>Status</h2>
     <div id="status">ready</div>
@@ -99,6 +103,44 @@ async function api(path, opts) {
 function post(path, obj) {
   return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
 }
+async function pollJob(jobId) {
+  for (var i = 0; i < 750; i++) {
+    var j = await api('/api/jobs/' + jobId);
+    if (j.status === 'downloading') {
+      var msg = 'downloading… ' + fmtSize(j.downloaded || 0);
+      if (j.total > 0) msg += ' / ' + fmtSize(j.total) + ' (' + Math.round(100 * (j.downloaded || 0) / j.total) + '%)';
+      setStatus(msg);
+    } else if (j.status === 'installing') {
+      setStatus('installing…');
+    } else if (j.status === 'done') {
+      return j.installed || [];
+    } else if (j.status === 'error') {
+      throw new Error(j.error || 'job failed');
+    }
+    await new Promise(function (r) { setTimeout(r, 800); });
+  }
+  throw new Error('job timed out (still running server-side; check library)');
+}
+async function openDetail(slug) {
+  var sec = document.getElementById('detail');
+  var body = document.getElementById('detail-body');
+  sec.hidden = false;
+  body.textContent = 'loading…';
+  try {
+    var a = await post('/api/analyze', { slug: slug });
+    var bins = (a.binary_entries && a.binary_entries.length)
+      ? '<br><span class="err">binaries (never auto-executed): ' + a.binary_entries.map(esc).join(', ') + '</span>' : '';
+    body.innerHTML = '<div class="meta"><b>' + esc(slug) + '</b> — coop: ' + esc(a.coop_rating) +
+      ' · balance: ' + (a.balance_ratio == null ? '—' : Number(a.balance_ratio).toFixed(2)) + '<br>' +
+      'charts: ' + a.chart_count + ' · BF notes: ' + a.bf_notes + ' · Dad notes: ' + a.dad_notes +
+      ' · Dad longest gap: ' + (Math.round((a.dad_longest_gap_ms || 0) / 100) / 10) + 's<br>' +
+      'perf: ' + esc(a.perf_tier) + ' · images: ' + fmtSize(a.image_bytes || 0) + ' · total: ' + fmtSize(a.total_bytes || 0) + '<br>' +
+      'scripts: lua ' + a.lua_files + ' · haxe ' + a.haxe_files + bins + '</div>';
+    sec.scrollIntoView({ behavior: 'smooth' });
+  } catch (e) {
+    body.innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+}
 function coopBadge(r) {
   var cls = r === 'ready' ? 'b-ready' : (r === 'sparse' ? 'b-sparse' : 'b-none');
   var label = r === 'ready' ? '2P-ready' : (r === 'sparse' ? '2P sparse Dad' : 'no Dad chart');
@@ -128,7 +170,7 @@ async function loadMods() {
     if (!d.mods.length) { grid.innerHTML = '<div class="meta">no mods installed yet — search GameBanana above or import a zip.</div>'; return; }
     grid.innerHTML = d.mods.map(function (m) {
       var bal = (m.balance_ratio === null || m.balance_ratio === undefined) ? '—' : Number(m.balance_ratio).toFixed(2);
-      return '<div class="card">' +
+      return '<div class="card" data-slug="' + esc(m.slug) + '">' +
         '<img class="cover" src="' + API + '/api/mod-cover/' + encodeURIComponent(m.slug) + '" alt="" onerror="this.remove()">' +
         '<h3>' + esc(m.name) + '</h3>' +
         '<div class="meta">' + esc(m.slug) + '<br>' +
@@ -149,7 +191,11 @@ async function loadMods() {
 }
 document.getElementById('mods').addEventListener('click', async function (ev) {
   var btn = ev.target.closest('button[data-act]');
-  if (!btn) return;
+  if (!btn) {
+    var card = ev.target.closest('.card[data-slug]');
+    if (card) openDetail(card.getAttribute('data-slug'));
+    return;
+  }
   var slug = btn.getAttribute('data-slug');
   var act = btn.getAttribute('data-act');
   btn.disabled = true;
@@ -180,7 +226,8 @@ document.getElementById('import').onclick = async function () {
   setStatus('importing ' + p + ' …');
   try {
     var d = await post('/api/import', { path: p });
-    setStatus('installed: ' + d.installed.join(', '), 'ok');
+    var installed = await pollJob(d.job_id);
+    setStatus('installed: ' + installed.join(', '), 'ok');
     await loadMods();
   } catch (e) { setStatus('import failed: ' + e.message, 'err'); }
 };
@@ -210,8 +257,9 @@ document.getElementById('results').addEventListener('click', async function (ev)
     btn.disabled = true;
     setStatus('downloading file ' + fid + ' (resumable — slow links OK) …');
     try {
-      var d = await post('/api/gb/install', { mod_id: Number(mid), file_id: Number(fid) });
-      setStatus('installed: ' + d.installed.join(', '), 'ok');
+      var d = await post('/api/gb/install', { mod_id: Number(mid), file_id: Number(fid), expected_size: Number(btn.getAttribute('data-size') || 0) });
+      var installed = await pollJob(d.job_id);
+      setStatus('installed: ' + installed.join(', '), 'ok');
       await loadMods();
     } catch (e) { setStatus('install failed: ' + e.message, 'err'); }
     btn.disabled = false;
@@ -226,12 +274,15 @@ document.getElementById('results').addEventListener('click', async function (ev)
     if (!d.files.length) { slot.innerHTML = '<div class="meta file-row">no downloadable files</div>'; return; }
     slot.innerHTML = d.files.map(function (f) {
       return '<div class="file-row">' + esc(f.filename) + ' · ' + fmtSize(f.size) +
-        ' <button data-install="' + f.id + '" data-mod="' + mid2 + '">Install</button></div>';
+        ' <button data-install="' + f.id + '" data-mod="' + mid2 + '" data-size="' + f.size + '">Install</button></div>';
     }).join('');
   } catch (e) {
     slot.innerHTML = '<div class="meta file-row err">files failed: ' + esc(e.message) + '</div>';
   }
 });
+document.getElementById('detail-close').onclick = function () {
+  document.getElementById('detail').hidden = true;
+};
 loadEngines();
 loadMods();
 </script>

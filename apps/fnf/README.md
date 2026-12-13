@@ -38,7 +38,7 @@ Or skip the daemon: open `http://127.0.0.1:7421/` directly (identical UI).
 
 `GET /api/mods` · `GET /api/engines` · `POST /api/play {slug}` ·
 `POST /api/analyze {slug}` · `POST /api/enable|disable {slug}` ·
-`POST /api/import {path}` · `POST /api/gb/search {query}` ·
+`POST /api/import {path}` (async job → poll `GET /api/jobs/<id>` for download/install progress) · `POST /api/gb/search {query}` ·
 `POST /api/gb/files {mod_id}` · `POST /api/gb/install {mod_id, file_id}`
 
 Play lifecycle: resolve pinned engine → `ldd` preflight (422 +

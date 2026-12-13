@@ -37,9 +37,14 @@ circle_fill(c, 262, 218, 13, skin);
 
 // neck + body/shirt
 rect_fill(c, 164, 322, 32, 36, skin_shadow);
+// chin shadow where face meets neck
+ellipse_fill(c, 180, 328, 16, 7, [238, 178, 138, 150]);
 polygon_fill(c, [[112, 420], [136, 350], [224, 350], [248, 420]], shirt);
 polygon_fill(c, [[200, 350], [224, 350], [248, 420], [200, 420]], shirt_dark);
 polygon_fill(c, [[158, 350], [202, 350], [180, 376]], white);
+// shirt folds
+line(c, 156, 384, 150, 418, shirt_dark);
+line(c, 204, 384, 210, 418, shirt_dark);
 
 // face
 ellipse_fill(c, 180, 205, 84, 94, skin);
@@ -78,6 +83,20 @@ line(c, 214, 189, 229, 196, hair_dark);
 // nose + mouth + blush
 line(c, 181, 230, 177, 240, skin_shadow);
 ellipse_fill(c, 180, 260, 10, 5, mouth_c);
+ellipse_fill(c, 180, 263, 6, 3, [255, 130, 140]);
+// iris rings + extra sparkle in the eyes
+circle(c, 146, 212, 11, eye_dark);
+circle(c, 214, 212, 11, eye_dark);
+px(c, 149, 218, white);
+px(c, 217, 218, white);
+// eyelid creases
+line(c, 134, 188, 158, 184, hair_dark);
+line(c, 202, 184, 226, 188, hair_dark);
+// hair strand lines following the bob
+line(c, 96, 160, 88, 300, hair_dark);
+line(c, 264, 160, 272, 300, hair_dark);
+line(c, 112, 140, 104, 250, hair_hi);
+line(c, 248, 140, 256, 250, hair_hi);
 ellipse_fill(c, 117, 246, 16, 7, blush);
 ellipse_fill(c, 243, 246, 16, 7, blush);
 
