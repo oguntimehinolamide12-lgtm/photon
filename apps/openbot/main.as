@@ -852,6 +852,1370 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     } else {
         null
     }
+} else if (channel == "app:list-installed-fonts") {
+    []
+} else if (channel == "app:open-settings") {
+    null
+} else if (channel == "app:open-update-settings") {
+    null
+} else if (channel == "app:open-external") {
+    null
+} else if (channel == "app:open-url") {
+    null
+} else if (channel == "app:list-external-link-browsers") {
+    []
+} else if (channel == "app:choose-external-link-app") {
+    null
+} else if (channel == "app:open-chat-window") {
+    null
+} else if (channel == "app:chat-windows") {
+    []
+} else if (channel == "app:open-email-window") {
+    null
+} else if (channel == "app:open-dashboard-window") {
+    null
+} else if (channel == "app:quit-shortcut-hint") {
+    null
+} else if (channel == "app:provider-usage-resets") {
+    []
+} else if (channel == "voice:append-stream") {
+    null
+} else if (channel == "voice:cancel-stream") {
+    null
+} else if (channel == "voice:warm-speech") {
+    null
+} else if (channel == "voice:get-server") {
+    null
+} else if (channel == "voice:set-server") {
+    null
+} else if (channel == "voice:server-settings") {
+    null
+} else if (channel == "voice:stop-live") {
+    null
+} else if (channel == "dynamic-island:geometry") {
+    null
+} else if (channel == "dynamic-island:perform-action") {
+    null
+} else if (channel == "dynamic-island:perform-haptic") {
+    null
+} else if (channel == "dynamic-island:open-browser-takeover") {
+    null
+} else if (channel == "dynamic-island:set-interactive") {
+    null
+} else if (channel == "dynamic-island:set-input-region") {
+    null
+} else if (channel == "dynamic-island:set-xwayland") {
+    null
+} else if (channel == "browser-dock:publish-presentation") {
+    null
+} else if (channel == "browser-dock:get-presentation") {
+    null
+} else if (channel == "browser-dock:presentation") {
+    null
+} else if (channel == "browser-dock:perform-action") {
+    null
+} else if (channel == "browser-dock:set-frame") {
+    null
+} else if (channel == "agent-dock:get-presentation") {
+    null
+} else if (channel == "agent-dock:presentation") {
+    null
+} else if (channel == "agent-dock:perform-action") {
+    null
+} else if (channel == "agent-dock:set-interactive") {
+    null
+} else if (channel == "agent-dock:set-input-region") {
+    null
+} else if (channel == "agent-dock:set-extent") {
+    null
+} else if (channel == "agent-dock:set-xwayland") {
+    null
+} else if (channel == "agent-dock:close-chat") {
+    null
+} else if (channel == "agent-dock:drag") {
+    null
+} else if (channel == "computer-use:get-state") {
+    []
+} else if (channel == "computer-use:open-permission-pane") {
+    []
+} else if (channel == "computer-use:close-permission-help") {
+    null
+} else if (channel == "computer-use:get-permission-app") {
+    null
+} else if (channel == "computer-use:start-permission-app-drag") {
+    null
+} else if (channel == "computer-use:reveal-permission-app") {
+    null
+} else if (channel == "mac-automation:request") {
+    []
+} else if (channel == "background-processes:list") {
+    null
+} else if (channel == "background-processes:stop") {
+    null
+} else if (channel == "skills:local-get") {
+    []
+} else if (channel == "skills:local-create") {
+    []
+} else if (channel == "skills:local-revise") {
+    []
+} else if (channel == "skills:list") {
+    []
+} else if (channel == "skills:get") {
+    []
+} else if (channel == "skills:get-by-slug") {
+    []
+} else if (channel == "skills:plugin-catalog") {
+    null
+} else if (channel == "skills:list-mine") {
+    []
+} else if (channel == "skills:choose-package") {
+    null
+} else if (channel == "skills:uninstall") {
+    null
+} else if (channel == "provider-detection:scan-model-servers") {
+    []
+} else if (channel == "provider-detection:scan-agents") {
+    []
+} else if (channel == "acp-registry:search") {
+    []
+} else if (channel == "acp-registry:installed") {
+    []
+} else if (channel == "acp-registry:status") {
+    []
+} else if (channel == "acp-registry:cancel") {
+    null
+} else if (channel == "acp-registry:remove") {
+    null
+} else if (channel == "custom-agents:usage") {
+    []
+} else if (channel == "provider-admin:start-host-sign-in") {
+    null
+} else if (channel == "provider-admin:accounts") {
+    []
+} else if (channel == "provider-admin:start-account-sign-in") {
+    null
+} else if (channel == "provider-admin:cancel-account-sign-in") {
+    null
+} else if (channel == "provider-admin:connect-account-key") {
+    null
+} else if (channel == "provider-admin:submit-account-code-login") {
+    null
+} else if (channel == "provider-admin:cancel-account-code-login") {
+    null
+} else if (channel == "provider-admin:rename-account") {
+    null
+} else if (channel == "provider-admin:remove-account") {
+    null
+} else if (channel == "provider-admin:set-account-pool") {
+    null
+} else if (channel == "provider-admin:set-live-voice-account") {
+    null
+} else if (channel == "provider-admin:usage-resets") {
+    []
+} else if (channel == "provider-admin:sign-out") {
+    null
+} else if (channel == "provider-admin:start-relay-sign-in") {
+    null
+} else if (channel == "provider-admin:start-account-relay-sign-in") {
+    null
+} else if (channel == "provider-admin:open-relay-sign-in") {
+    null
+} else if (channel == "provider-admin:paste-relay-sign-in") {
+    null
+} else if (channel == "provider-admin:list-custom-providers") {
+    []
+} else if (channel == "provider-admin:provider-use") {
+    []
+} else if (channel == "provider-admin:set-provider-use") {
+    []
+} else if (channel == "messaging:connect-slack-workspace") {
+    null
+} else if (channel == "messaging:disconnect-slack-workspace") {
+    null
+} else if (channel == "messaging:reconnect-slack-workspace") {
+    null
+} else if (channel == "messaging:set-slack-enabled") {
+    null
+} else if (channel == "messaging:connect-discord-guild") {
+    null
+} else if (channel == "messaging:disconnect-discord-guild") {
+    null
+} else if (channel == "messaging:reconnect-discord-guild") {
+    null
+} else if (channel == "messaging:set-discord-enabled") {
+    null
+} else if (channel == "messaging:connect-telegram-chat") {
+    null
+} else if (channel == "messaging:disconnect-telegram-chat") {
+    null
+} else if (channel == "messaging:reconnect-telegram-chat") {
+    null
+} else if (channel == "messaging:set-telegram-enabled") {
+    null
+} else if (channel == "messaging:cancel-whatsapp-link") {
+    null
+} else if (channel == "messaging:disconnect-whatsapp-number") {
+    null
+} else if (channel == "messaging:reconnect-whatsapp-number") {
+    null
+} else if (channel == "messaging:set-whatsapp-enabled") {
+    null
+} else if (channel == "messaging:add-whatsapp-sender") {
+    null
+} else if (channel == "messaging:remove-whatsapp-sender") {
+    null
+} else if (channel == "messaging:answer-whatsapp-request") {
+    null
+} else if (channel == "messaging:set-whatsapp-own-number") {
+    null
+} else if (channel == "messaging:set-whatsapp-working-message") {
+    null
+} else if (channel == "messaging:set-whatsapp-status-reactions") {
+    null
+} else if (channel == "messaging:set-whatsapp-sender-read-only") {
+    null
+} else if (channel == "messaging:host-connect") {
+    null
+} else if (channel == "messaging:host-disconnect") {
+    null
+} else if (channel == "messaging:host-reconnect") {
+    null
+} else if (channel == "messaging:host-set-enabled") {
+    null
+} else if (channel == "messaging:host-cancel-whatsapp-link") {
+    null
+} else if (channel == "messaging:host-disconnect-whatsapp-number") {
+    null
+} else if (channel == "messaging:host-reconnect-whatsapp-number") {
+    null
+} else if (channel == "messaging:host-set-whatsapp-enabled") {
+    null
+} else if (channel == "messaging:host-add-whatsapp-sender") {
+    null
+} else if (channel == "messaging:host-remove-whatsapp-sender") {
+    null
+} else if (channel == "messaging:host-answer-whatsapp-request") {
+    null
+} else if (channel == "messaging:host-set-whatsapp-own-number") {
+    null
+} else if (channel == "messaging:host-set-whatsapp-working-message") {
+    null
+} else if (channel == "messaging:host-set-whatsapp-status-reactions") {
+    null
+} else if (channel == "messaging:host-set-whatsapp-sender-read-only") {
+    null
+} else if (channel == "host-admin:rotate-host-key") {
+    null
+} else if (channel == "host-admin:restart-host") {
+    null
+} else if (channel == "host-admin:get-update-status") {
+    null
+} else if (channel == "host-admin:check-for-update") {
+    null
+} else if (channel == "host-admin:start-update") {
+    null
+} else if (channel == "host-admin:cancel-update") {
+    null
+} else if (channel == "host-admin:set-update-settings") {
+    null
+} else if (channel == "host-admin:get-voice-model") {
+    []
+} else if (channel == "host-admin:change-voice-model") {
+    []
+} else if (channel == "host-admin:get-skill-learning") {
+    []
+} else if (channel == "host-admin:set-skill-learning") {
+    []
+} else if (channel == "host-admin:get-provider-environment") {
+    []
+} else if (channel == "host-admin:set-provider-environment") {
+    []
+} else if (channel == "host-admin:get-model-visibility") {
+    []
+} else if (channel == "host-admin:set-model-visibility") {
+    []
+} else if (channel == "host-admin:get-audit-log") {
+    null
+} else if (channel == "github-connector:open-verification") {
+    null
+} else if (channel == "github-connector:open-install") {
+    null
+} else if (channel == "github-connector:host-open-verification") {
+    null
+} else if (channel == "github-connector:host-open-install") {
+    null
+} else if (channel == "password-managers:open-sign-in") {
+    null
+} else if (channel == "password-managers:host-list") {
+    []
+} else if (channel == "password-managers:host-open-sign-in") {
+    null
+} else if (channel == "near-wallet:open-signing") {
+    null
+} else if (channel == "vault:copy") {
+    null
+} else if (channel == "vault:import-csv") {
+    null
+} else if (channel == "vault:host-copy") {
+    null
+} else if (channel == "vault:host-import-csv") {
+    null
+} else if (channel == "onepassword-connector:open-app") {
+    null
+} else if (channel == "hosted-sites:delete") {
+    null
+} else if (channel == "billing:open-portal") {
+    null
+} else if (channel == "credits:open-checkout") {
+    null
+} else if (channel == "license:open-checkout") {
+    null
+} else if (channel == "hosted-servers:delete") {
+    null
+} else if (channel == "hosted-servers:lifecycle") {
+    null
+} else if (channel == "local-servers:restart") {
+    null
+} else if (channel == "local-servers:delete") {
+    null
+} else if (channel == "marketplace-agents:list") {
+    []
+} else if (channel == "marketplace-agents:get") {
+    []
+} else if (channel == "marketplace-agents:get-listing") {
+    []
+} else if (channel == "marketplace-agents:list-mine") {
+    []
+} else if (channel == "agent-templates:preview") {
+    null
+} else if (channel == "agent-templates:unpublish") {
+    null
+} else if (channel == "auth:cancel-mobile-connect") {
+    null
+} else if (channel == "auth:revoke-mobile-connect-link") {
+    null
+} else if (channel == "auth:revoke-account-session") {
+    null
+} else if (channel == "auth:revoke-mobile-connected-device") {
+    null
+} else if (channel == "auth:decline-owner-transfer") {
+    null
+} else if (channel == "auth:unsnooze-extension-sign-in") {
+    null
+} else if (channel == "auth:owner-transfers-changed") {
+    null
+} else if (channel == "auth:extension-sign-in-requests-changed") {
+    null
+} else if (channel == "notifications:test") {
+    null
+} else if (channel == "notifications:open-settings") {
+    null
+} else if (channel == "agent:set-voices") {
+    null
+} else if (channel == "agent:delete") {
+    null
+} else if (channel == "agent:search-conversation-messages") {
+    []
+} else if (channel == "agent:open-message-link") {
+    null
+} else if (channel == "agent:paste-message-link") {
+    null
+} else if (channel == "agent:cancel-message-link") {
+    null
+} else if (channel == "agent:search-conversation-files") {
+    []
+} else if (channel == "agent:set-message-reaction") {
+    null
+} else if (channel == "agent:delete-conversation-message") {
+    null
+} else if (channel == "agent:cancel-wait") {
+    null
+} else if (channel == "agent:acknowledge-failed-turn") {
+    null
+} else if (channel == "agent:cancel-queued-message") {
+    null
+} else if (channel == "agent:steer-queued-message") {
+    null
+} else if (channel == "agent:update-queued-message") {
+    null
+} else if (channel == "agent:reorder-queue") {
+    null
+} else if (channel == "agent:clear-context") {
+    null
+} else if (channel == "agent:delete-history") {
+    null
+} else if (channel == "agent:compact-context") {
+    null
+} else if (channel == "agent:respond-to-prompt") {
+    null
+} else if (channel == "agent:respond-to-approval") {
+    null
+} else if (channel == "agent:respond-to-media-approval") {
+    null
+} else if (channel == "agent:respond-to-credits-hold") {
+    null
+} else if (channel == "agent:set-credits-ask-muted") {
+    null
+} else if (channel == "agent:list-pending-prompts") {
+    []
+} else if (channel == "agent:respond-to-browser-secret") {
+    null
+} else if (channel == "agent:respond-to-browser-takeover") {
+    null
+} else if (channel == "agent:get-memory-selection") {
+    null
+} else if (channel == "agent:list-memories") {
+    []
+} else if (channel == "agent:delete-memory") {
+    null
+} else if (channel == "agent:clear-memories") {
+    null
+} else if (channel == "shared:list-tables") {
+    []
+} else if (channel == "shared:delete-table") {
+    null
+} else if (channel == "agent:delete-routine") {
+    null
+} else if (channel == "agent:list-routine-runs") {
+    []
+} else if (channel == "workflows:delete") {
+    null
+} else if (channel == "workflows:versions") {
+    []
+} else if (channel == "workflows:stop-step") {
+    null
+} else if (channel == "workflows:stop-run") {
+    null
+} else if (channel == "workflows:decide") {
+    null
+} else if (channel == "workflows:set-spot") {
+    null
+} else if (channel == "routine-results:resend") {
+    null
+} else if (channel == "agent:import-attachment-data") {
+    []
+} else if (channel == "agent:choose-attachments") {
+    []
+} else if (channel == "agent:discard-draft-attachment") {
+    null
+} else if (channel == "agent:download-attachments") {
+    null
+} else if (channel == "agent:open-attachment") {
+    null
+} else if (channel == "agent:stop-attachment-download") {
+    null
+} else if (channel == "agent:open-shared-file") {
+    null
+} else if (channel == "agent:open-workspace-file") {
+    null
+} else if (channel == "agent:release-file-preview") {
+    null
+} else if (channel == "agent:add-preview-page") {
+    null
+} else if (channel == "browser:answer-permission") {
+    null
+} else if (channel == "browser:picture-in-picture-dock") {
+    null
+} else if (channel == "browser:picture-in-picture-hide") {
+    null
+} else if (channel == "browser:window-close") {
+    null
+} else if (channel == "browser:window-focus") {
+    null
+} else if (channel == "browser:window-dock") {
+    null
+} else if (channel == "browser:window-model-publish") {
+    null
+} else if (channel == "browser:window-model-get") {
+    null
+} else if (channel == "browser:window-action") {
+    null
+} else if (channel == "browser:local-sign-in-open") {
+    null
+} else if (channel == "browser:http-sign-in-answer") {
+    null
+} else if (channel == "browser:element-notes-change") {
+    null
+} else if (channel == "servers:remove") {
+    null
+} else if (channel == "servers:remove-member") {
+    null
+} else if (channel == "servers:revoke-invite") {
+    null
+} else if (channel == "servers:get-owner-transfer") {
+    null
+} else if (channel == "servers:cancel-owner-transfer") {
+    null
+} else if (channel == "servers:set-typing") {
+    null
+} else if (channel == "servers:set-direct-typing") {
+    null
+} else if (channel == "storage:get-machine-metrics") {
+    null
+} else if (channel == "storage:delete-file") {
+    null
+} else if (channel == "storage:clear") {
+    null
+} else if (channel == "storage:open-file") {
+    null
+} else if (channel == "storage:open-location") {
+    null
+} else if (channel == "storage:get-library-folders") {
+    null
+} else if (channel == "storage:get-removable-runtimes") {
+    []
+} else if (channel == "storage:remove-removable-runtimes") {
+    []
+} else if (channel == "agent-import:choose") {
+    null
+} else if (channel == "agent-import:apply") {
+    []
+} else if (channel == "agent-import:discard") {
+    null
+} else if (channel == "agent-import:read-hermes") {
+    null
+} else if (channel == "agent-import:choose-hermes") {
+    null
+} else if (channel == "agent-import:apply-hermes") {
+    []
+} else if (channel == "agent-import:discard-hermes") {
+    null
+} else if (channel == "instance-transfer:summary") {
+    []
+} else if (channel == "instance-transfer:show-export") {
+    null
+} else if (channel == "instance-transfer:choose") {
+    null
+} else if (channel == "instance-transfer:apply") {
+    []
+} else if (channel == "instance-transfer:discard") {
+    null
+} else if (channel == "instance-transfer:copy") {
+    []
+} else if (channel == "host:revoke-invite") {
+    null
+} else if (channel == "host:remove-member") {
+    null
+} else if (channel == "host:revoke-session") {
+    null
+} else if (channel == "events:delete-routine") {
+    null
+} else if (channel == "events:test-routine") {
+    null
+} else if (channel == "events:set-secret") {
+    null
+} else if (channel == "remote-desktop:open-setup") {
+    null
+} else if (channel == "remote-desktop:select-display") {
+    null
+} else if (channel == "remote-desktop:disconnect") {
+    null
+} else if (channel == "voice:get-model-statuses") {
+    []
+} else if (channel == "auth:list-account-sessions") {
+    []
+} else if (channel == "host:list-members") {
+    []
+} else if (channel == "host:list-invites") {
+    []
+} else if (channel == "host:list-sessions") {
+    []
+} else if (channel == "app:save-setup") {
+    {error: "app:save-setup not available in the Photon port (local mode)"}
+} else if (channel == "app:set-remote-network-route") {
+    {error: "app:set-remote-network-route not available in the Photon port (local mode)"}
+} else if (channel == "app:connect-provider") {
+    {error: "app:connect-provider not available in the Photon port (local mode)"}
+} else if (channel == "app:connect-provider-mainland-china") {
+    {error: "app:connect-provider-mainland-china not available in the Photon port (local mode)"}
+} else if (channel == "app:cancel-provider-sign-in") {
+    {error: "app:cancel-provider-sign-in not available in the Photon port (local mode)"}
+} else if (channel == "app:refresh-agent-providers") {
+    {error: "app:refresh-agent-providers not available in the Photon port (local mode)"}
+} else if (channel == "app:restart-provider") {
+    {error: "app:restart-provider not available in the Photon port (local mode)"}
+} else if (channel == "app:cancel-provider-restart") {
+    {error: "app:cancel-provider-restart not available in the Photon port (local mode)"}
+} else if (channel == "app:choose-installed-cli") {
+    {error: "app:choose-installed-cli not available in the Photon port (local mode)"}
+} else if (channel == "app:update-provider-cli") {
+    {error: "app:update-provider-cli not available in the Photon port (local mode)"}
+} else if (channel == "app:clear-provider-api-key") {
+    {error: "app:clear-provider-api-key not available in the Photon port (local mode)"}
+} else if (channel == "app:get-provider-api-key-state") {
+    {error: "app:get-provider-api-key-state not available in the Photon port (local mode)"}
+} else if (channel == "app:start-provider-code-login") {
+    {error: "app:start-provider-code-login not available in the Photon port (local mode)"}
+} else if (channel == "app:cancel-provider-code-login") {
+    {error: "app:cancel-provider-code-login not available in the Photon port (local mode)"}
+} else if (channel == "app:connect-provider-account") {
+    {error: "app:connect-provider-account not available in the Photon port (local mode)"}
+} else if (channel == "app:connect-provider-account-key") {
+    {error: "app:connect-provider-account-key not available in the Photon port (local mode)"}
+} else if (channel == "app:cancel-provider-account-sign-in") {
+    {error: "app:cancel-provider-account-sign-in not available in the Photon port (local mode)"}
+} else if (channel == "app:rename-provider-account") {
+    {error: "app:rename-provider-account not available in the Photon port (local mode)"}
+} else if (channel == "app:remove-provider-account") {
+    {error: "app:remove-provider-account not available in the Photon port (local mode)"}
+} else if (channel == "app:sign-out-provider") {
+    {error: "app:sign-out-provider not available in the Photon port (local mode)"}
+} else if (channel == "app:reset-provider-usage") {
+    {error: "app:reset-provider-usage not available in the Photon port (local mode)"}
+} else if (channel == "provider-runtimes:download") {
+    {error: "provider-runtimes:download not available in the Photon port (local mode)"}
+} else if (channel == "provider-runtimes:cancel") {
+    {error: "provider-runtimes:cancel not available in the Photon port (local mode)"}
+} else if (channel == "provider-runtimes:measure-download") {
+    {error: "provider-runtimes:measure-download not available in the Photon port (local mode)"}
+} else if (channel == "provider-runtimes:remove-download") {
+    {error: "provider-runtimes:remove-download not available in the Photon port (local mode)"}
+} else if (channel == "voice:download-model") {
+    {error: "voice:download-model not available in the Photon port (local mode)"}
+} else if (channel == "voice:cancel-model-download") {
+    {error: "voice:cancel-model-download not available in the Photon port (local mode)"}
+} else if (channel == "voice:remove-model") {
+    {error: "voice:remove-model not available in the Photon port (local mode)"}
+} else if (channel == "voice:set-settings") {
+    {error: "voice:set-settings not available in the Photon port (local mode)"}
+} else if (channel == "voice:transcribe") {
+    {error: "voice:transcribe not available in the Photon port (local mode)"}
+} else if (channel == "voice:set-api-key") {
+    {error: "voice:set-api-key not available in the Photon port (local mode)"}
+} else if (channel == "voice:finish-stream") {
+    {error: "voice:finish-stream not available in the Photon port (local mode)"}
+} else if (channel == "voice:set-speech-settings") {
+    {error: "voice:set-speech-settings not available in the Photon port (local mode)"}
+} else if (channel == "voice:set-speech-api-key") {
+    {error: "voice:set-speech-api-key not available in the Photon port (local mode)"}
+} else if (channel == "voice:speak") {
+    {error: "voice:speak not available in the Photon port (local mode)"}
+} else if (channel == "voice:keep-recording") {
+    {error: "voice:keep-recording not available in the Photon port (local mode)"}
+} else if (channel == "voice:probe-server") {
+    {error: "voice:probe-server not available in the Photon port (local mode)"}
+} else if (channel == "voice:start-live") {
+    {error: "voice:start-live not available in the Photon port (local mode)"}
+} else if (channel == "skills:local-install") {
+    {error: "skills:local-install not available in the Photon port (local mode)"}
+} else if (channel == "skills:submit") {
+    {error: "skills:submit not available in the Photon port (local mode)"}
+} else if (channel == "skills:install") {
+    {error: "skills:install not available in the Photon port (local mode)"}
+} else if (channel == "skills:set-enabled") {
+    {error: "skills:set-enabled not available in the Photon port (local mode)"}
+} else if (channel == "custom-providers:save") {
+    {error: "custom-providers:save not available in the Photon port (local mode)"}
+} else if (channel == "custom-providers:delete") {
+    {error: "custom-providers:delete not available in the Photon port (local mode)"}
+} else if (channel == "custom-providers:update") {
+    {error: "custom-providers:update not available in the Photon port (local mode)"}
+} else if (channel == "provider-detection:discover-models") {
+    {error: "provider-detection:discover-models not available in the Photon port (local mode)"}
+} else if (channel == "provider-detection:set-settings") {
+    {error: "provider-detection:set-settings not available in the Photon port (local mode)"}
+} else if (channel == "acp-registry:install") {
+    {error: "acp-registry:install not available in the Photon port (local mode)"}
+} else if (channel == "custom-agents:save") {
+    {error: "custom-agents:save not available in the Photon port (local mode)"}
+} else if (channel == "custom-agents:delete") {
+    {error: "custom-agents:delete not available in the Photon port (local mode)"}
+} else if (channel == "custom-agents:check") {
+    {error: "custom-agents:check not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:start-code-login") {
+    {error: "provider-admin:start-code-login not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:submit-code-login") {
+    {error: "provider-admin:submit-code-login not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:cancel-code-login") {
+    {error: "provider-admin:cancel-code-login not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:host-sign-in-status") {
+    {error: "provider-admin:host-sign-in-status not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:cancel-host-sign-in") {
+    {error: "provider-admin:cancel-host-sign-in not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:account-usage") {
+    {error: "provider-admin:account-usage not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:account-sign-in-status") {
+    {error: "provider-admin:account-sign-in-status not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:start-account-code-login") {
+    {error: "provider-admin:start-account-code-login not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:account-code-login-status") {
+    {error: "provider-admin:account-code-login-status not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:set-host-default-provider") {
+    {error: "provider-admin:set-host-default-provider not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:reset-usage") {
+    {error: "provider-admin:reset-usage not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:relay-sign-in-status") {
+    {error: "provider-admin:relay-sign-in-status not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:cancel-relay-sign-in") {
+    {error: "provider-admin:cancel-relay-sign-in not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:get-api-key-state") {
+    {error: "provider-admin:get-api-key-state not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:set-api-key") {
+    {error: "provider-admin:set-api-key not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:clear-api-key") {
+    {error: "provider-admin:clear-api-key not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:download-runtime") {
+    {error: "provider-admin:download-runtime not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:cancel-runtime") {
+    {error: "provider-admin:cancel-runtime not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:save-custom-provider") {
+    {error: "provider-admin:save-custom-provider not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:update-custom-provider") {
+    {error: "provider-admin:update-custom-provider not available in the Photon port (local mode)"}
+} else if (channel == "provider-admin:delete-custom-provider") {
+    {error: "provider-admin:delete-custom-provider not available in the Photon port (local mode)"}
+} else if (channel == "messaging:add-slack-orchestrator") {
+    {error: "messaging:add-slack-orchestrator not available in the Photon port (local mode)"}
+} else if (channel == "messaging:add-discord-orchestrator") {
+    {error: "messaging:add-discord-orchestrator not available in the Photon port (local mode)"}
+} else if (channel == "messaging:list-discord-roles") {
+    {error: "messaging:list-discord-roles not available in the Photon port (local mode)"}
+} else if (channel == "messaging:set-discord-access") {
+    {error: "messaging:set-discord-access not available in the Photon port (local mode)"}
+} else if (channel == "messaging:add-telegram-orchestrator") {
+    {error: "messaging:add-telegram-orchestrator not available in the Photon port (local mode)"}
+} else if (channel == "messaging:add-whatsapp-orchestrator") {
+    {error: "messaging:add-whatsapp-orchestrator not available in the Photon port (local mode)"}
+} else if (channel == "messaging:list-whatsapp-groups") {
+    {error: "messaging:list-whatsapp-groups not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-overview") {
+    {error: "messaging:host-overview not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-add-orchestrator") {
+    {error: "messaging:host-add-orchestrator not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-get-discord-access") {
+    {error: "messaging:host-get-discord-access not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-list-discord-roles") {
+    {error: "messaging:host-list-discord-roles not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-set-discord-access") {
+    {error: "messaging:host-set-discord-access not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-start-whatsapp-link") {
+    {error: "messaging:host-start-whatsapp-link not available in the Photon port (local mode)"}
+} else if (channel == "messaging:host-list-whatsapp-groups") {
+    {error: "messaging:host-list-whatsapp-groups not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:update-identity") {
+    {error: "host-admin:update-identity not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-update-early-access") {
+    {error: "host-admin:set-update-early-access not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-timezone") {
+    {error: "host-admin:set-timezone not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-signal-home") {
+    {error: "host-admin:set-signal-home not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-agent-limit") {
+    {error: "host-admin:set-agent-limit not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-agent-memory-limit") {
+    {error: "host-admin:set-agent-memory-limit not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-memory-review") {
+    {error: "host-admin:set-memory-review not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-browsing-memory") {
+    {error: "host-admin:set-browsing-memory not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-remote-chat-content") {
+    {error: "host-admin:set-remote-chat-content not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-machine-alerts") {
+    {error: "host-admin:set-machine-alerts not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-prompt-cache-ttl") {
+    {error: "host-admin:set-prompt-cache-ttl not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-cache-expiry-compaction") {
+    {error: "host-admin:set-cache-expiry-compaction not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-media-approval-credits") {
+    {error: "host-admin:set-media-approval-credits not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-claude-user-setup") {
+    {error: "host-admin:set-claude-user-setup not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-claude-compact-window") {
+    {error: "host-admin:set-claude-compact-window not available in the Photon port (local mode)"}
+} else if (channel == "host-admin:set-agent-access") {
+    {error: "host-admin:set-agent-access not available in the Photon port (local mode)"}
+} else if (channel == "bitwarden-connector:connect") {
+    {error: "bitwarden-connector:connect not available in the Photon port (local mode)"}
+} else if (channel == "bitwarden-connector:host-connect") {
+    {error: "bitwarden-connector:host-connect not available in the Photon port (local mode)"}
+} else if (channel == "password-managers:connect") {
+    {error: "password-managers:connect not available in the Photon port (local mode)"}
+} else if (channel == "password-managers:cancel") {
+    {error: "password-managers:cancel not available in the Photon port (local mode)"}
+} else if (channel == "password-managers:disconnect") {
+    {error: "password-managers:disconnect not available in the Photon port (local mode)"}
+} else if (channel == "password-managers:host-connect") {
+    {error: "password-managers:host-connect not available in the Photon port (local mode)"}
+} else if (channel == "password-managers:host-cancel") {
+    {error: "password-managers:host-cancel not available in the Photon port (local mode)"}
+} else if (channel == "password-managers:host-disconnect") {
+    {error: "password-managers:host-disconnect not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:create") {
+    {error: "near-wallet:create not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:set-budget") {
+    {error: "near-wallet:set-budget not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:set-agents") {
+    {error: "near-wallet:set-agents not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:deposit") {
+    {error: "near-wallet:deposit not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:save-rule") {
+    {error: "near-wallet:save-rule not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:remove-rule") {
+    {error: "near-wallet:remove-rule not available in the Photon port (local mode)"}
+} else if (channel == "near-wallet:allow-payment") {
+    {error: "near-wallet:allow-payment not available in the Photon port (local mode)"}
+} else if (channel == "vault:save") {
+    {error: "vault:save not available in the Photon port (local mode)"}
+} else if (channel == "vault:delete") {
+    {error: "vault:delete not available in the Photon port (local mode)"}
+} else if (channel == "vault:reveal") {
+    {error: "vault:reveal not available in the Photon port (local mode)"}
+} else if (channel == "vault:host-save") {
+    {error: "vault:host-save not available in the Photon port (local mode)"}
+} else if (channel == "vault:host-delete") {
+    {error: "vault:host-delete not available in the Photon port (local mode)"}
+} else if (channel == "vault:host-reveal") {
+    {error: "vault:host-reveal not available in the Photon port (local mode)"}
+} else if (channel == "onepassword-connector:connect") {
+    {error: "onepassword-connector:connect not available in the Photon port (local mode)"}
+} else if (channel == "onepassword-connector:connect-with-token") {
+    {error: "onepassword-connector:connect-with-token not available in the Photon port (local mode)"}
+} else if (channel == "onepassword-connector:host-connect-with-token") {
+    {error: "onepassword-connector:host-connect-with-token not available in the Photon port (local mode)"}
+} else if (channel == "hosted-sites:publish") {
+    {error: "hosted-sites:publish not available in the Photon port (local mode)"}
+} else if (channel == "hosted-sites:replace") {
+    {error: "hosted-sites:replace not available in the Photon port (local mode)"}
+} else if (channel == "billing:buy-storage") {
+    {error: "billing:buy-storage not available in the Photon port (local mode)"}
+} else if (channel == "billing:preview-plan-change") {
+    {error: "billing:preview-plan-change not available in the Photon port (local mode)"}
+} else if (channel == "billing:change-plan") {
+    {error: "billing:change-plan not available in the Photon port (local mode)"}
+} else if (channel == "billing:request-plan-move") {
+    {error: "billing:request-plan-move not available in the Photon port (local mode)"}
+} else if (channel == "billing:set-details") {
+    {error: "billing:set-details not available in the Photon port (local mode)"}
+} else if (channel == "referral:get-state") {
+    {error: "referral:get-state not available in the Photon port (local mode)"}
+} else if (channel == "credits:transfer") {
+    {error: "credits:transfer not available in the Photon port (local mode)"}
+} else if (channel == "credits:redeem") {
+    {error: "credits:redeem not available in the Photon port (local mode)"}
+} else if (channel == "license:set-users") {
+    {error: "license:set-users not available in the Photon port (local mode)"}
+} else if (channel == "license:change-plan") {
+    {error: "license:change-plan not available in the Photon port (local mode)"}
+} else if (channel == "license:set-renewal") {
+    {error: "license:set-renewal not available in the Photon port (local mode)"}
+} else if (channel == "hosted-servers:create") {
+    {error: "hosted-servers:create not available in the Photon port (local mode)"}
+} else if (channel == "hosted-servers:open-checkout") {
+    {error: "hosted-servers:open-checkout not available in the Photon port (local mode)"}
+} else if (channel == "hosted-servers:open-custom-checkout") {
+    {error: "hosted-servers:open-custom-checkout not available in the Photon port (local mode)"}
+} else if (channel == "hosted-servers:wake") {
+    {error: "hosted-servers:wake not available in the Photon port (local mode)"}
+} else if (channel == "hosted-servers:restart") {
+    {error: "hosted-servers:restart not available in the Photon port (local mode)"}
+} else if (channel == "local-servers:create") {
+    {error: "local-servers:create not available in the Photon port (local mode)"}
+} else if (channel == "marketplace-agents:preview") {
+    {error: "marketplace-agents:preview not available in the Photon port (local mode)"}
+} else if (channel == "marketplace-agents:submit") {
+    {error: "marketplace-agents:submit not available in the Photon port (local mode)"}
+} else if (channel == "marketplace-agents:install") {
+    {error: "marketplace-agents:install not available in the Photon port (local mode)"}
+} else if (channel == "agent-templates:publish") {
+    {error: "agent-templates:publish not available in the Photon port (local mode)"}
+} else if (channel == "agent-templates:get") {
+    {error: "agent-templates:get not available in the Photon port (local mode)"}
+} else if (channel == "agent-templates:install") {
+    {error: "agent-templates:install not available in the Photon port (local mode)"}
+} else if (channel == "auth:request-email-code") {
+    {error: "auth:request-email-code not available in the Photon port (local mode)"}
+} else if (channel == "auth:verify-email-code") {
+    {error: "auth:verify-email-code not available in the Photon port (local mode)"}
+} else if (channel == "auth:update-name") {
+    {error: "auth:update-name not available in the Photon port (local mode)"}
+} else if (channel == "auth:update-avatar") {
+    {error: "auth:update-avatar not available in the Photon port (local mode)"}
+} else if (channel == "auth:update-chat-color") {
+    {error: "auth:update-chat-color not available in the Photon port (local mode)"}
+} else if (channel == "auth:list-mobile-connected-devices") {
+    {error: "auth:list-mobile-connected-devices not available in the Photon port (local mode)"}
+} else if (channel == "auth:accept-owner-transfer") {
+    {error: "auth:accept-owner-transfer not available in the Photon port (local mode)"}
+} else if (channel == "auth:answer-extension-sign-in-request") {
+    {error: "auth:answer-extension-sign-in-request not available in the Photon port (local mode)"}
+} else if (channel == "auth:deny-extension-sign-in-request") {
+    {error: "auth:deny-extension-sign-in-request not available in the Photon port (local mode)"}
+} else if (channel == "update:restart-when-idle") {
+    {error: "update:restart-when-idle not available in the Photon port (local mode)"}
+} else if (channel == "agent:get-analytics") {
+    {error: "agent:get-analytics not available in the Photon port (local mode)"}
+} else if (channel == "host:get-analytics") {
+    {error: "host:get-analytics not available in the Photon port (local mode)"}
+} else if (channel == "agent:mutate-sidebar-layout") {
+    {error: "agent:mutate-sidebar-layout not available in the Photon port (local mode)"}
+} else if (channel == "agent:generate-profile") {
+    {error: "agent:generate-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:save-profile") {
+    {error: "agent:save-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:ask-side-question") {
+    {error: "agent:ask-side-question not available in the Photon port (local mode)"}
+} else if (channel == "agent:save-skill-suggestion") {
+    {error: "agent:save-skill-suggestion not available in the Photon port (local mode)"}
+} else if (channel == "agent:create") {
+    {error: "agent:create not available in the Photon port (local mode)"}
+} else if (channel == "agent:duplicate") {
+    {error: "agent:duplicate not available in the Photon port (local mode)"}
+} else if (channel == "agent:update") {
+    {error: "agent:update not available in the Photon port (local mode)"}
+} else if (channel == "agent:set-avatar") {
+    {error: "agent:set-avatar not available in the Photon port (local mode)"}
+} else if (channel == "agent:read-conversation") {
+    {error: "agent:read-conversation not available in the Photon port (local mode)"}
+} else if (channel == "agent:withdraw-feedback") {
+    {error: "agent:withdraw-feedback not available in the Photon port (local mode)"}
+} else if (channel == "agent:set-message-pinned") {
+    {error: "agent:set-message-pinned not available in the Photon port (local mode)"}
+} else if (channel == "agent:edit-queued-message") {
+    {error: "agent:edit-queued-message not available in the Photon port (local mode)"}
+} else if (channel == "agent:read-pending-approval") {
+    {error: "agent:read-pending-approval not available in the Photon port (local mode)"}
+} else if (channel == "agent:read-media-approval") {
+    {error: "agent:read-media-approval not available in the Photon port (local mode)"}
+} else if (channel == "agent:set-memory-inclusion") {
+    {error: "agent:set-memory-inclusion not available in the Photon port (local mode)"}
+} else if (channel == "agent:create-memory") {
+    {error: "agent:create-memory not available in the Photon port (local mode)"}
+} else if (channel == "agent:update-memory") {
+    {error: "agent:update-memory not available in the Photon port (local mode)"}
+} else if (channel == "agent:create-routine") {
+    {error: "agent:create-routine not available in the Photon port (local mode)"}
+} else if (channel == "agent:update-routine") {
+    {error: "agent:update-routine not available in the Photon port (local mode)"}
+} else if (channel == "agent:test-routine") {
+    {error: "agent:test-routine not available in the Photon port (local mode)"}
+} else if (channel == "agent:automation-run-command") {
+    {error: "agent:automation-run-command not available in the Photon port (local mode)"}
+} else if (channel == "workflows:get") {
+    {error: "workflows:get not available in the Photon port (local mode)"}
+} else if (channel == "workflows:create") {
+    {error: "workflows:create not available in the Photon port (local mode)"}
+} else if (channel == "workflows:rename") {
+    {error: "workflows:rename not available in the Photon port (local mode)"}
+} else if (channel == "workflows:export-file") {
+    {error: "workflows:export-file not available in the Photon port (local mode)"}
+} else if (channel == "workflows:save-graph") {
+    {error: "workflows:save-graph not available in the Photon port (local mode)"}
+} else if (channel == "workflows:version-graph") {
+    {error: "workflows:version-graph not available in the Photon port (local mode)"}
+} else if (channel == "workflows:restore-version") {
+    {error: "workflows:restore-version not available in the Photon port (local mode)"}
+} else if (channel == "workflows:start-run") {
+    {error: "workflows:start-run not available in the Photon port (local mode)"}
+} else if (channel == "workflows:run-step") {
+    {error: "workflows:run-step not available in the Photon port (local mode)"}
+} else if (channel == "workflows:retry-step") {
+    {error: "workflows:retry-step not available in the Photon port (local mode)"}
+} else if (channel == "workflows:runs") {
+    {error: "workflows:runs not available in the Photon port (local mode)"}
+} else if (channel == "workflows:run") {
+    {error: "workflows:run not available in the Photon port (local mode)"}
+} else if (channel == "workflows:step-settings") {
+    {error: "workflows:step-settings not available in the Photon port (local mode)"}
+} else if (channel == "workflows:rotate-webhook-secret") {
+    {error: "workflows:rotate-webhook-secret not available in the Photon port (local mode)"}
+} else if (channel == "workflows:github-options") {
+    {error: "workflows:github-options not available in the Photon port (local mode)"}
+} else if (channel == "workflows:github-history") {
+    {error: "workflows:github-history not available in the Photon port (local mode)"}
+} else if (channel == "workflows:github-run-last-event") {
+    {error: "workflows:github-run-last-event not available in the Photon port (local mode)"}
+} else if (channel == "workflows:keep-picture") {
+    {error: "workflows:keep-picture not available in the Photon port (local mode)"}
+} else if (channel == "workflows:media-price") {
+    {error: "workflows:media-price not available in the Photon port (local mode)"}
+} else if (channel == "workflows:folder-action") {
+    {error: "workflows:folder-action not available in the Photon port (local mode)"}
+} else if (channel == "crm:payments") {
+    {error: "crm:payments not available in the Photon port (local mode)"}
+} else if (channel == "crm:activity") {
+    {error: "crm:activity not available in the Photon port (local mode)"}
+} else if (channel == "crm:apply") {
+    {error: "crm:apply not available in the Photon port (local mode)"}
+} else if (channel == "crm:source-connect") {
+    {error: "crm:source-connect not available in the Photon port (local mode)"}
+} else if (channel == "crm:source-disconnect") {
+    {error: "crm:source-disconnect not available in the Photon port (local mode)"}
+} else if (channel == "crm:source-sync") {
+    {error: "crm:source-sync not available in the Photon port (local mode)"}
+} else if (channel == "email:detect") {
+    {error: "email:detect not available in the Photon port (local mode)"}
+} else if (channel == "email:add-account") {
+    {error: "email:add-account not available in the Photon port (local mode)"}
+} else if (channel == "email:update-account") {
+    {error: "email:update-account not available in the Photon port (local mode)"}
+} else if (channel == "email:remove-account") {
+    {error: "email:remove-account not available in the Photon port (local mode)"}
+} else if (channel == "email:apply") {
+    {error: "email:apply not available in the Photon port (local mode)"}
+} else if (channel == "email:send") {
+    {error: "email:send not available in the Photon port (local mode)"}
+} else if (channel == "email:save-attachment") {
+    {error: "email:save-attachment not available in the Photon port (local mode)"}
+} else if (channel == "email:inline-picture") {
+    {error: "email:inline-picture not available in the Photon port (local mode)"}
+} else if (channel == "email:save-draft") {
+    {error: "email:save-draft not available in the Photon port (local mode)"}
+} else if (channel == "email:delete-draft") {
+    {error: "email:delete-draft not available in the Photon port (local mode)"}
+} else if (channel == "email:enhance") {
+    {error: "email:enhance not available in the Photon port (local mode)"}
+} else if (channel == "email:save-template") {
+    {error: "email:save-template not available in the Photon port (local mode)"}
+} else if (channel == "email:remove-template") {
+    {error: "email:remove-template not available in the Photon port (local mode)"}
+} else if (channel == "email:save-signature") {
+    {error: "email:save-signature not available in the Photon port (local mode)"}
+} else if (channel == "email:remove-signature") {
+    {error: "email:remove-signature not available in the Photon port (local mode)"}
+} else if (channel == "email:set-default-signature") {
+    {error: "email:set-default-signature not available in the Photon port (local mode)"}
+} else if (channel == "email:save-signature-card") {
+    {error: "email:save-signature-card not available in the Photon port (local mode)"}
+} else if (channel == "email:add-picture") {
+    {error: "email:add-picture not available in the Photon port (local mode)"}
+} else if (channel == "email:picture") {
+    {error: "email:picture not available in the Photon port (local mode)"}
+} else if (channel == "email:suggest") {
+    {error: "email:suggest not available in the Photon port (local mode)"}
+} else if (channel == "routine-results:destination") {
+    {error: "routine-results:destination not available in the Photon port (local mode)"}
+} else if (channel == "routine-results:set-destination") {
+    {error: "routine-results:set-destination not available in the Photon port (local mode)"}
+} else if (channel == "routine-results:deliveries") {
+    {error: "routine-results:deliveries not available in the Photon port (local mode)"}
+} else if (channel == "agent:preview-shared-file") {
+    {error: "agent:preview-shared-file not available in the Photon port (local mode)"}
+} else if (channel == "agent:preview-workspace-file") {
+    {error: "agent:preview-workspace-file not available in the Photon port (local mode)"}
+} else if (channel == "agent:list-workspace-directory") {
+    {error: "agent:list-workspace-directory not available in the Photon port (local mode)"}
+} else if (channel == "agent:import-attachments") {
+    {error: "agent:import-attachments not available in the Photon port (local mode)"}
+} else if (channel == "browser:picture-in-picture-open") {
+    {error: "browser:picture-in-picture-open not available in the Photon port (local mode)"}
+} else if (channel == "browser:send-live-view-input") {
+    {error: "browser:send-live-view-input not available in the Photon port (local mode)"}
+} else if (channel == "servers:select") {
+    {error: "servers:select not available in the Photon port (local mode)"}
+} else if (channel == "servers:reorder") {
+    {error: "servers:reorder not available in the Photon port (local mode)"}
+} else if (channel == "servers:set-muted") {
+    {error: "servers:set-muted not available in the Photon port (local mode)"}
+} else if (channel == "servers:set-hidden") {
+    {error: "servers:set-hidden not available in the Photon port (local mode)"}
+} else if (channel == "servers:set-notification-level") {
+    {error: "servers:set-notification-level not available in the Photon port (local mode)"}
+} else if (channel == "servers:join") {
+    {error: "servers:join not available in the Photon port (local mode)"}
+} else if (channel == "servers:preview-invite") {
+    {error: "servers:preview-invite not available in the Photon port (local mode)"}
+} else if (channel == "servers:login") {
+    {error: "servers:login not available in the Photon port (local mode)"}
+} else if (channel == "servers:retry-connection") {
+    {error: "servers:retry-connection not available in the Photon port (local mode)"}
+} else if (channel == "servers:refresh-identity") {
+    {error: "servers:refresh-identity not available in the Photon port (local mode)"}
+} else if (channel == "servers:list-members") {
+    {error: "servers:list-members not available in the Photon port (local mode)"}
+} else if (channel == "servers:update-member") {
+    {error: "servers:update-member not available in the Photon port (local mode)"}
+} else if (channel == "servers:list-invites") {
+    {error: "servers:list-invites not available in the Photon port (local mode)"}
+} else if (channel == "servers:create-invite") {
+    {error: "servers:create-invite not available in the Photon port (local mode)"}
+} else if (channel == "servers:start-owner-transfer") {
+    {error: "servers:start-owner-transfer not available in the Photon port (local mode)"}
+} else if (channel == "servers:read-direct-conversation") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    {threadId: "dm-" + sanitize_id(get(p, "otherMemberId") ?? ""), otherMemberId: get(p, "otherMemberId") ?? "", messages: [], revision: 0, readState: {unreadCount: 0, firstUnreadMessageId: null, throughMessageId: null}}
+} else if (channel == "servers:read-direct-conversation-page") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    {threadId: "dm-" + sanitize_id(get(p, "otherMemberId") ?? ""), otherMemberId: get(p, "otherMemberId") ?? "", messages: [], revision: 0, readState: {unreadCount: 0, firstUnreadMessageId: null, throughMessageId: null}, pageInfo: {hasOlder: false, olderCursor: null}}
+} else if (channel == "servers:send-direct-message") {
+    {error: "servers:send-direct-message not available in the Photon port (local mode)"}
+} else if (channel == "servers:mark-direct-read") {
+    {error: "servers:mark-direct-read not available in the Photon port (local mode)"}
+} else if (channel == "storage:change-library-folders") {
+    {error: "storage:change-library-folders not available in the Photon port (local mode)"}
+} else if (channel == "agent-import:read-skill") {
+    {error: "agent-import:read-skill not available in the Photon port (local mode)"}
+} else if (channel == "agent-import:save-skill") {
+    {error: "agent-import:save-skill not available in the Photon port (local mode)"}
+} else if (channel == "instance-transfer:export") {
+    {error: "instance-transfer:export not available in the Photon port (local mode)"}
+} else if (channel == "host:configure") {
+    {error: "host:configure not available in the Photon port (local mode)"}
+} else if (channel == "host:update-identity") {
+    {error: "host:update-identity not available in the Photon port (local mode)"}
+} else if (channel == "host:create-invite") {
+    {error: "host:create-invite not available in the Photon port (local mode)"}
+} else if (channel == "host:update-member") {
+    {error: "host:update-member not available in the Photon port (local mode)"}
+} else if (channel == "host:set-remote-control-policy") {
+    {error: "host:set-remote-control-policy not available in the Photon port (local mode)"}
+} else if (channel == "events:list-routines") {
+    {error: "events:list-routines not available in the Photon port (local mode)"}
+} else if (channel == "events:save-routine") {
+    {error: "events:save-routine not available in the Photon port (local mode)"}
+} else if (channel == "events:rotate-secret") {
+    {error: "events:rotate-secret not available in the Photon port (local mode)"}
+} else if (channel == "events:give-secret-to-agent") {
+    {error: "events:give-secret-to-agent not available in the Photon port (local mode)"}
+} else if (channel == "events:send-test-event") {
+    {error: "events:send-test-event not available in the Photon port (local mode)"}
+} else if (channel == "events:list-activity") {
+    {error: "events:list-activity not available in the Photon port (local mode)"}
+} else if (channel == "events:list-routine-runs") {
+    {error: "events:list-routine-runs not available in the Photon port (local mode)"}
+} else if (channel == "remote-desktop:test") {
+    {error: "remote-desktop:test not available in the Photon port (local mode)"}
+} else if (channel == "remote-desktop:connect") {
+    {error: "remote-desktop:connect not available in the Photon port (local mode)"}
+} else if (channel == "app:get-remote-network-route") {
+    {route: "openbot", tailscaleConnected: false}
+} else if (channel == "maintenance:export-data") {
+    {saved: false}
+} else if (channel == "maintenance:export-diagnostics") {
+    {saved: false}
+} else if (channel == "provider-runtimes:check-for-updates") {
+    {revision: 0, providers: {codex: runtime_ready, claude: runtime_ready, grok: runtime_ready, opencode: runtime_ready, antigravity: runtime_ready, cursor: runtime_ready, cline: runtime_ready, kimi: runtime_ready, pi: runtime_ready, muse: runtime_ready, devin: runtime_ready, copilot: runtime_ready, mistral: runtime_ready}, toolRuntimes: {bun: runtime_ready}}
+} else if (channel == "voice:get-model-status") {
+    {modelId: "parakeet-tdt-0.6b-v3", phase: "missing", progress: null, message: null}
+} else if (channel == "voice:prepare-model") {
+    {modelId: "parakeet-tdt-0.6b-v3", phase: "missing", progress: null, message: null}
+} else if (channel == "voice:get-speech-model-status") {
+    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+} else if (channel == "voice:download-speech-model") {
+    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+} else if (channel == "voice:cancel-speech-model-download") {
+    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+} else if (channel == "voice:remove-speech-model") {
+    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+} else if (channel == "dynamic-island:get-presentation") {
+    {serverId: "local", mode: "idle"}
+} else if (channel == "agent-dock:list-displays") {
+    []
+} else if (channel == "provider-detection:get-settings") {
+    {enabled: true, addresses: [], folders: [], hiddenIds: []}
+} else if (channel == "provider-admin:get-runtimes") {
+    {revision: 0, providers: {codex: runtime_ready, claude: runtime_ready, grok: runtime_ready, opencode: runtime_ready, antigravity: runtime_ready, cursor: runtime_ready, cline: runtime_ready, kimi: runtime_ready, pi: runtime_ready, muse: runtime_ready, devin: runtime_ready, copilot: runtime_ready, mistral: runtime_ready}, toolRuntimes: {bun: runtime_ready}}
+} else if (channel == "provider-admin:check-runtime-updates") {
+    {revision: 0, providers: {codex: runtime_ready, claude: runtime_ready, grok: runtime_ready, opencode: runtime_ready, antigravity: runtime_ready, cursor: runtime_ready, cline: runtime_ready, kimi: runtime_ready, pi: runtime_ready, muse: runtime_ready, devin: runtime_ready, copilot: runtime_ready, mistral: runtime_ready}, toolRuntimes: {bun: runtime_ready}}
+} else if (channel == "messaging:get-whatsapp-link-state") {
+    {status: "idle", qr: null, code: null, workspaceId: null, error: null}
+} else if (channel == "messaging:host-get-whatsapp-overview") {
+    {connections: []}
+} else if (channel == "messaging:host-get-whatsapp-link-state") {
+    {status: "idle", qr: null, code: null, workspaceId: null, error: null}
+} else if (channel == "host-admin:check-release") {
+    {currentVersion: "0.84.0", latestVersion: null, phase: "idle", method: "unavailable"}
+} else if (channel == "github-connector:connect") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "github-connector:cancel") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "github-connector:disconnect") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "github-connector:host-status") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "github-connector:host-connect") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "github-connector:host-cancel") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "github-connector:host-disconnect") {
+    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+} else if (channel == "bitwarden-connector:disconnect") {
+    {connected: false, connecting: false, serverUrl: null, error: null}
+} else if (channel == "bitwarden-connector:host-status") {
+    {connected: false, connecting: false, serverUrl: null, error: null}
+} else if (channel == "bitwarden-connector:host-disconnect") {
+    {connected: false, connecting: false, serverUrl: null, error: null}
+} else if (channel == "near-wallet:renew-grant") {
+    {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "near-wallet:freeze") {
+    {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "near-wallet:unfreeze") {
+    {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "near-wallet:cancel-signing") {
+    {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "near-wallet:check-backup") {
+    {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "near-wallet:disconnect") {
+    {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "onepassword-connector:check-setup") {
+    {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
+} else if (channel == "onepassword-connector:install-cli") {
+    {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
+} else if (channel == "onepassword-connector:cancel") {
+    {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
+} else if (channel == "onepassword-connector:disconnect") {
+    {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
+} else if (channel == "onepassword-connector:host-status") {
+    {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
+} else if (channel == "onepassword-connector:host-disconnect") {
+    {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
+} else if (channel == "update:check") {
+    {phase: "unsupported", currentVersion: "0.84.0", availableVersion: null, progress: null, checkedAt: null, message: null, errorCode: null}
+} else if (channel == "update:download") {
+    {phase: "unsupported", currentVersion: "0.84.0", availableVersion: null, progress: null, checkedAt: null, message: null, errorCode: null}
+} else if (channel == "update:install") {
+    {phase: "unsupported", currentVersion: "0.84.0", availableVersion: null, progress: null, checkedAt: null, message: null, errorCode: null}
+} else if (channel == "update:cancel-scheduled-restart") {
+    {phase: "unsupported", currentVersion: "0.84.0", availableVersion: null, progress: null, checkedAt: null, message: null, errorCode: null}
+} else if (channel == "update:cancel-idle-restart") {
+    {phase: "unsupported", currentVersion: "0.84.0", availableVersion: null, progress: null, checkedAt: null, message: null, errorCode: null}
+} else if (channel == "update:restart-now") {
+    {phase: "unsupported", currentVersion: "0.84.0", availableVersion: null, progress: null, checkedAt: null, message: null, errorCode: null}
+} else if (channel == "servers:get-presence") {
+    {serverId: "local", members: [{id: "local-user", username: "you", email: null, role: "owner", createdAt: "2026-01-01T00:00:00.000Z", disabled: false, online: true, typingAgentId: null}], updatedAt: "2026-12-13T00:00:00.000Z"}
+} else if (channel == "host:rotate-identity-key") {
+    {phase: "unconfigured", configured: false, enabledOnLaunch: false, serverId: null, serverName: null, apiUrl: null, logoUrl: null, appearance: null, apiOnline: false, remoteDesktopReady: false, remoteDesktopScreenRecordingDenied: false, remoteDesktopNeedsX11Session: false, remoteDesktopUnattended: false, remoteDesktopActiveSessions: 0, remoteDesktopMaxSessions: 0, message: null}
+} else if (channel == "host:get-presence") {
+    {serverId: "local", members: [{id: "local-user", username: "you", email: null, role: "owner", createdAt: "2026-01-01T00:00:00.000Z", disabled: false, online: true, typingAgentId: null}], updatedAt: "2026-12-13T00:00:00.000Z"}
+} else if (channel == "host:start") {
+    {phase: "unconfigured", configured: false, enabledOnLaunch: false, serverId: null, serverName: null, apiUrl: null, logoUrl: null, appearance: null, apiOnline: false, remoteDesktopReady: false, remoteDesktopScreenRecordingDenied: false, remoteDesktopNeedsX11Session: false, remoteDesktopUnattended: false, remoteDesktopActiveSessions: 0, remoteDesktopMaxSessions: 0, message: null}
+} else if (channel == "host:stop") {
+    {phase: "unconfigured", configured: false, enabledOnLaunch: false, serverId: null, serverName: null, apiUrl: null, logoUrl: null, appearance: null, apiOnline: false, remoteDesktopReady: false, remoteDesktopScreenRecordingDenied: false, remoteDesktopNeedsX11Session: false, remoteDesktopUnattended: false, remoteDesktopActiveSessions: 0, remoteDesktopMaxSessions: 0, message: null}
+} else if (channel == "host:recheck-screen-recording") {
+    {phase: "unconfigured", configured: false, enabledOnLaunch: false, serverId: null, serverName: null, apiUrl: null, logoUrl: null, appearance: null, apiOnline: false, remoteDesktopReady: false, remoteDesktopScreenRecordingDenied: false, remoteDesktopNeedsX11Session: false, remoteDesktopUnattended: false, remoteDesktopActiveSessions: 0, remoteDesktopMaxSessions: 0, message: null}
+} else if (channel == "host:stop-remote-control") {
+    {phase: "unconfigured", configured: false, enabledOnLaunch: false, serverId: null, serverName: null, apiUrl: null, logoUrl: null, appearance: null, apiOnline: false, remoteDesktopReady: false, remoteDesktopScreenRecordingDenied: false, remoteDesktopNeedsX11Session: false, remoteDesktopUnattended: false, remoteDesktopActiveSessions: 0, remoteDesktopMaxSessions: 0, message: null}
+} else if (channel == "host-admin:get-release-status") {
+    null
+} else if (channel == "auth:get-mobile-connect-link") {
+    null
+} else if (channel == "voice:get-settings") {
+    {modelId: "parakeet-tdt-0.6b-v3", language: "automatic", preferredLanguages: null, saved: false}
+} else if (channel == "voice:get-speech-settings") {
+    {readReplies: false, modelId: "supertonic-3", voice: "F1", elevenLabsVoice: "alice", xaiVoice: "eve", speed: 1, codexLive: false, codexLiveVoice: null, turnPauseMs: 1500}
+} else if (channel == "host-admin:get-update-early-access") {
+    {earlyAccess: false, stagedRollout: false}
+} else if (channel == "host-admin:get-timezone") {
+    {timezone: null, systemTimezone: "Africa/Lagos"}
+} else if (channel == "host-admin:get-signal-home") {
+    {preferred: null, current: null, homes: []}
+} else if (channel == "host-admin:get-agent-memory-limit") {
+    {limit: 64, choices: [64, 128, 256, 512]}
+} else if (channel == "host-admin:get-memory-review") {
+    {interval: 86400000, choices: [0, 3600000, 86400000, 604800000]}
+} else if (channel == "host-admin:get-browsing-memory") {
+    {enabled: false}
+} else if (channel == "host-admin:get-machine-alerts") {
+    {diskPercent: 90, memoryPercent: 90, cpuPercent: 90, responsibleMemberId: null}
+} else if (channel == "host-admin:get-prompt-cache-ttl") {
+    {ttl: "5m"}
+} else if (channel == "host-admin:get-cache-expiry-compaction") {
+    {enabled: false}
+} else if (channel == "host-admin:get-media-approval-credits") {
+    {agents: true, askWhenBlocked: true, credits: 0, imageModel: null, videoModel: null}
+} else if (channel == "host-admin:get-claude-user-setup") {
+    {enabled: false}
+} else if (channel == "host-admin:get-claude-compact-window") {
+    {tokens: null}
+} else if (channel == "host-admin:get-agent-access") {
+    {revision: 0, mine: {}}
+} else if (channel == "github-connector:repositories") {
+    {repositories: [], total: 0}
+} else if (channel == "github-connector:host-repositories") {
+    {repositories: [], total: 0}
+} else if (channel == "link-account:status") {
+    {state: "disconnected", email: null, error: null}
+} else if (channel == "link-account:connect") {
+    {state: "disconnected", email: null, error: null}
+} else if (channel == "link-account:cancel") {
+    {state: "disconnected", email: null, error: null}
+} else if (channel == "link-account:disconnect") {
+    {state: "disconnected", email: null, error: null}
+} else if (channel == "vault:list") {
+    {status: "unavailable", items: []}
+} else if (channel == "vault:reset") {
+    {status: "unavailable", items: []}
+} else if (channel == "vault:codes") {
+    {codes: []}
+} else if (channel == "vault:host-list") {
+    {status: "unavailable", items: []}
+} else if (channel == "vault:host-reset") {
+    {status: "unavailable", items: []}
+} else if (channel == "vault:host-codes") {
+    {codes: []}
+} else if (channel == "hosted-sites:list") {
+    {sites: [], limit: 0, used: 0}
+} else if (channel == "routine-feed:get") {
+    {url: null}
+} else if (channel == "routine-feed:create") {
+    {url: null}
+} else if (channel == "routine-feed:remove") {
+    {url: null}
+} else if (channel == "billing:get-details") {
+    {country: null, vatId: null}
+} else if (channel == "credits:get-activity") {
+    {entries: []}
+} else if (channel == "credits:get-catalog") {
+    {models: []}
+} else if (channel == "license:get-state") {
+    {available: false, currency: null, license: null, used: 0, users: [], coveredBy: []}
+} else if (channel == "hosted-servers:plans") {
+    {plans: []}
+} else if (channel == "hosted-servers:create-server-claim") {
+    {error: "hosted-servers:create-server-claim not available in the Photon port (local mode)"}
+} else if (channel == "auth:retry") {
+    {status: "signed_in", user: {id: "local-user", email: "local@photon", name: null, avatarUrl: null}}
+} else if (channel == "auth:create-mobile-connect") {
+    {error: "auth:create-mobile-connect not available in the Photon port (local mode)"}
+} else if (channel == "auth:create-mobile-connect-link") {
+    {error: "auth:create-mobile-connect-link not available in the Photon port (local mode)"}
+} else if (channel == "auth:logout") {
+    {error: "auth:logout not available in the Photon port (local mode)"}
+} else if (channel == "auth:open-company-sign-in") {
+    {error: "auth:open-company-sign-in not available in the Photon port (local mode)"}
+} else if (channel == "agent:read-credits-ask-muted") {
+    {muted: false}
+} else if (channel == "workflows:github-catalog") {
+    {connected: false, repositories: []}
+} else if (channel == "workflows:media-providers") {
+    {sunra: false, higgsfield: false, accounts: []}
+} else if (channel == "workflows:media-credits") {
+    {sunra: null, higgsfield: null, accounts: []}
+} else if (channel == "workflows:media-catalog") {
+    {models: []}
+} else if (channel == "workflows:folders") {
+    {revision: 0, folders: [], placement: {}}
+} else if (channel == "email:templates") {
+    {templates: [], signatures: [], defaults: []}
+} else if (channel == "email:signature-cards") {
+    {cards: []}
+} else if (channel == "routine-results:options") {
+    []
+} else if (channel == "host:get-remote-control-policy") {
+    {access: "owner", askOnHost: true}
+} else if (channel == "events:get-status") {
+    {supported: false, connected: false}
+} else if (channel == "app:get-sent-message-stats") {
+    let r = photon.sqlite.query(DB, "SELECT COUNT(*) AS c, MIN(created_at) AS first_at FROM projection_thread_messages WHERE author = 'user'");
+    let row = if (len(r) > 0) { r[0] } else { {c: 0, first_at: null} };
+    {firstSentAt: row.first_at ?? null, sentCount: row.c ?? 0}
+} else if (channel == "voice:start-stream") {
+    {error: "voice streaming not available in the Photon port"}
+} else if (channel == "provider-admin:host-default-provider") {
+    let setup = read_json_file(CFG + "openbot-setup-v2.json");
+    let provs = ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"];
+    let pp = get(setup, "preferredProvider") ?? null;
+    {preferredProvider: if (pp in provs) { pp } else { null }, preferredModel: get(setup, "preferredModel") ?? null}
+} else if (channel == "messaging:host-add-whatsapp-orchestrator") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    {agentId: sanitize_id(get(p, "agentId") ?? ""), sectionId: null}
+} else if (channel == "host-admin:get-agent-limit") {
+    let r = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agents");
+    {limit: null, defaultLimit: 16, agentCount: if (len(r) > 0) { r[0].c ?? 0 } else { 0 }}
+} else if (channel == "hosted-sites:choose-directory") {
+    {error: "hosted-sites:choose-directory not available in the Photon port (local mode)"}
 } else {
     {error: "unimplemented channel: " + channel}
 };
