@@ -41,6 +41,25 @@ let sanitize_id = fn(s) {
 
 let sql_str = fn(s) { "'" + replace(s, "'", "''") + "'" };
 
+// Mirrors preload isAgentModel: /^[A-Za-z0-9][A-Za-z0-9._:/[\],=-]*$/, len<=160.
+let valid_model_id = fn(s) {
+    if (type(s) != "STRING" || len(s) == 0 || len(s) > 160) {
+        false
+    } else {
+        let ok = true;
+        let i = 0;
+        for (ch in s) {
+            let good = contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/[],=-", ch);
+            if (i == 0 && !contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", ch)) {
+                good = false;
+            }
+            if (!good) { ok = false; }
+            i = i + 1;
+        }
+        ok
+    }
+};
+
 let b64url_encode = fn(text) {
     let b = replace(replace(base64_encode(text), "+", "-"), "/", "_");
     let end = len(b);
@@ -267,17 +286,17 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
             let outs = get(caps, "output") ?? [];
             "text" in outs
         });
-        catalog = unique(map(slice(text_models, 0, 40), fn(m) {
+        catalog = filter(unique(map(slice(text_models, 0, 40), fn(m) {
             let mid = get(m, "modelID") ?? get(m, "id") ?? "unknown";
             {
                 provider: "opencode",
                 id: "opencode/" + mid,
-                name: mid,
+                name: slice(mid, 0, 100),
                 description: "OpenCode catalog",
                 defaultReasoningEffort: "medium",
                 supportedReasoningEfforts: ["low", "medium", "high"]
             }
-        }));
+        })), fn(o) { valid_model_id(o.id); });
     } catch (e) { catalog = []; }
     if (len(catalog) > 0) { catalog } else { fallback }
 } else if (channel == "agent:list-conversation-reads") {
