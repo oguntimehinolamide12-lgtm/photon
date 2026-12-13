@@ -20,6 +20,132 @@ gi.require_version("WebKit2", "4.1")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gtk, WebKit2, GLib, Gio, GdkPixbuf
 
+if len(sys.argv) > 1 and sys.argv[1] == "--serve":
+    # Persistent render session for the Photon daemon's live-view
+    # streaming: one WebView, line-delimited JSON commands on stdin,
+    # one JSON line per response on stdout.
+    #   {"op":"load","url":"https://…"}      -> {ok,url,title}
+    #   {"op":"shot","format":"png"|"jpeg"}  -> {ok,width,height,dataB64}
+    #   {"op":"text"}                        -> {ok,title,url,text,links}
+    import base64 as _b64
+    import io as _io
+    import time as _time
+
+    _win = Gtk.Window()
+    _view = WebKit2.WebView()
+    _win.add(_view)
+    _win.show_all()
+
+    def _pump_until_loaded(timeout=20.0):
+        ctx = GLib.MainContext.default()
+        start = _time.time()
+        while _time.time() - start < timeout:
+            while ctx.pending():
+                ctx.iteration(False)
+            ctx.iteration(True)
+            if _view.get_load_status() == WebKit2.LoadStatus.FINISHED:
+                return True
+            _time.sleep(0.05)
+        return _view.get_load_status() == WebKit2.LoadStatus.FINISHED
+
+    def _shot(fmt):
+        result = {}
+        done = {"v": False}
+
+        def _cb(_v, res, _d=None):
+            try:
+                surface = _view.get_snapshot_finish(res)
+                result["width"] = surface.get_width()
+                result["height"] = surface.get_height()
+                if fmt == "jpeg":
+                    tmp = "/tmp/photon-serve-shot.png"
+                    surface.write_to_png(tmp)
+                    from PIL import Image
+                    buf = _io.BytesIO()
+                    Image.open(tmp).convert("RGB").save(buf, "JPEG", quality=80)
+                    result["dataB64"] = _b64.b64encode(buf.getvalue()).decode()
+                else:
+                    tmp = "/tmp/photon-serve-shot.png"
+                    surface.write_to_png(tmp)
+                    with open(tmp, "rb") as fh:
+                        result["dataB64"] = _b64.b64encode(fh.read()).decode()
+                result["ok"] = True
+            except Exception as e:
+                result["ok"] = False
+                result["error"] = str(e)
+            done["v"] = True
+
+        _view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.NONE, Gio.Cancellable(), _cb, None)
+        ctx = GLib.MainContext.default()
+        start = _time.time()
+        while not done["v"] and _time.time() - start < 15:
+            while ctx.pending():
+                ctx.iteration(False)
+            ctx.iteration(True)
+            _time.sleep(0.03)
+        if not done["v"]:
+            return {"ok": False, "error": "snapshot timeout"}
+        return result
+
+    def _text():
+        out = {}
+        done = {"v": False}
+
+        def _cb(_v, res, _d=None):
+            try:
+                val = _view.evaluate_javascript_finish(res)
+                out.update(json.loads(val.to_string()))
+                out["ok"] = True
+            except Exception as e:
+                out["ok"] = False
+                out["error"] = str(e)
+            done["v"] = True
+
+        _view.evaluate_javascript(
+            """JSON.stringify({title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 60000), links: Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map(a => ({text: (a.innerText || '').trim().slice(0, 120), href: a.href}))})""",
+            -1, None, None, None, _cb, None,
+        )
+        ctx = GLib.MainContext.default()
+        start = _time.time()
+        while not done["v"] and _time.time() - start < 15:
+            while ctx.pending():
+                ctx.iteration(False)
+            ctx.iteration(True)
+            _time.sleep(0.03)
+        return out
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except Exception:
+            print(json.dumps({"ok": False, "error": "bad json"}), flush=True)
+            continue
+        op = cmd.get("op")
+        try:
+            if op == "load":
+                _view.load_uri(cmd["url"])
+                ok = _pump_until_loaded()
+                print(json.dumps({"ok": bool(ok), "url": _view.get_uri(), "title": _view.get_title() or ""}), flush=True)
+            elif op == "shot":
+                r = _shot(cmd.get("format", "png"))
+                r["url"] = _view.get_uri()
+                print(json.dumps(r), flush=True)
+            elif op == "text":
+                r = _text()
+                r["url"] = _view.get_uri()
+                print(json.dumps(r), flush=True)
+            elif op == "eval":
+                r = {"ok": False, "error": "eval not supported in serve mode"}
+                print(json.dumps(r), flush=True)
+            else:
+                print(json.dumps({"ok": False, "error": f"unknown op {op}"}), flush=True)
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+    sys.exit(0)
+
 url = sys.argv[1]
 mode = sys.argv[2] if len(sys.argv) > 2 else "text"
 out_path = sys.argv[3] if len(sys.argv) > 3 else None

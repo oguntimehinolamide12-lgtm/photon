@@ -118,6 +118,16 @@
       eventSource.onmessage = function (ev) {
         var msg;
         try { msg = JSON.parse(ev.data); } catch (e) { return; }
+        // Live-view frames arrive base64 over SSE; the preload
+        // decoder requires a real Uint8Array.
+        if (msg.channel === "browser:live-view-event" && msg.value && typeof msg.value.image === "string") {
+          try {
+            var bin = atob(msg.value.image);
+            var bytes = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            msg.value.image = bytes;
+          } catch (e) { /* leave as-is; decoder will surface the error */ }
+        }
         var set = listeners.get(msg.channel);
         if (!set) return;
         for (var handler of Array.from(set)) {
@@ -184,15 +194,14 @@
       });
     }
     // Browser panel: keep display-state listeners fresh after tab
-    // mutations, and open a real browser tab for the page (the
-    // Electron BrowserView surface has no Photon equivalent yet).
+    // mutations. The live page itself renders INSIDE the panel via
+    // streamed frame events (daemon WebKit session -> SSE ->
+    // browser:live-view-event), same surface as the old Chromium
+    // BrowserView — no external window.
     if (channel === "browser:open" || channel === "browser:navigate" || channel === "browser:close" || channel === "browser:activate") {
       invoke("browser:get-display-state").then(function (state) {
         dispatchLocal("browser:display-state-event", state);
       }).catch(function () {});
-      if (channel === "browser:open" && value && value.url) {
-        try { window.open(value.url, "_blank", "noopener"); } catch (e) { /* popup blocked */ }
-      }
     }
   }
 

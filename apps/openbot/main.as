@@ -426,8 +426,13 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "browser:release-control") {
     null
 } else if (channel == "browser:start-live-view") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let tid = if (type(p) == "STRING") { p } else { get(p, "tabId") ?? "" };
+    photon.browser.live_start(tid);
     null
 } else if (channel == "browser:stop-live-view") {
+    photon.browser.live_stop();
     null
 } else if (channel == "browser:teach-start") {
     null

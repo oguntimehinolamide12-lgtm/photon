@@ -295,6 +295,16 @@ struct Ctx {
     browser_tabs: Mutex<Vec<BrowserTab>>,
     browser_active: Mutex<Option<String>>,
     terminals: Mutex<HashMap<String, Arc<TerminalInner>>>,
+    render_session: Mutex<Option<RenderSession>>,
+    browser_live: Mutex<Option<String>>,
+}
+
+struct RenderSession {
+    #[allow(dead_code)]
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    reader: std::io::BufReader<std::process::ChildStdout>,
+    loaded_url: String,
 }
 
 fn apps_dir() -> PathBuf {
@@ -610,6 +620,8 @@ fn serve() {
         browser_tabs: Mutex::new(Vec::new()),
         browser_active: Mutex::new(None),
         terminals: Mutex::new(HashMap::new()),
+        render_session: Mutex::new(None),
+        browser_live: Mutex::new(None),
     });
     spawn_scheduler(Arc::clone(&ctx));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind photon daemon");
@@ -1053,6 +1065,7 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
         )
     });
     let mut last_seq: i64 = -1;
+    let mut live_frame_seq: u64 = 0;
     let mut term_offsets: HashMap<String, usize> = HashMap::new();
     let mut term_exited: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
@@ -1102,6 +1115,34 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
                     }
                 }
             }
+            // Live browser view frames for the active tab (the
+            // Chromium-era BrowserView surface, now WebKit-rendered
+            // and streamed as frame events into the same panel).
+            if let Some(tab_id) = ctx.browser_live.lock().unwrap().clone() {
+                let tab_url = {
+                    let tabs = ctx.browser_tabs.lock().unwrap();
+                    tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone())
+                };
+                if let Some(tab_url) = tab_url {
+                    if let Ok((bytes, width, height)) =
+                        render_session_shot(&ctx, &tab_url, "png")
+                    {
+                        live_frame_seq += 1;
+                        let line = format!(
+                            "data: {{\"channel\":\"browser:live-view-event\",\"value\":{{\"type\":\"frame\",\"tabId\":{},\"sequence\":{},\"width\":{},\"height\":{},\"image\":\"{}\"}}}}\n\n",
+                            serde_json::json!(tab_id).to_string(),
+                            live_frame_seq,
+                            width,
+                            height,
+                            base64_encode_bytes(&bytes)
+                        );
+                        if stream.write_all(line.as_bytes()).is_err() {
+                            return;
+                        }
+                        let _ = stream.flush();
+                    }
+                }
+            }
             if stream.write_all(presence_line.as_bytes()).is_err() {
                 return;
             }
@@ -1117,10 +1158,42 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
                         .into_records_get("seq")
                     {
                         if seq != last_seq {
+                            let prev_seq = last_seq;
                             last_seq = seq;
-                            // DB advanced (Electron wrote): nudge the
-                            // renderer with a full agent status event;
-                            // views re-read on their own schedules.
+                            // DB advanced: invalidate affected threads
+                            // so the renderer refetches conversation
+                            // pages, then nudge with a full status event.
+                            if prev_seq >= 0 {
+                                if let Ok(alloyscript::Object::Array(items)) = sqlite_query(
+                                    &db_path,
+                                    &format!(
+                                        "SELECT t.agent_id AS agent_id, MAX(e.sequence) AS max_seq FROM orchestration_events e JOIN projection_threads t ON t.thread_id = e.aggregate_id WHERE e.aggregate_type = 'thread' AND e.sequence > {} GROUP BY t.agent_id",
+                                        prev_seq
+                                    ),
+                                ) {
+                                    for item in items {
+                                        if let (Some(agent_id), Some(max_seq)) = (
+                                            item.clone().into_records_get("agent_id"),
+                                            item.into_records_get("max_seq"),
+                                        ) {
+                                            if let (
+                                                alloyscript::Object::Str(agent_id),
+                                                alloyscript::Object::Int(revision),
+                                            ) = (agent_id, max_seq)
+                                            {
+                                                let line = format!(
+                                                    "data: {{\"channel\":\"agent:event\",\"value\":{{\"serverId\":\"local\",\"event\":{{\"type\":\"conversation-invalidated\",\"agentId\":{},\"revision\":{}}}}}}}\n\n",
+                                                    serde_json::json!(agent_id).to_string(),
+                                                    revision
+                                                );
+                                                if stream.write_all(line.as_bytes()).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if stream.write_all(status_line.as_bytes()).is_err() {
                                 return;
                             }
@@ -2474,6 +2547,20 @@ fn make_host(
                     None => alloyscript::Object::Null,
                 }),
                 _ => Err("photon.browser.tab_active() takes no arguments".to_string()),
+            },
+            "photon.browser.live_start" => match args.as_slice() {
+                [O::Str(tab_id)] => {
+                    *ctx.browser_live.lock().unwrap() = Some(tab_id.clone());
+                    Ok(alloyscript::Object::Bool(true))
+                }
+                _ => Err("photon.browser.live_start(tabId)".to_string()),
+            },
+            "photon.browser.live_stop" => match args.as_slice() {
+                [] => {
+                    *ctx.browser_live.lock().unwrap() = None;
+                    Ok(alloyscript::Object::Bool(true))
+                }
+                _ => Err("photon.browser.live_stop()".to_string()),
             },
             "photon.browser.capture_preview" => match args.as_slice() {
                 [O::Str(id)] => browser_capture_preview(&ctx, id),
@@ -4196,58 +4283,10 @@ fn browser_capture_preview(ctx: &Arc<Ctx>, tab_id: &str) -> Result<alloyscript::
             .ok_or_else(|| format!("browser tab not found: {}", tab_id))?
     };
     let url = browser_guard_url(&url)?;
-    let helper = webkit_helper_path()
-        .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
-    let tmp_jpg = private_shot_dir().join(format!(
-        "photon-preview-{}-{}.jpg",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let mut cmd = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
-        let mut c = std::process::Command::new("xvfb-run");
-        c.arg("-a").arg("python3").arg(&helper).arg(&url);
-        c
-    } else {
-        let mut c = std::process::Command::new("python3");
-        c.arg(&helper).arg(&url);
-        c
-    };
-    cmd.arg("screenshot")
-        .arg(tmp_jpg.to_string_lossy().to_string())
-        .arg("30");
-    let output = cmd.output().map_err(|e| format!("spawn webkit helper: {}", e))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let last_line = stdout
-        .lines()
-        .filter(|l| l.trim_start().starts_with('{'))
-        .last()
-        .ok_or_else(|| "webkit helper produced no JSON".to_string())?
-        .to_string();
-    let value: Value =
-        serde_json::from_str(&last_line).map_err(|e| format!("webkit helper JSON: {}", e))?;
-    if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let _ = std::fs::remove_file(&tmp_jpg);
-        return Err(format!(
-            "capture failed: {}",
-            value.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
-        ));
-    }
-    let bytes = match std::fs::read(&tmp_jpg) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_jpg);
-            return Err(format!("read preview: {}", e));
-        }
-    };
-    let _ = std::fs::remove_file(&tmp_jpg);
+    let (bytes, width, height) = render_session_shot(ctx, &url, "jpeg")?;
     if bytes.len() > 1_900_000 {
         return Err("preview too large".to_string());
     }
-    let width = value.get("width").and_then(|v| v.as_i64()).unwrap_or(960);
-    let height = value.get("height").and_then(|v| v.as_i64()).unwrap_or(600);
     let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
     rec.insert(
         "dataUrl".into(),
@@ -5186,6 +5225,7 @@ fn openbot_pinned(agent_id: &str) -> Result<alloyscript::Object, String> {
     Ok(alloyscript::Object::Array(out))
 }
 
+#[allow(dead_code)]
 struct AlloyscriptValue(alloyscript::Object);
 impl AlloyscriptValue {
     fn from_json_value(v: Value) -> alloyscript::Object {
@@ -5210,6 +5250,99 @@ impl AlloyscriptValue {
             ),
         }
     }
+}
+
+fn render_session_spawn() -> Result<RenderSession, String> {
+    let helper = webkit_helper_path()
+        .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
+    let mut cmd = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
+        let mut c = std::process::Command::new("xvfb-run");
+        c.arg("-a").arg("python3").arg(&helper).arg("--serve");
+        c
+    } else {
+        let mut c = std::process::Command::new("python3");
+        c.arg(&helper).arg("--serve");
+        c
+    };
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn render session: {}", e))?;
+    let stdin = child.stdin.take().ok_or("render session stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("render session stdout unavailable")?;
+    Ok(RenderSession {
+        child,
+        stdin,
+        reader: std::io::BufReader::new(stdout),
+        loaded_url: String::new(),
+    })
+}
+
+fn render_session_exchange(
+    session: &mut RenderSession,
+    request: &Value,
+) -> Result<Value, String> {
+    use std::io::{BufRead, Write};
+    writeln!(session.stdin, "{}", request.to_string())
+        .map_err(|e| format!("render session write: {}", e))?;
+    session
+        .stdin
+        .flush()
+        .map_err(|e| format!("render session flush: {}", e))?;
+    let mut line = String::new();
+    session
+        .reader
+        .read_line(&mut line)
+        .map_err(|e| format!("render session read: {}", e))?;
+    if line.trim().is_empty() {
+        return Err("render session produced no response (EOF)".to_string());
+    }
+    serde_json::from_str(&line).map_err(|e| format!("render session JSON: {}", e))
+}
+
+/// Screenshot via the persistent render session (spawns on demand,
+/// reloads only when the URL changes). Returns (bytes, width, height).
+fn render_session_shot(
+    ctx: &Arc<Ctx>,
+    url: &str,
+    format: &str,
+) -> Result<(Vec<u8>, i64, i64), String> {
+    let mut guard = ctx.render_session.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(render_session_spawn()?);
+    }
+    let session = guard.as_mut().expect("session just spawned");
+    if session.loaded_url != url {
+        let resp = render_session_exchange(session, &json!({"op": "load", "url": url}))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            if let Some(mut old) = guard.take() {
+                let _ = old.child.kill();
+            }
+            return Err(format!(
+                "render load failed: {}",
+                resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+            ));
+        }
+        session.loaded_url = url.to_string();
+    }
+    let resp = render_session_exchange(session, &json!({"op": "shot", "format": format}))?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill();
+        }
+        return Err(format!(
+            "render shot failed: {}",
+            resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+        ));
+    }
+    let b64 = resp
+        .get("dataB64")
+        .and_then(|v| v.as_str())
+        .ok_or("render shot: missing dataB64")?;
+    let bytes = base64_decode_bytes(b64).ok_or("render shot: bad base64")?;
+    let width = resp.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+    let height = resp.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+    Ok((bytes, width, height))
 }
 
 fn max_working() -> usize {
