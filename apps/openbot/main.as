@@ -514,6 +514,23 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     []
 } else if (channel == "host-admin:get-remote-chat-content") {
     {enabled: false}
+} else if (channel == "agent:send-message") {
+    // Stopped-app dispatch write-back (photon.openbot.send). Text-only:
+    // attachments/replies/tasks are rejected visibly, never faked.
+    let scoped_s = args[0] ?? {};
+    let sp = scoped_s.payload ?? {};
+    let s_agent = sanitize_id(get(sp, "agentId") ?? "");
+    let s_text = get(sp, "text") ?? "";
+    let s_client = get(sp, "clientMessageId") ?? null;
+    let s_attach = get(sp, "attachmentDraftIds") ?? [];
+    let s_reply = get(sp, "replyToMessageId") ?? null;
+    if (len(s_attach) > 0 || s_reply != null || get(sp, "taskId") != null) {
+        {error: "photon port send supports text only (attachments/replies/tasks pending)"}
+    } else if (s_agent == "" || s_text == "") {
+        {error: "agent:send-message requires agentId and text"}
+    } else {
+        photon.openbot.send(s_agent, s_text, s_client)
+    }
 } else if (channel == "near-wallet:status") {
     {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
 } else {

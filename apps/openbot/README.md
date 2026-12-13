@@ -78,17 +78,23 @@ next step behind the same API.
 
 ## Limitations (honest, tracked)
 
-- **Write-back not yet implemented.** Two paths were reconnoitered:
-  (a) OpenBot's Team API (loopback :38313) — protocol negotiation is
-  trivial (version headers), but no usable credential exists on disk
-  (0 persisted sessions; automation-server token files absent and
-  agents not opted into automation), so a Photon-owned member would
-  need a one-time owner invite; (b) stopped-app direct dispatch
-  replication (receipt + events + projections in one transaction,
-  single-writer gate refuses while Electron runs) — exact write-set
-  spec extracted from main-process code, implementation in progress.
-  Until one lands, the port is a faithful read mirror and send
-  attempts surface a visible error (never a fake success).
+- **Write-back implemented (stopped-app dispatch).**
+  `photon.openbot.send(agentId, text, clientMessageId?)` replicates
+  OpenBot's `DatabaseCore.dispatch` for a text-only user send:
+  receipt-idempotent mailbox enqueue + conversation snapshot-updated
+  in one `BEGIN IMMEDIATE` transaction (events, pruning, projections,
+  group refresh, usage activity — spec extracted from main-process
+  code and proven on backup copies). **Single-writer gate:** the
+  daemon refuses writes to the live DB while Electron is running
+  (stop OpenBot first; lab copies via `PHOTON_OPENBOT_DB` always
+  allowed). Verified: SQL coherence on copies (quick_check, FK,
+  FTS MATCH, single retained mailbox event, idempotent replay) and
+  a stock Electron 0.84.0 boot against a mutated copy (message
+  intact once, delivery picked up `queued→starting`). Text-only:
+  attachments/replies/tasks and sends during an active turn are
+  rejected visibly, never faked. The Team API path (loopback :38313)
+  remains a future alternative — protocol is trivial but no usable
+  credential exists on disk (0 persisted sessions).
 - Live agent events: presence + full-status events stream on DB
   changes; granular turn/message delta translation
   (`conversation.snapshot-updated` etc.) is partial — views refresh

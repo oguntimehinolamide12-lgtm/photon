@@ -2155,6 +2155,14 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 }),
                 _ => Err("photon.browser.screenshot(url)".to_string()),
             },
+            "photon.openbot.send" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(text)] => openbot_send(agent_id, text, None),
+                [O::Str(agent_id), O::Str(text), O::Str(client_id)] => {
+                    openbot_send(agent_id, text, Some(client_id))
+                }
+                [O::Str(agent_id), O::Str(text), O::Null] => openbot_send(agent_id, text, None),
+                _ => Err("photon.openbot.send(agentId, text[, clientMessageId])".to_string()),
+            },
             "photon.openbot.paths" => match args.as_slice() {
                 [] => Ok(openbot_paths_record()),
                 _ => Err("photon.openbot.paths() takes no arguments".to_string()),
@@ -3073,6 +3081,631 @@ fn browser_render(url: &str, screenshot: bool) -> Result<alloyscript::Object, St
             alloyscript::Object::Str(base64_encode_bytes(&bytes)),
         );
     }
+    Ok(alloyscript::Object::Record(rec))
+}
+
+// ─────────────────────── OpenBot write-back (stopped-app dispatch) ───────────────────────
+// Replicates OpenBot 0.84.0 DatabaseCore.dispatch for a text-only user
+// send (spec: /tmp/opencode/openbot-dispatch-spec.md, extracted from
+// main-process code + live rows). Single-writer gate: refuses while
+// the Electron app runs against the live DB. Lab copies via
+// PHOTON_OPENBOT_DB are always allowed.
+
+fn iso_format_ms(ms_since_epoch: i64) -> String {
+    // Civil-from-days algorithm (Howard Hinnant), UTC.
+    let secs = ms_since_epoch.div_euclid(1000);
+    let millis = ms_since_epoch.rem_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    let (hour, minute, second) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, millis
+    )
+}
+
+fn now_iso_ms() -> (i64, String) {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    (ms, iso_format_ms(ms))
+}
+
+fn uuid4_string() -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("uuid: {}", e))?;
+    buf[6] = (buf[6] & 0x0f) | 0x40;
+    buf[8] = (buf[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10],
+        buf[11], buf[12], buf[13], buf[14], buf[15]
+    ))
+}
+
+fn openbot_process_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+            let text = String::from_utf8_lossy(&cmdline).to_lowercase();
+            if text.contains(".mount_openbo") || text.contains("openbot-0.84.0") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const GROUP_REFRESH_SQL: &str = "
+WITH ranked AS (
+  SELECT message_id, created_at, ordinal, NULLIF(turn_id,'') AS turn,
+    CASE WHEN author='user' THEN 0
+         WHEN author='assistant' THEN CASE WHEN item_type IN ('commentary','plan') THEN 1 ELSE 3 END
+         WHEN json_extract(message_json,'$.exchange.direction')='incoming' THEN 0
+         ELSE 2 END AS role_rank,
+    json_extract(message_json,'$.steered') IS 1 AS steered,
+    item_type='question_prompt' AS question
+  FROM projection_thread_messages WHERE thread_id=?1 AND message_id=?2
+), steers AS (
+  SELECT *, role_rank=0 AND created_at > CASE WHEN steered
+      THEN MIN(created_at) OVER (PARTITION BY turn)
+      ELSE MIN(CASE WHEN question THEN created_at END) OVER (PARTITION BY turn) END AS late_steer
+  FROM ranked
+), keyed AS (
+  SELECT message_id,
+    CASE WHEN turn IS NULL THEN created_at ELSE MIN(created_at) OVER turn_by_time END AS group_start,
+    CASE WHEN turn IS NULL THEN ordinal ELSE FIRST_VALUE(ordinal) OVER turn_by_time END AS group_first,
+    CASE WHEN turn IS NULL THEN 'message:'||message_id ELSE 'turn:'||turn END AS group_id,
+    CASE WHEN turn IS NULL THEN 0
+         WHEN SUM(role_rank=0) OVER turn_by_time >= 2 OR SUM(late_steer) OVER turn_by_time >= 1 THEN 4
+         ELSE role_rank END AS turn_rank
+  FROM steers WINDOW turn_by_time AS (PARTITION BY turn ORDER BY created_at, ordinal)
+)
+UPDATE projection_thread_messages AS message
+SET group_start=keyed.group_start, group_first=keyed.group_first,
+    group_id=keyed.group_id, turn_rank=keyed.turn_rank
+FROM keyed
+WHERE message.thread_id=?3 AND message.message_id=keyed.message_id
+  AND (message.group_start,message.group_first,message.group_id,message.turn_rank)
+      IS NOT (keyed.group_start,keyed.group_first,keyed.group_id,keyed.turn_rank)";
+
+fn openbot_send(
+    agent_id_in: &str,
+    text_in: &str,
+    client_message_id: Option<&str>,
+) -> Result<alloyscript::Object, String> {
+    let db_path = openbot_db_path();
+    let using_custom_db = std::env::var("PHOTON_OPENBOT_DB").is_ok();
+    if !using_custom_db
+        && std::env::var("PHOTON_OPENBOT_ALLOW_LIVE_WRITES").as_deref() != Ok("1")
+        && openbot_process_running()
+    {
+        return Err(
+            "openbot is running — writes refused (single-writer gate). Stop OpenBot, or point PHOTON_OPENBOT_DB at a copy for lab writes."
+                .to_string(),
+        );
+    }
+    let agent_id = agent_id_in.trim().to_string();
+    let text = text_in.trim().to_string();
+    if agent_id.is_empty() || agent_id.len() > 128 {
+        return Err("openbot.send: invalid agentId".to_string());
+    }
+    if text.is_empty() {
+        return Err("openbot.send: text is required (empty after trim)".to_string());
+    }
+    if text.chars().count() > 100_000 {
+        return Err("openbot.send: text too long (>100000)".to_string());
+    }
+    if let Some(cid) = client_message_id {
+        if cid.is_empty() || cid.len() > 128 {
+            return Err("openbot.send: invalid clientMessageId".to_string());
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let created_at = iso_format_ms(now_ms);
+    let cutoff = iso_format_ms(now_ms - 86_400_000);
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+
+    let result = (|| -> Result<alloyscript::Object, String> {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+        match openbot_send_inner(
+            &conn,
+            &agent_id,
+            &text,
+            client_message_id,
+            &created_at,
+            &cutoff,
+            now_ms,
+        ) {
+            Ok(v) => {
+                conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    })();
+    result
+}
+
+fn openbot_send_inner(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    text: &str,
+    client_message_id: Option<&str>,
+    created_at: &str,
+    cutoff: &str,
+    now_ms: i64,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    #[allow(unused_imports)]
+    use rusqlite::Error as _;
+    // 1. Schema pin.
+    let schema_version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), -1) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if schema_version != 73 {
+        return Err(format!(
+            "unsupported OpenBot schema version {} (port pinned to 73)",
+            schema_version
+        ));
+    }
+    // 2. Agent + thread precondition.
+    let (agent_json, provider, model): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT agent_json, json_extract(agent_json,'$.provider'), json_extract(agent_json,'$.model') FROM projection_agents WHERE agent_id = ?1",
+            params![agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| format!("agent not found: {}", agent_id)).map_err(|e| e.to_string())?;
+    let agent_obj: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+    let thread_id = agent_obj
+        .get("threadId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("openbot-thread-{}", agent_id));
+    let (active_turn, thread_les): (Option<String>, i64) = conn.query_row(
+        "SELECT active_turn_id, last_event_sequence FROM projection_threads WHERE thread_id = ?1",
+        params![thread_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(|e| e.to_string())?;
+    let _ = thread_les;
+    if active_turn.is_some() {
+        return Err(
+            "agent has an active turn — steering sends are not supported by photon.openbot.send"
+                .to_string(),
+        );
+    }
+    let max_created: Option<String> = conn.query_row(
+        "SELECT MAX(created_at) FROM projection_thread_messages WHERE thread_id = ?1",
+        params![thread_id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if let Some(maxc) = &max_created {
+        if created_at <= maxc.as_str() {
+            return Err("clock is behind newest stored message; refusing send".to_string());
+        }
+    }
+    // Sender derivation (spec §7.3 option b): latest user message's
+    // senderMember in this thread; stable across retries. Fallback:
+    // omit senderMember (Automation-Server style, sender id null).
+    let (sender_id, sender_member): (Option<String>, Option<Value>) = {
+        let mut found = (None, None);
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND author = 'user' ORDER BY ordinal DESC LIMIT 20",
+        ) {
+            let rows = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0));
+            if let Ok(rows) = rows {
+                for row in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&row) {
+                        if let Some(sm) = v.get("senderMember").filter(|s| s.is_object()) {
+                            let id = sm.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let name = sm
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !id.is_empty() && !name.is_empty() && id.len() <= 128 && name.len() <= 120 {
+                                let mut m = serde_json::Map::new();
+                                m.insert("id".into(), Value::String(id.clone()));
+                                m.insert("name".into(), Value::String(name));
+                                found = (Some(id), Some(Value::Object(m)));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    };
+    // 3. Idempotency expiry + replay.
+    let idem_key: Option<String> = client_message_id.map(|cid| {
+        let preimage = serde_json::json!([sender_id.clone(), agent_id, cid]).to_string();
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(preimage.as_bytes());
+        format!(
+            "user-send:{}",
+            digest.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+        )
+    });
+    if let Some(key) = &idem_key {
+        conn.execute(
+            "DELETE FROM projection_mailbox_idempotency WHERE idempotency_key LIKE 'user-send:%' AND message_id IN (SELECT message_id FROM projection_mailbox_messages WHERE created_at < ?1)",
+            params![cutoff],
+        ).map_err(|e| e.to_string())?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT message_id FROM projection_mailbox_idempotency WHERE idempotency_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(existing_a) = existing {
+            // Reconstruct receipt from current delivery rows.
+            let mut deliveries: Vec<alloyscript::Object> = Vec::new();
+            let mut stmt = conn.prepare(
+                "SELECT delivery_id, recipient_agent_id, status, delivery_json FROM projection_deliveries WHERE message_id = ?1 ORDER BY CAST(json_extract(delivery_json,'$.queueOrder') AS INTEGER)",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![existing_a], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }).map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                let (did, recip, status, djson) = row;
+                let queue_order: i64 = serde_json::from_str::<Value>(&djson)
+                    .ok()
+                    .and_then(|v| v.get("queueOrder").and_then(|q| q.as_i64()))
+                    .unwrap_or(0);
+                let position: Option<i64> = if status == "queued" {
+                    let ahead: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM projection_deliveries WHERE recipient_agent_id = ?1 AND status = 'queued' AND CAST(json_extract(delivery_json,'$.queueOrder') AS INTEGER) < ?2",
+                        params![recip, queue_order],
+                        |r| r.get(0),
+                    ).map_err(|e| e.to_string())?;
+                    Some(ahead + 1)
+                } else {
+                    None
+                };
+                let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+                rec.insert("id".into(), alloyscript::Object::Str(did));
+                rec.insert("recipientAgentId".into(), alloyscript::Object::Str(recip));
+                rec.insert("status".into(), alloyscript::Object::Str(status));
+                rec.insert(
+                    "position".into(),
+                    position.map(alloyscript::Object::Int).unwrap_or(alloyscript::Object::Null),
+                );
+                deliveries.push(alloyscript::Object::Record(rec));
+            }
+            let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+            rec.insert("messageId".into(), alloyscript::Object::Str(existing_a));
+            rec.insert("deliveries".into(), alloyscript::Object::Array(deliveries));
+            rec.insert("replayed".into(), alloyscript::Object::Bool(true));
+            return Ok(alloyscript::Object::Record(rec));
+        }
+    }
+    // 4. Pre-insert derivations.
+    let msg_count_before: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projection_mailbox_messages",
+        [],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let del_count_before: i64 =
+        conn.query_row("SELECT COUNT(*) FROM projection_deliveries", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let queue_order: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(CAST(json_extract(delivery_json,'$.queueOrder') AS INTEGER)),-1)+1 FROM projection_deliveries WHERE recipient_agent_id = ?1",
+        params![agent_id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let queued_before: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projection_deliveries WHERE recipient_agent_id = ?1 AND status = 'queued' AND json_extract(delivery_json,'$.planContinuation.queued') IS NOT 1",
+        params![agent_id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let position = queued_before + 1;
+    let ordinal: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(ordinal),-1)+1 FROM projection_thread_messages WHERE thread_id = ?1",
+        params![thread_id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let thread_count_before: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1",
+        params![thread_id],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let message_count_c = std::cmp::min(100, thread_count_before + 1);
+    let paused_agents: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT agent_id FROM projection_queue_state WHERE paused = 1").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+    // 5. Identities + JSON payloads (key orders per spec §3).
+    let a_id = uuid4_string().map_err(|e| e.to_string())?;
+    let b_id = uuid4_string().map_err(|e| e.to_string())?;
+    let mailbox_cmd = format!("mailbox:mailbox.updated:{}", uuid4_string()?);
+    let mailbox_event_id = uuid4_string().map_err(|e| e.to_string())?;
+    let conv_cmd = format!(
+        "conversation:conversation.snapshot-updated:{}",
+        uuid4_string()?
+    );
+    let conv_event_id = uuid4_string().map_err(|e| e.to_string())?;
+    let (_, now_m) = now_iso_ms();
+    let (_, now_t) = now_iso_ms();
+    let mut mailbox_map = serde_json::Map::new();
+    mailbox_map.insert("id".into(), Value::String(a_id.clone()));
+    mailbox_map.insert(
+        "sender".into(),
+        serde_json::json!({"kind": "user"}),
+    );
+    mailbox_map.insert("text".into(), Value::String(text.to_string()));
+    mailbox_map.insert("attachments".into(), Value::Array(vec![]));
+    mailbox_map.insert("replyToMessageId".into(), Value::Null);
+    mailbox_map.insert("createdAt".into(), Value::String(created_at.to_string()));
+    if let Some(sm) = &sender_member {
+        mailbox_map.insert("senderMember".into(), sm.clone());
+    }
+    let mailbox_json = Value::Object(mailbox_map).to_string();
+    let delivery_json = serde_json::json!({
+        "id": b_id,
+        "messageId": a_id,
+        "recipientAgentId": agent_id,
+        "queueOrder": queue_order,
+        "status": "queued",
+        "turnId": null,
+        "error": null,
+        "createdAt": created_at
+    })
+    .to_string();
+    let mut thread_map = serde_json::Map::new();
+    thread_map.insert("id".into(), Value::String(b_id.clone()));
+    thread_map.insert("author".into(), Value::String("user".into()));
+    thread_map.insert("source".into(), Value::String("user".into()));
+    thread_map.insert("text".into(), Value::String(text.to_string()));
+    if let Some(sm) = &sender_member {
+        thread_map.insert("senderMember".into(), sm.clone());
+    }
+    thread_map.insert("attachments".into(), Value::Array(vec![]));
+    thread_map.insert("replyToMessageId".into(), Value::Null);
+    thread_map.insert(
+        "delivery".into(),
+        serde_json::json!({"id": b_id, "status": "queued", "position": position}),
+    );
+    thread_map.insert("createdAt".into(), Value::String(created_at.to_string()));
+    thread_map.insert("status".into(), Value::String("completed".into()));
+    thread_map.insert("reactions".into(), Value::Array(vec![]));
+    thread_map.insert("reaction".into(), Value::Null);
+    let thread_value = Value::Object(thread_map);
+    let thread_json = thread_value.to_string();
+    let mailbox_payload = serde_json::json!({
+        "messages": msg_count_before + 1,
+        "deliveries": del_count_before + 1
+    })
+    .to_string();
+    let detail_json = serde_json::json!({
+        "activeTurnId": null,
+        "messageCount": message_count_c
+    })
+    .to_string();
+    let conv_payload = serde_json::json!({
+        "detail": {"activeTurnId": null, "messageCount": message_count_c},
+        "changedMessages": [thread_value.clone()],
+        "removedMessageIds": [],
+        "activeTurnId": null
+    })
+    .to_string();
+    // Dispatch 1: mailbox event + prune + projections + receipt.
+    conn.execute(
+        "INSERT INTO orchestration_events (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'mailbox', 'mailbox', 'mailbox.updated', ?3, ?4)",
+        params![mailbox_event_id, mailbox_cmd, now_m, mailbox_payload],
+    ).map_err(|e| e.to_string())?;
+    let m_seq = conn.last_insert_rowid();
+    {
+        let mut stmt = conn.prepare(
+            "DELETE FROM orchestration_events WHERE aggregate_type = 'mailbox' AND aggregate_id = 'mailbox' AND sequence < ?1 RETURNING command_id",
+        ).map_err(|e| e.to_string())?;
+        let old_cmds: Vec<String> = stmt
+            .query_map(params![m_seq], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for old in old_cmds {
+            conn.execute(
+                "DELETE FROM orchestration_command_receipts WHERE command_id = ?1 AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE command_id = ?1)",
+                params![old],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO projection_mailbox_messages (message_id, sender_kind, sender_agent_id, text, reply_to_message_id, created_at, message_json, last_event_sequence) VALUES (?1,'user',NULL,?2,NULL,?3,?4,?5) ON CONFLICT(message_id) DO UPDATE SET sender_kind=excluded.sender_kind, sender_agent_id=excluded.sender_agent_id, text=excluded.text, reply_to_message_id=excluded.reply_to_message_id, created_at=excluded.created_at, message_json=excluded.message_json, last_event_sequence=excluded.last_event_sequence WHERE projection_mailbox_messages.message_json IS NOT excluded.message_json",
+        params![a_id, text, created_at, mailbox_json, m_seq],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO projection_deliveries (delivery_id, message_id, recipient_agent_id, status, turn_id, error, created_at, delivery_json, last_event_sequence) VALUES (?1,?2,?3,'queued',NULL,NULL,?4,?5,?6) ON CONFLICT(delivery_id) DO UPDATE SET message_id=excluded.message_id, recipient_agent_id=excluded.recipient_agent_id, status=excluded.status, turn_id=excluded.turn_id, error=excluded.error, created_at=excluded.created_at, delivery_json=excluded.delivery_json, last_event_sequence=excluded.last_event_sequence WHERE projection_deliveries.delivery_json IS NOT excluded.delivery_json",
+        params![b_id, a_id, agent_id, created_at, delivery_json, m_seq],
+    ).map_err(|e| e.to_string())?;
+    {
+        let mut paused_list = vec![Value::String("__mailbox__".to_string())];
+        for p in &paused_agents {
+            paused_list.push(Value::String(p.clone()));
+        }
+        let paused_json = Value::Array(paused_list).to_string();
+        conn.execute(
+            "DELETE FROM projection_queue_state WHERE agent_id NOT IN (SELECT value FROM json_each(?1))",
+            params![paused_json],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO projection_queue_state (agent_id, paused, metadata_json, last_event_sequence) VALUES ('__mailbox__',0,'{}',?1) ON CONFLICT(agent_id) DO UPDATE SET paused=excluded.paused, metadata_json=excluded.metadata_json, last_event_sequence=excluded.last_event_sequence WHERE projection_queue_state.paused IS NOT excluded.paused OR projection_queue_state.metadata_json IS NOT excluded.metadata_json",
+            params![m_seq],
+        ).map_err(|e| e.to_string())?;
+        for p in &paused_agents {
+            conn.execute(
+                "INSERT INTO projection_queue_state (agent_id, paused, metadata_json, last_event_sequence) VALUES (?1,1,'{}',?2) ON CONFLICT(agent_id) DO UPDATE SET paused=excluded.paused, metadata_json=excluded.metadata_json, last_event_sequence=excluded.last_event_sequence WHERE projection_queue_state.paused IS NOT excluded.paused OR projection_queue_state.metadata_json IS NOT excluded.metadata_json",
+                params![p, m_seq],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(key) = &idem_key {
+        conn.execute(
+            "INSERT INTO projection_mailbox_idempotency (idempotency_key, message_id) VALUES (?1, ?2) ON CONFLICT(idempotency_key) DO UPDATE SET message_id=excluded.message_id WHERE projection_mailbox_idempotency.message_id IS NOT excluded.message_id",
+            params![key, a_id],
+        ).map_err(|e| e.to_string())?;
+    }
+    conn.execute(
+        "INSERT INTO orchestration_command_receipts (command_id, accepted_at, first_sequence, last_sequence, result_json) VALUES (?1, ?2, ?3, ?3, 'null')",
+        params![mailbox_cmd, now_m, m_seq],
+    ).map_err(|e| e.to_string())?;
+    // Dispatch 2: conversation snapshot-updated.
+    conn.execute(
+        "INSERT INTO orchestration_events (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'thread', ?3, 'conversation.snapshot-updated', ?4, ?5)",
+        params![conv_event_id, conv_cmd, thread_id, now_t, conv_payload],
+    ).map_err(|e| e.to_string())?;
+    let t_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO projection_thread_messages (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence) VALUES (?1, ?2, NULL, 'user', 'completed', NULL, ?3, ?4, ?5, ?6) ON CONFLICT(thread_id, message_id) DO UPDATE SET turn_id=excluded.turn_id, author=excluded.author, status=excluded.status, item_type=excluded.item_type, created_at=excluded.created_at, ordinal=excluded.ordinal, message_json=excluded.message_json, last_event_sequence=excluded.last_event_sequence",
+        params![thread_id, b_id, created_at, ordinal, thread_json, t_seq],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_usage_activity SELECT ?1, 'message:' || ?2, '', '', ?3, ?4, 'user', ?5 WHERE ?5 >= (SELECT applied_at FROM schema_migrations WHERE version = 15)",
+        params![agent_id, b_id, provider, model, created_at],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM projection_attachments WHERE owner_kind = 'thread-message' AND owner_id = ?1 || ':' || ?2",
+        params![thread_id, b_id],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        GROUP_REFRESH_SQL,
+        params![thread_id, b_id, thread_id],
+    ).map_err(|e| e.to_string())?;
+    let (_, now_thread) = now_iso_ms();
+    conn.execute(
+        "UPDATE projection_threads SET active_turn_id = NULL, updated_at = ?1, last_event_sequence = ?2 WHERE thread_id = ?3",
+        params![now_thread, t_seq, thread_id],
+    ).map_err(|e| e.to_string())?;
+    let (_, now_activity) = now_iso_ms();
+    conn.execute(
+        "INSERT INTO projection_thread_activities (activity_id, thread_id, turn_id, activity_type, payload_json, created_at, last_event_sequence) VALUES ('conversation.snapshot-updated:' || ?1, ?2, NULL, 'conversation.snapshot-updated', ?3, ?4, ?1)",
+        params![t_seq, thread_id, detail_json, now_activity],
+    ).map_err(|e| e.to_string())?;
+    // Supersede-previous check (provably no-op for fresh B; evaluated
+    // anyway per spec step 19).
+    {
+        let prev: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT sequence, command_id, event_type, payload_json FROM orchestration_events WHERE aggregate_type = 'thread' AND aggregate_id = ?1 AND sequence < ?2 ORDER BY sequence DESC LIMIT 1",
+                params![thread_id, t_seq],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        if let Some((prev_seq, prev_cmd, prev_type, prev_payload)) = prev {
+            if prev_type == "conversation.snapshot-updated"
+                && prev_cmd.starts_with("conversation:conversation.snapshot-updated:")
+            {
+                if let Ok(pv) = serde_json::from_str::<Value>(&prev_payload) {
+                    let prev_msgs = pv
+                        .get("changedMessages")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let prev_removed_empty = pv
+                        .get("removedMessageIds")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.is_empty())
+                        .unwrap_or(false);
+                    let subset = prev_msgs.iter().all(|pm| {
+                        pm.as_object().map_or(false, |po| {
+                            po.iter().all(|(k, v)| {
+                                thread_value.get(k) == Some(v)
+                            })
+                        })
+                    });
+                    let replaced = pv.get("activeTurnId").map(|a| a.is_null()).unwrap_or(false)
+                        && prev_removed_empty
+                        && prev_msgs.len() <= 1
+                        && subset;
+                    if replaced {
+                        conn.execute(
+                            "DELETE FROM projection_thread_activities WHERE activity_id = 'conversation.snapshot-updated:' || ?1",
+                            params![prev_seq],
+                        ).map_err(|e| e.to_string())?;
+                        conn.execute(
+                            "DELETE FROM orchestration_events WHERE sequence = ?1",
+                            params![prev_seq],
+                        ).map_err(|e| e.to_string())?;
+                        conn.execute(
+                            "DELETE FROM orchestration_command_receipts WHERE command_id = ?1 AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE command_id = ?1)",
+                            params![prev_cmd],
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    conn.execute(
+        "INSERT INTO orchestration_command_receipts (command_id, accepted_at, first_sequence, last_sequence, result_json) VALUES (?1, ?2, ?3, ?3, ?4)",
+        params![conv_cmd, now_t, t_seq, format!("{{\"revision\":{}}}", t_seq)],
+    ).map_err(|e| e.to_string())?;
+    let mut delivery_rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    delivery_rec.insert("id".into(), alloyscript::Object::Str(b_id.clone()));
+    delivery_rec.insert(
+        "recipientAgentId".into(),
+        alloyscript::Object::Str(agent_id.to_string()),
+    );
+    delivery_rec.insert(
+        "status".into(),
+        alloyscript::Object::Str("queued".to_string()),
+    );
+    delivery_rec.insert("position".into(), alloyscript::Object::Int(position));
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("messageId".into(), alloyscript::Object::Str(a_id.clone()));
+    rec.insert(
+        "deliveries".into(),
+        alloyscript::Object::Array(vec![alloyscript::Object::Record(delivery_rec)]),
+    );
+    rec.insert("threadMessageId".into(), alloyscript::Object::Str(b_id));
+    rec.insert("mailboxSequence".into(), alloyscript::Object::Int(m_seq));
+    rec.insert("threadSequence".into(), alloyscript::Object::Int(t_seq));
+    rec.insert("replayed".into(), alloyscript::Object::Bool(false));
+    let _ = now_ms;
     Ok(alloyscript::Object::Record(rec))
 }
 
