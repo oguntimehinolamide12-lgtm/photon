@@ -460,11 +460,12 @@ fn mesh_generation_and_export() {
     std::fs::create_dir_all(&dir).unwrap();
 
     assert_eq!(eval_display("type(mesh_cube(2.0));"), "MESH");
-    // cube 8 verts / 12 faces — verified through OBJ text.
+    // cube: 24 verts (per-face UVs) / 12 faces — verified through OBJ text.
     let obj = dir.join("cube.obj");
     eval_display(&format!("save_obj(mesh_cube(2.0), \"{}\");", obj.display()));
     let text = std::fs::read_to_string(&obj).unwrap();
-    assert_eq!(text.matches("\nv ").count() + usize::from(text.starts_with("v ")), 8);
+    assert_eq!(text.matches("\nv ").count() + usize::from(text.starts_with("v ")), 24);
+    assert_eq!(text.matches("\nvt ").count(), 24);
     assert_eq!(text.matches("\nf ").count(), 12);
     assert!(text.contains("f 1 2 3") || text.contains("\nf "), "obj faces: {}", &text[..120.min(text.len())]);
 
@@ -484,6 +485,94 @@ fn mesh_generation_and_export() {
     eval_int("let m = mesh_cube(2.0); m = mesh_scale(m, 2.0); 1;", 1);
     let err = eval_source("mesh_rotate(mesh_cube(1.0), \"w\", 45.0);").unwrap_err();
     assert!(err.contains("axis"), "unexpected: {}", err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn text_gradients_alpha_and_descending_ranges() {
+    // Text: 'A' top row is 01110 in the 5x7 font.
+    let (result, _) = eval_source(
+        "let c = canvas(16, 9); fill(c, [10, 10, 10]); draw_text(c, 1, 1, \"A\", [255, 255, 255], 1); px_get(c, 2, 1);",
+    )
+    .unwrap();
+    assert_eq!(result, "[255, 255, 255, 255]");
+    let (result, _) = eval_source(
+        "let c = canvas(16, 9); fill(c, [10, 10, 10]); draw_text(c, 1, 1, \"A\", [255, 255, 255], 1); px_get(c, 1, 1);",
+    )
+    .unwrap();
+    assert_eq!(result, "[10, 10, 10, 255]");
+
+    // Gradients: vertical rect endpoints + radial circle center.
+    let (result, _) = eval_source(
+        "let c = canvas(4, 4); gradient_rect(c, 0, 0, 4, 4, [0, 0, 0], [255, 255, 255]); px_get(c, 0, 3);",
+    )
+    .unwrap();
+    assert_eq!(result, "[255, 255, 255, 255]");
+    let (result, _) = eval_source(
+        "let c = canvas(4, 4); gradient_rect(c, 0, 0, 4, 4, [0, 0, 0], [255, 255, 255]); px_get(c, 0, 0);",
+    )
+    .unwrap();
+    assert_eq!(result, "[0, 0, 0, 255]");
+    let (result, _) = eval_source(
+        "let c = canvas(9, 9); fill(c, [0, 0, 0]); gradient_circle_fill(c, 4, 4, 4, [255, 0, 0], [0, 0, 255]); px_get(c, 4, 4);",
+    )
+    .unwrap();
+    assert_eq!(result, "[255, 0, 0, 255]");
+
+    // Alpha blending: half-alpha red over black -> mid red, opaque out.
+    let (result, _) = eval_source(
+        "let c = canvas(2, 2); fill(c, [0, 0, 0]); px(c, 0, 0, [255, 0, 0, 128]); px_get(c, 0, 0);",
+    )
+    .unwrap();
+    assert_eq!(result, "[128, 0, 0, 255]");
+
+    // Descending ranges.
+    assert_eq!(eval_display("(4..1);"), "[4, 3, 2]");
+    assert_eq!(eval_display("(4..=1);"), "[4, 3, 2, 1]");
+    eval_int("let s = 0; for (i in 3..=1) { s = s + i; }; s;", 6);
+}
+
+#[test]
+fn mesh_materials_and_skinning() {
+    let dir = std::env::temp_dir().join(format!("alloyscript-mesh2-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Materials: assign returns index; OBJ gains usemtl + sibling .mtl.
+    let obj = dir.join("mat.obj");
+    let src = format!(
+        "let m = mesh_cube(2.0); let i = mesh_material(m, \"neon\", [45, 212, 191]); m = mesh_assign(m, i); save_obj(m, \"{}\"); i;",
+        obj.display()
+    );
+    let (result, _) = eval_source(&src).unwrap();
+    assert_eq!(result, "0");
+    let text = std::fs::read_to_string(&obj).unwrap();
+    assert!(text.contains("usemtl neon"), "obj: {}", &text[..200.min(text.len())]);
+    let mtl = std::fs::read_to_string(dir.join("mat.mtl")).unwrap();
+    assert!(mtl.contains("newmtl neon") && mtl.contains("Kd "), "mtl: {}", mtl);
+
+    // Skinning: single bone translating +10 in x moves every vertex.
+    let weights = vec!["[0, 1.0, -1, 0.0]"; 24].join(", ");
+    let skinned_obj = dir.join("skinned.obj");
+    let src = format!(
+        "let w = [{weights}]; let t = [[1.0, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]]; \
+         let m = mesh_skin(mesh_cube(2.0), w, t); save_obj(m, \"{}\"); type(m);",
+        skinned_obj.display()
+    );
+    let (result, _) = eval_source(&src).unwrap();
+    assert_eq!(result, "MESH");
+    let text = std::fs::read_to_string(&skinned_obj).unwrap();
+    let first_v = text.lines().next().unwrap();
+    // Cube corner x=-1 translated by +10 -> 9.
+    assert!(first_v.starts_with("v 9 ") || first_v.starts_with("v 9.0"), "first vert: {}", first_v);
+
+    // Bad bone index is a clean error.
+    let bad_weights = format!("[5, 1.0, -1, 0.0]{}", ", [0, 1.0, -1, 0.0]".repeat(23));
+    let err = eval_source(&format!(
+        "mesh_skin(mesh_cube(1.0), [{bad_weights}], [[1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]]);"
+    ))
+    .unwrap_err();
+    assert!(err.contains("bone"), "unexpected: {}", err);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -13,6 +13,7 @@
 //! string/array/math helpers). Tree-walking interpreter, zero
 //! dependencies, fuel + depth limited. See SPEC.md (frozen semantics).
 
+pub mod font;
 pub mod format;
 
 use std::cell::RefCell;
@@ -1083,9 +1084,22 @@ pub struct CanvasData {
 }
 
 #[derive(Clone)]
+pub struct MeshMaterial {
+    pub name: String,
+    pub color: [u8; 3],
+}
+
+#[derive(Clone)]
 pub struct MeshData {
     pub vertices: Vec<[f64; 3]>,
     pub faces: Vec<[u32; 3]>,
+    /// Per-vertex UVs; empty means no UVs (OBJ export omits vt lines).
+    pub uvs: Vec<[f64; 2]>,
+    /// Shared like Canvas pixels: `mesh_material` pushes here and the
+    /// returned index is immediately valid on every clone of the mesh.
+    pub materials: Rc<RefCell<Vec<MeshMaterial>>>,
+    /// Parallel to faces: material index per face, -1 = none.
+    pub face_materials: Vec<i64>,
 }
 
 #[derive(Clone)]
@@ -1318,11 +1332,35 @@ fn canvas_from(obj: &Object) -> Result<std::rc::Rc<std::cell::RefCell<CanvasData
     }
 }
 
+fn lerp_color(a: [u8; 4], b: [u8; 4], t: f64) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    std::array::from_fn(|i| (a[i] as f64 + (b[i] as f64 - a[i] as f64) * t).round() as u8)
+}
+
 fn set_px(data: &mut CanvasData, x: i64, y: i64, color: [u8; 4]) {
     if x < 0 || y < 0 || x as usize >= data.width || y as usize >= data.height {
         return;
     }
-    data.pixels[y as usize * data.width + x as usize] = color;
+    let idx = y as usize * data.width + x as usize;
+    if color[3] == 255 {
+        data.pixels[idx] = color;
+        return;
+    }
+    if color[3] == 0 {
+        return;
+    }
+    // Straight-alpha "over" compositing.
+    let dst = data.pixels[idx];
+    let sa = color[3] as f32 / 255.0;
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    let blend = |s: u8, d: u8| (s as f32 * sa + d as f32 * (1.0 - sa)).round() as u8;
+    data.pixels[idx] = [
+        blend(color[0], dst[0]),
+        blend(color[1], dst[1]),
+        blend(color[2], dst[2]),
+        (out_a * 255.0).round() as u8,
+    ];
 }
 
 fn draw_line(data: &mut CanvasData, mut x0: i64, mut y0: i64, x1: i64, y1: i64, color: [u8; 4]) {
@@ -1471,11 +1509,12 @@ fn mesh_from(obj: &Object) -> Result<MeshData, String> {
 
 fn mesh_cube(size: f64) -> MeshData {
     let s = size / 2.0;
-    let vertices = vec![
+    // 24 verts (4 per face) so each face carries proper 0..1 UVs.
+    let corners: [[f64; 3]; 8] = [
         [-s, -s, -s], [s, -s, -s], [s, s, -s], [-s, s, -s],
         [-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s],
     ];
-    let quads: [[u32; 4]; 6] = [
+    let quads: [[usize; 4]; 6] = [
         [4, 5, 6, 7], // +z
         [0, 3, 2, 1], // -z
         [1, 2, 6, 5], // +x
@@ -1483,17 +1522,32 @@ fn mesh_cube(size: f64) -> MeshData {
         [3, 7, 6, 2], // +y
         [0, 1, 5, 4], // -y
     ];
-    let mut faces = Vec::new();
-    for [a, b, c, d] in quads {
-        faces.push([a, b, c]);
-        faces.push([a, c, d]);
+    let quad_uvs: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut uvs: Vec<[f64; 2]> = Vec::new();
+    let mut faces: Vec<[u32; 3]> = Vec::new();
+    for quad in quads {
+        let base = vertices.len() as u32;
+        for (i, &corner) in quad.iter().enumerate() {
+            vertices.push(corners[corner]);
+            uvs.push(quad_uvs[i]);
+        }
+        faces.push([base, base + 1, base + 2]);
+        faces.push([base, base + 2, base + 3]);
     }
-    MeshData { vertices, faces }
+    MeshData {
+        vertices,
+        faces,
+        uvs,
+        materials: Rc::new(RefCell::new(Vec::new())),
+        face_materials: Vec::new(),
+    }
 }
 
 fn mesh_sphere(radius: f64, seg: usize) -> MeshData {
     let seg = seg.max(3);
     let mut vertices: Vec<[f64; 3]> = vec![[0.0, radius, 0.0]];
+    let mut uvs: Vec<[f64; 2]> = vec![[0.5, 1.0]];
     for i in 1..seg {
         let phi = std::f64::consts::PI * i as f64 / seg as f64;
         let ring_r = radius * phi.sin();
@@ -1501,10 +1555,12 @@ fn mesh_sphere(radius: f64, seg: usize) -> MeshData {
         for j in 0..seg {
             let theta = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
             vertices.push([ring_r * theta.sin(), y, ring_r * theta.cos()]);
+            uvs.push([j as f64 / seg as f64, 1.0 - i as f64 / seg as f64]);
         }
     }
     let bottom = vertices.len();
     vertices.push([0.0, -radius, 0.0]);
+    uvs.push([0.5, 0.0]);
     let ring_index = |ring: usize, j: usize| 1 + (ring - 1) * seg + (j % seg);
     let mut faces = Vec::new();
     for j in 0..seg {
@@ -1527,25 +1583,36 @@ fn mesh_sphere(radius: f64, seg: usize) -> MeshData {
             ring_index(seg - 1, j + 1) as u32,
         ]);
     }
-    MeshData { vertices, faces }
+    MeshData {
+        vertices,
+        faces,
+        uvs,
+        materials: Rc::new(RefCell::new(Vec::new())),
+        face_materials: Vec::new(),
+    }
 }
 
 fn mesh_cylinder(radius: f64, height: f64, seg: usize) -> MeshData {
     let seg = seg.max(3);
     let hh = height / 2.0;
     let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut uvs: Vec<[f64; 2]> = Vec::new();
     for j in 0..seg {
         let t = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
         vertices.push([radius * t.sin(), -hh, radius * t.cos()]);
+        uvs.push([j as f64 / seg as f64, 0.0]);
     }
     for j in 0..seg {
         let t = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
         vertices.push([radius * t.sin(), hh, radius * t.cos()]);
+        uvs.push([j as f64 / seg as f64, 1.0]);
     }
     let bottom_center = vertices.len();
     vertices.push([0.0, -hh, 0.0]);
+    uvs.push([0.5, 0.0]);
     let top_center = vertices.len();
     vertices.push([0.0, hh, 0.0]);
+    uvs.push([0.5, 1.0]);
     let mut faces = Vec::new();
     for j in 0..seg {
         let jn = (j + 1) % seg;
@@ -1554,19 +1621,28 @@ fn mesh_cylinder(radius: f64, height: f64, seg: usize) -> MeshData {
         faces.push([bottom_center as u32, jn as u32, j as u32]);
         faces.push([top_center as u32, (seg + j) as u32, (seg + jn) as u32]);
     }
-    MeshData { vertices, faces }
+    MeshData {
+        vertices,
+        faces,
+        uvs,
+        materials: Rc::new(RefCell::new(Vec::new())),
+        face_materials: Vec::new(),
+    }
 }
 
 fn mesh_cone(radius: f64, height: f64, seg: usize) -> MeshData {
     let seg = seg.max(3);
     let hh = height / 2.0;
     let mut vertices: Vec<[f64; 3]> = vec![[0.0, hh, 0.0]];
+    let mut uvs: Vec<[f64; 2]> = vec![[0.5, 1.0]];
     for j in 0..seg {
         let t = 2.0 * std::f64::consts::PI * j as f64 / seg as f64;
         vertices.push([radius * t.sin(), -hh, radius * t.cos()]);
+        uvs.push([j as f64 / seg as f64, 0.0]);
     }
     let base_center = vertices.len();
     vertices.push([0.0, -hh, 0.0]);
+    uvs.push([0.5, 0.0]);
     let mut faces = Vec::new();
     for j in 0..seg {
         let a = 1 + j;
@@ -1574,7 +1650,13 @@ fn mesh_cone(radius: f64, height: f64, seg: usize) -> MeshData {
         faces.push([0, b as u32, a as u32]);
         faces.push([base_center as u32, b as u32, a as u32]);
     }
-    MeshData { vertices, faces }
+    MeshData {
+        vertices,
+        faces,
+        uvs,
+        materials: Rc::new(RefCell::new(Vec::new())),
+        face_materials: Vec::new(),
+    }
 }
 
 fn rotate_point(p: [f64; 3], axis: &str, degrees: f64) -> [f64; 3] {
@@ -1840,7 +1922,9 @@ impl Interpreter {
                     | "ellipse_fill" | "polygon" | "polygon_fill" | "save_png"
                     | "save_text" | "mesh_cube" | "mesh_sphere" | "mesh_cylinder"
                     | "mesh_cone" | "mesh_translate" | "mesh_rotate" | "mesh_scale"
-                    | "mesh_merge" | "save_obj" | "save_stl" => {
+                    | "mesh_merge" | "save_obj" | "save_stl" | "draw_text"
+                    | "gradient_rect" | "gradient_circle_fill" | "mesh_material"
+                    | "mesh_assign" | "mesh_skin" => {
                         Ok(Object::Builtin(name.clone()))
                     }
                     "photon" => Ok(Object::Namespace("photon".to_string())),
@@ -1920,15 +2004,36 @@ impl Interpreter {
                     Object::Int(v) => v,
                     other => return Err(format!("range end must be INTEGER, got {}", type_name(&other))),
                 };
-                let limit = if *inclusive { hi } else { hi.saturating_sub(1) };
-                if limit >= lo && limit - lo > 100_000 {
+                let ascending = hi >= lo;
+                let limit = if *inclusive {
+                    hi
+                } else if ascending {
+                    hi.saturating_sub(1)
+                } else {
+                    hi.saturating_add(1)
+                };
+                let count = if ascending {
+                    if limit >= lo { limit - lo + 1 } else { 0 }
+                } else if limit <= lo {
+                    lo - limit + 1
+                } else {
+                    0
+                };
+                if count > 100_001 {
                     return Err("range too large (max 100001 elements)".to_string());
                 }
                 let mut values = Vec::new();
                 let mut current = lo;
-                while current <= limit {
-                    values.push(Object::Int(current));
-                    current += 1;
+                if ascending {
+                    while current <= limit {
+                        values.push(Object::Int(current));
+                        current += 1;
+                    }
+                } else {
+                    while current >= limit {
+                        values.push(Object::Int(current));
+                        current -= 1;
+                    }
                 }
                 Ok(Object::Array(values))
             }
@@ -2694,9 +2799,38 @@ impl Interpreter {
                     return Err("mesh_merge expects (meshA, meshB)".to_string());
                 }
                 let mut a = mesh_from(&args[0])?;
-                let b = mesh_from(&args[1])?;
+                let mut b = mesh_from(&args[1])?;
                 let offset = a.vertices.len() as u32;
+                let mat_offset = a.materials.borrow().len() as i64;
+                if !a.uvs.is_empty() || !b.uvs.is_empty() {
+                    if a.uvs.is_empty() {
+                        a.uvs = vec![[0.0, 0.0]; a.vertices.len()];
+                    }
+                    if b.uvs.is_empty() {
+                        b.uvs = vec![[0.0, 0.0]; b.vertices.len()];
+                    }
+                }
+                if !a.face_materials.is_empty() || !b.face_materials.is_empty() {
+                    let mut merged: Vec<i64> = if a.face_materials.len() == a.faces.len() {
+                        a.face_materials.clone()
+                    } else {
+                        vec![-1; a.faces.len()]
+                    };
+                    let b_fm: Vec<i64> = if b.face_materials.len() == b.faces.len() {
+                        b.face_materials.clone()
+                    } else {
+                        vec![-1; b.faces.len()]
+                    };
+                    merged.extend(b_fm.iter().map(|m| if *m >= 0 { *m + mat_offset } else { -1 }));
+                    a.face_materials = merged;
+                }
+                {
+                    let mut combined = a.materials.borrow().clone();
+                    combined.extend(b.materials.borrow().iter().cloned());
+                    a.materials = Rc::new(RefCell::new(combined));
+                }
                 a.vertices.extend(b.vertices.iter().copied());
+                a.uvs.extend(b.uvs.iter().copied());
                 a.faces.extend(b.faces.iter().map(|f| [f[0] + offset, f[1] + offset, f[2] + offset]));
                 Ok(Object::Mesh(a))
             }
@@ -2709,14 +2843,71 @@ impl Interpreter {
                     Object::Str(s) => s.clone(),
                     other => return Err(format!("save_obj path must be STRING, got {}", type_name(other))),
                 };
+                ensure_parent(&path)?;
+                let has_uvs = !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.vertices.len();
+                let has_mats = !mesh.materials.borrow().is_empty();
+                if has_mats {
+                    let mtl_path = std::path::Path::new(&path).with_extension("mtl");
+                    let mtl_name = mtl_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "photon.mtl".to_string());
+                    let mut mtl = String::new();
+                    for mat in mesh.materials.borrow().iter() {
+                        mtl.push_str(&format!(
+                            "newmtl {}\nKd {:.4} {:.4} {:.4}\n\n",
+                            mat.name,
+                            mat.color[0] as f64 / 255.0,
+                            mat.color[1] as f64 / 255.0,
+                            mat.color[2] as f64 / 255.0
+                        ));
+                    }
+                    std::fs::write(&mtl_path, mtl)
+                        .map_err(|e| format!("save_obj mtl {}: {}", mtl_path.display(), e))?;
+                    let _ = mtl_name;
+                }
                 let mut text = String::new();
+                if has_mats {
+                    let mtl_name = std::path::Path::new(&path)
+                        .with_extension("mtl")
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "photon.mtl".to_string());
+                    text.push_str(&format!("mtllib {}\n", mtl_name));
+                }
                 for v in &mesh.vertices {
                     text.push_str(&format!("v {} {} {}\n", v[0], v[1], v[2]));
                 }
-                for f in &mesh.faces {
-                    text.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
+                if has_uvs {
+                    for uv in &mesh.uvs {
+                        text.push_str(&format!("vt {} {}\n", uv[0], uv[1]));
+                    }
                 }
-                ensure_parent(&path)?;
+                let face_mats: Vec<i64> = if mesh.face_materials.len() == mesh.faces.len() {
+                    mesh.face_materials.clone()
+                } else {
+                    vec![-1; mesh.faces.len()]
+                };
+                let mut current_mat: Option<i64> = None;
+                for (i, f) in mesh.faces.iter().enumerate() {
+                    let mat = face_mats[i];
+                    if has_mats && mat >= 0 && Some(mat) != current_mat {
+                        if let Some(material) = mesh.materials.borrow().get(mat as usize) {
+                            text.push_str(&format!("usemtl {}\n", material.name));
+                            current_mat = Some(mat);
+                        }
+                    }
+                    if has_uvs {
+                        text.push_str(&format!(
+                            "f {}/{} {}/{} {}/{}\n",
+                            f[0] + 1, f[0] + 1,
+                            f[1] + 1, f[1] + 1,
+                            f[2] + 1, f[2] + 1
+                        ));
+                    } else {
+                        text.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
+                    }
+                }
                 std::fs::write(&path, text).map_err(|e| format!("save_obj {}: {}", path, e))?;
                 Ok(Object::Bool(true))
             }
@@ -2752,6 +2943,224 @@ impl Interpreter {
                 ensure_parent(&path)?;
                 std::fs::write(&path, bytes).map_err(|e| format!("save_stl {}: {}", path, e))?;
                 Ok(Object::Bool(true))
+            }
+            "draw_text" => {
+                if args.len() != 6 {
+                    return Err("draw_text expects (canvas, x, y, text, color, scale)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let x = to_i64_round(&args[1])?;
+                let y = to_i64_round(&args[2])?;
+                let text = match &args[3] {
+                    Object::Str(s) => s.clone(),
+                    other => return Err(format!("draw_text text must be STRING, got {}", type_name(other))),
+                };
+                let color = color_from(&args[4])?;
+                let scale = to_i64_round(&args[5])?;
+                if scale < 1 {
+                    return Err("draw_text scale must be >= 1".to_string());
+                }
+                {
+                    let mut data = canvas.borrow_mut();
+                    let mut cx = x;
+                    for ch in text.chars() {
+                        let glyph = crate::font::glyph(ch)
+                            .or_else(|| crate::font::glyph('?'))
+                            .unwrap();
+                        for row in 0..7usize {
+                            for col in 0..5i64 {
+                                if (glyph[row] as i64 >> (4 - col)) & 1 == 1 {
+                                    for sy in 0..scale {
+                                        for sx in 0..scale {
+                                            set_px(
+                                                &mut data,
+                                                cx + col * scale + sx,
+                                                y + row as i64 * scale + sy,
+                                                color,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cx += 6 * scale;
+                    }
+                }
+                Ok(Object::Canvas(canvas))
+            }
+            "gradient_rect" => {
+                if args.len() != 7 {
+                    return Err("gradient_rect expects (canvas, x, y, w, h, top_color, bottom_color)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let top = color_from(&args[5])?;
+                let bottom = color_from(&args[6])?;
+                let x = to_i64_round(&args[1])?;
+                let y = to_i64_round(&args[2])?;
+                let w = to_i64_round(&args[3])?;
+                let h = to_i64_round(&args[4])?;
+                let x0 = x.min(x + w - 1);
+                let x1 = x.max(x + w - 1);
+                let y0 = y.min(y + h - 1);
+                let y1 = y.max(y + h - 1);
+                {
+                    let mut data = canvas.borrow_mut();
+                    let rows = (y1 - y0 + 1).max(1);
+                    let mut yy = y0;
+                    while yy <= y1 {
+                        let t = if rows <= 1 { 0.0 } else { (yy - y0) as f64 / (rows - 1) as f64 };
+                        let color = lerp_color(top, bottom, t);
+                        let mut xx = x0;
+                        while xx <= x1 {
+                            set_px(&mut data, xx, yy, color);
+                            xx += 1;
+                        }
+                        yy += 1;
+                    }
+                }
+                Ok(Object::Canvas(canvas))
+            }
+            "gradient_circle_fill" => {
+                if args.len() != 6 {
+                    return Err("gradient_circle_fill expects (canvas, cx, cy, r, center_color, edge_color)".to_string());
+                }
+                let canvas = canvas_from(&args[0])?;
+                let center = color_from(&args[4])?;
+                let edge = color_from(&args[5])?;
+                let cx = to_i64_round(&args[1])?;
+                let cy = to_i64_round(&args[2])?;
+                let r = to_i64_round(&args[3])?;
+                if r < 0 {
+                    return Err("gradient_circle_fill radius must be >= 0".to_string());
+                }
+                {
+                    let mut data = canvas.borrow_mut();
+                    let mut dy = -r;
+                    while dy <= r {
+                        let mut dx = -r;
+                        while dx <= r {
+                            let dist = ((dx * dx + dy * dy) as f64).sqrt();
+                            if dist <= r as f64 {
+                                let t = if r == 0 { 0.0 } else { dist / r as f64 };
+                                set_px(&mut data, cx + dx, cy + dy, lerp_color(center, edge, t));
+                            }
+                            dx += 1;
+                        }
+                        dy += 1;
+                    }
+                }
+                Ok(Object::Canvas(canvas))
+            }
+            "mesh_material" => {
+                if args.len() != 3 {
+                    return Err("mesh_material expects (mesh, name, color)".to_string());
+                }
+                let mesh = mesh_from(&args[0])?;
+                let name = match &args[1] {
+                    Object::Str(s) => s.clone(),
+                    other => return Err(format!("mesh_material name must be STRING, got {}", type_name(other))),
+                };
+                let color = color_from(&args[2])?;
+                let index = mesh.materials.borrow().len() as i64;
+                mesh.materials.borrow_mut().push(MeshMaterial {
+                    name,
+                    color: [color[0], color[1], color[2]],
+                });
+                Ok(Object::Int(index))
+            }
+            "mesh_assign" => {
+                if args.len() != 2 {
+                    return Err("mesh_assign expects (mesh, material_index)".to_string());
+                }
+                let mut mesh = mesh_from(&args[0])?;
+                let idx = to_i64_round(&args[1])?;
+                if idx < 0 || idx as usize >= mesh.materials.borrow().len() {
+                    return Err(format!("mesh_assign material index out of range: {}", idx));
+                }
+                mesh.face_materials = vec![idx; mesh.faces.len()];
+                Ok(Object::Mesh(mesh))
+            }
+            "mesh_skin" => {
+                if args.len() != 3 {
+                    return Err("mesh_skin expects (mesh, weights, transforms)".to_string());
+                }
+                let mut mesh = mesh_from(&args[0])?;
+                let weights = match &args[1] {
+                    Object::Array(items) => items.clone(),
+                    other => return Err(format!("mesh_skin weights must be ARRAY, got {}", type_name(other))),
+                };
+                let transform_items = match &args[2] {
+                    Object::Array(items) => items.clone(),
+                    other => return Err(format!("mesh_skin transforms must be ARRAY, got {}", type_name(other))),
+                };
+                if weights.len() != mesh.vertices.len() {
+                    return Err(format!(
+                        "mesh_skin weights len {} != vertices {}",
+                        weights.len(),
+                        mesh.vertices.len()
+                    ));
+                }
+                let mut transforms: Vec<[f64; 12]> = Vec::new();
+                for item in &transform_items {
+                    match item {
+                        Object::Array(nums) if nums.len() == 12 => {
+                            let mut t = [0.0f64; 12];
+                            for (slot, value) in t.iter_mut().zip(nums.iter()) {
+                                *slot = to_f64(value)?;
+                            }
+                            transforms.push(t);
+                        }
+                        other => {
+                            return Err(format!(
+                                "mesh_skin transform must be a flat 12-number array, got {}",
+                                type_name(other)
+                            ))
+                        }
+                    }
+                }
+                let apply = |t: &[f64; 12], p: [f64; 3]| {
+                    [
+                        t[0] * p[0] + t[1] * p[1] + t[2] * p[2] + t[3],
+                        t[4] * p[0] + t[5] * p[1] + t[6] * p[2] + t[7],
+                        t[8] * p[0] + t[9] * p[1] + t[10] * p[2] + t[11],
+                    ]
+                };
+                for (vi, weight) in weights.iter().enumerate() {
+                    let parts = match weight {
+                        Object::Array(parts) if parts.len() == 4 => parts,
+                        other => {
+                            return Err(format!(
+                                "mesh_skin weight must be [bone, w, bone, w], got {}",
+                                type_name(other)
+                            ))
+                        }
+                    };
+                    let mut accum = [0.0f64; 3];
+                    let mut total_w = 0.0f64;
+                    for pair in 0..2 {
+                        let bone = to_i64_round(&parts[pair * 2])?;
+                        let w = to_f64(&parts[pair * 2 + 1])?;
+                        if bone == -1 || w == 0.0 {
+                            continue;
+                        }
+                        if bone < 0 || bone as usize >= transforms.len() {
+                            return Err(format!("mesh_skin bone index out of range: {}", bone));
+                        }
+                        let transformed = apply(&transforms[bone as usize], mesh.vertices[vi]);
+                        for axis in 0..3 {
+                            accum[axis] += transformed[axis] * w;
+                        }
+                        total_w += w;
+                    }
+                    if total_w > 0.0 {
+                        mesh.vertices[vi] = [
+                            accum[0] / total_w,
+                            accum[1] / total_w,
+                            accum[2] / total_w,
+                        ];
+                    }
+                }
+                Ok(Object::Mesh(mesh))
             }
             "upper" => match args.as_slice() {
                 [Object::Str(s)] => Ok(Object::Str(s.to_uppercase())),

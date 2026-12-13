@@ -74,7 +74,10 @@ fn real_main() {
                 std::process::exit(2);
             };
             let source = read_file(file);
-            let mut interpreter = Interpreter::new();
+            // File runs are trusted local programs (raytracers etc.):
+            // generous fuel + 15-minute wall clock. REPL/eval stay capped.
+            let mut interpreter =
+                Interpreter::with_limits(500_000_000, 1024).with_timeout(900);
             let shown = &mut 0;
             match run_source(&mut interpreter, &source, &Env::new()) {
                 Ok(result) => {

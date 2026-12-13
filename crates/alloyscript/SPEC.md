@@ -49,8 +49,8 @@ anything not listed here is an error, not a feature.
   booleans, strings. Division/modulo by zero is an error
 - Pipe: `value |> f(a)` ≡ `f(value, a)`, `value |> f` ≡ `f(value)`;
   chains left-to-right at the lowest precedence above assignment
-- Ranges: `1..4` → `[1, 2, 3]`, `1..=3` → `[1, 2, 3]` (ascending only;
-  descending ranges are empty; >100001 elements is an error)
+- Ranges: `1..4` → `[1, 2, 3]`, `1..=3` → `[1, 2, 3]`, descending works
+  too (`4..1` → `[4, 3, 2]`); >100001 elements is an error
 - Comments: `//` to end of line. Semicolons after statements optional
   where unambiguous.
 
@@ -122,6 +122,22 @@ input (verified by a 300-case parser fuzz; see `tools/fuzz_check.py`).
   meshes; `save_obj(m, path)` (text), `save_stl(m, path)` (binary,
   normals computed from winding).
 - Math: `sin cos tan sqrt pow` → FLOAT; `floor ceil round` → INTEGER.
+
+- `draw_text(c, x, y, text, color, scale)` — built-in 5x7 bitmap font
+  (ASCII 32–126; unknown glyphs render `?`), scale = pixel multiplier
+- Gradients: `gradient_rect(c, x, y, w, h, top, bottom)` (vertical) and
+  `gradient_circle_fill(c, cx, cy, r, center, edge)` (radial). All draw
+  ops alpha-blend when the source color's alpha is < 255 ("over"
+  compositing); opaque colors replace pixels exactly.
+- Mesh UVs/materials/skin: constructors emit per-vertex UVs (cube is
+  24 verts, per-face UVs); `mesh_material(m, name, color)` → index
+  (materials list is shared across mesh clones, so the index is valid
+  immediately); `mesh_assign(m, index)` applies it to all faces;
+  `save_obj` writes `vt` lines and a sibling `.mtl` with `usemtl`
+  groups when materials exist. `mesh_skin(m, weights, transforms)`
+  applies linear-blend skinning: weights are per-vertex
+  `[bone, w, bone, w]`, transforms are flat 12-number row-major 3x4
+  matrices; returns a new mesh preserving UVs/materials.
 
 ## Host API (injected by the Photon daemon)
 

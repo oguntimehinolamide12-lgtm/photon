@@ -96,5 +96,8 @@ px(c, 301, 70, [255, 214, 90]);
 px(c, 300, 69, [255, 214, 90]);
 px(c, 300, 71, [255, 214, 90]);
 
+// name tag across the shirt
+draw_text(c, 114, 392, "ALLOYSCRIPT", [255, 255, 255], 2);
+
 save_png(c, "examples/output/anime.png");
 print("saved examples/output/anime.png");

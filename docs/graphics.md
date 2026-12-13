@@ -69,9 +69,95 @@ Transforms (return new meshes): `mesh_translate(m, x, y, z)`,
 
 ## Honest limits (v0)
 
-- No text rendering on canvas yet (draw glyphs as pixels/polygons)
-- No gradients/alpha-blending builtins — loop bands/ellipses manually
-  (the anime example's background is exactly that)
-- Meshes are static geometry: no skinning, UVs, or materials;
-  STL normals are computed from winding at export
-- Ranges ascend only (`1..4`); descending ranges are empty
+- STL normals are computed from winding at export
+
+## Text rendering
+
+`draw_text(canvas, x, y, text, color, scale)` draws `text` with a
+built-in 5x7 bitmap font. `scale` is a pixel multiplier: at `2`, each
+font pixel becomes a 2x2 block.
+
+```alloyscript
+let c = canvas(220, 90);
+fill(c, [16, 20, 28]);
+draw_text(c, 12, 12, "HELLO", [255, 255, 255], 2);
+draw_text(c, 12, 44, "SCALE 1", [255, 200, 80], 1);
+save_png(c, "out.png");
+```
+
+## Gradients + alpha
+
+Colors may include alpha — `[r, g, b, a]` — and all draw ops
+alpha-blend over the destination (`a` is 0-255; 255 is opaque).
+
+- `gradient_rect(canvas, x, y, w, h, top_color, bottom_color)` —
+  vertical gradient, top to bottom
+- `gradient_circle_fill(canvas, cx, cy, r, center_color, edge_color)` —
+  radial gradient, center to edge
+
+```alloyscript
+let c = canvas(220, 140);
+gradient_rect(c, 10, 10, 200, 120, [20, 40, 90], [200, 80, 40]);
+gradient_circle_fill(c, 110, 70, 45, [255, 220, 120], [180, 30, 30]);
+circle_fill(c, 60, 60, 18, [255, 255, 255, 128]);  // translucent, blends over the gradient
+save_png(c, "out.png");
+```
+
+## Descending ranges
+
+Ranges may descend. `..` excludes the end value, `..=` includes it:
+
+```alloyscript
+let down = 4..1;        // [4, 3, 2]
+let down_incl = 4..=1;  // [4, 3, 2, 1]
+
+let c = canvas(80, 40);
+for (x in down_incl) {
+    px(c, x * 12, 20, [255, 255, 255]);
+}
+```
+
+## Mesh UVs and materials
+
+All primitive constructors carry UVs: `mesh_cube(size)` has 24 verts
+with per-face UVs, and `mesh_sphere(r, seg)`, `mesh_cylinder(r, h, seg)`,
+and `mesh_cone(r, h, seg)` carry UVs too. `save_obj` writes `vt` lines
+when UVs exist, and a sibling `.mtl` file when materials exist.
+
+`mesh_material(mesh, name, color)` registers a material and returns
+its index (int); `mesh_assign(mesh, index)` applies that material to
+all faces.
+
+```alloyscript
+let m = mesh_cube(2.0);
+let red = mesh_material(m, "red", [220, 40, 60]);
+m = mesh_assign(m, red);
+save_obj(m, "examples/output/cube.obj");  // writes cube.obj plus sibling cube.mtl
+```
+
+## Skinning
+
+`mesh_skin(mesh, weights, transforms)` returns a new skinned mesh.
+
+- `weights`: one `[bone0, w0, bone1, w1]` entry per vertex
+  (24 entries for `mesh_cube`)
+- `transforms`: array of flat 12-number row-major 3x4 matrices,
+  `[r00, r01, r02, tx, r10, r11, r12, ty, r20, r21, r22, tz]`
+
+```alloyscript
+let m = mesh_cube(2.0);  // 24 verts
+let weights = [
+    [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0],
+    [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0],
+    [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0],
+    [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0],
+    [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0],
+    [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0], [0, 1.0, 1, 0.0]
+];
+let transforms = [
+    [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 1.0,  0.0, 0.0, 1.0, 0.0],  // bone 0: translate y +1
+    [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0]   // bone 1: identity (weight 0 above)
+];
+let posed = mesh_skin(m, weights, transforms);
+save_obj(posed, "examples/output/skinned.obj");
+```
