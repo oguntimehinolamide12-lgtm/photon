@@ -1355,6 +1355,9 @@ fn scoped_app_allowed(authorization: Option<&str>, method: &str, path: &str, mas
 }
 
 const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'self' blob: data:";
+/// First-party trusted apps may use inline scripts (their own code);
+/// rehosted third-party bundles stay on the strict policy above.
+const APP_CSP_TRUSTED: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'self' blob: data:";
 
 fn app_content_type(ext: Option<&str>) -> &'static str {
     match ext {
@@ -1432,8 +1435,15 @@ fn serve_app_static_bytes(stream: &mut TcpStream, path: &str, ctx: &Arc<Ctx>) {
     };
     let ct = app_content_type(canon.extension().and_then(|e| e.to_str()));
     if ct.starts_with("text/html") || ct.starts_with("text/javascript") {
-        // Inject the SCOPED token only (never the master token).
-        let text = String::from_utf8_lossy(&bytes).replace("__PHOTON_TOKEN__", &scoped_token(&ctx.token, app_name));
+        // Inject the SCOPED token (never the master token) — unless
+        // the app declares `trusted = true` in app.toml (first-party
+        // Photon apps that legitimately drive the full daemon API).
+        let injected = if app_is_trusted(&ctx.apps_dir.join(app_name)) {
+            ctx.token.clone()
+        } else {
+            scoped_token(&ctx.token, app_name)
+        };
+        let text = String::from_utf8_lossy(&bytes).replace("__PHOTON_TOKEN__", &injected);
         bytes = text.into_bytes();
     }
     let cache = if rel.contains("/assets/") || rel.starts_with("assets/") {
@@ -1446,10 +1456,27 @@ fn serve_app_static_bytes(stream: &mut TcpStream, path: &str, ctx: &Arc<Ctx>) {
         ct,
         bytes.len(),
         cache,
-        APP_CSP
+        if app_is_trusted(&ctx.apps_dir.join(app_name)) {
+            APP_CSP_TRUSTED
+        } else {
+            APP_CSP
+        }
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&bytes);
+}
+
+/// First-party apps may declare `trusted = true` in app.toml to
+/// receive the master token (full daemon API). Everything else —
+/// notably rehosted third-party bundles — gets the scoped token.
+fn app_is_trusted(app_dir: &std::path::Path) -> bool {
+    match std::fs::read_to_string(app_dir.join("app.toml")) {
+        Ok(text) => text.lines().any(|line| {
+            let line = line.trim();
+            line.replace(' ', "") == "trusted=true"
+        }),
+        Err(_) => false,
+    }
 }
 
 fn serve_app_static(path: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
