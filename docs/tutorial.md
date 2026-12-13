@@ -420,7 +420,7 @@ Every AlloyScript run/evaluation has two safety budgets:
 - **Fuel: 1,000,000** execution steps. When the fuel runs out, execution
   stops with an error instead of running forever. Loops and calls consume
   fuel, so an infinite loop ends at the fuel limit rather than hanging.
-- **Call depth: 256.** Function calls and recursion nest at most 256 deep.
+- **Call depth: 1000.** Function calls and recursion nest at most 1000 deep.
   A recursive function whose base case is never reached will hit this
   limit and stop.
 

@@ -1699,7 +1699,7 @@ impl Default for Interpreter {
 
 impl Interpreter {
     pub fn new() -> Self {
-        Self::with_limits(1_000_000, 256)
+        Self::with_limits(1_000_000, 1000)
     }
 
     pub fn with_limits(fuel: u64, max_depth: usize) -> Self {
@@ -1922,7 +1922,11 @@ impl Interpreter {
                     | "ellipse_fill" | "polygon" | "polygon_fill" | "save_png"
                     | "save_text" | "mesh_cube" | "mesh_sphere" | "mesh_cylinder"
                     | "mesh_cone" | "mesh_translate" | "mesh_rotate" | "mesh_scale"
-                    | "mesh_merge" | "save_obj" | "save_stl" | "draw_text"
+                    | "mesh_merge" | "save_obj" | "save_stl" | "json_parse"
+                    | "json_stringify" | "map" | "filter" | "reduce" | "keys"
+                    | "values" | "has" | "slice" | "repeat" | "reverse"
+                    | "starts_with" | "ends_with" | "pi" | "tau" | "range"
+                    | "draw_text"
                     | "gradient_rect" | "gradient_circle_fill" | "mesh_material"
                     | "mesh_assign" | "mesh_skin" => {
                         Ok(Object::Builtin(name.clone()))
@@ -2317,6 +2321,43 @@ impl Interpreter {
                     other => other,
                 })
             }
+            Object::Builtin(name) if name == "map" || name == "filter" || name == "reduce" => {
+                let items = match &args[0] {
+                    Object::Array(items) => items.clone(),
+                    other => {
+                        return Err(format!(
+                            "{} expects an ARRAY as first argument, got {}",
+                            name,
+                            type_name(other)
+                        ))
+                    }
+                };
+                if name == "reduce" {
+                    if args.len() != 3 {
+                        return Err("reduce expects (array, init, fn)".to_string());
+                    }
+                    let mut acc = args[1].clone();
+                    for item in items {
+                        acc = self.apply_function(args[2].clone(), vec![acc, item], env)?;
+                    }
+                    Ok(acc)
+                } else {
+                    if args.len() != 2 {
+                        return Err(format!("{} expects (array, fn)", name));
+                    }
+                    let mut out = Vec::new();
+                    for item in items {
+                        let kept = item.clone();
+                        let mapped = self.apply_function(args[1].clone(), vec![item], env)?;
+                        if name == "map" {
+                            out.push(mapped);
+                        } else if is_truthy(&mapped) {
+                            out.push(kept);
+                        }
+                    }
+                    Ok(Object::Array(out))
+                }
+            }
             Object::Builtin(name) if name == "locals" => {
                 if !args.is_empty() {
                     return Err("locals() takes no arguments".to_string());
@@ -2370,6 +2411,88 @@ impl Interpreter {
                 }
                 [Object::Bool(false), ..] => Err("assertion failed".to_string()),
                 _ => Err("assert expects (BOOLEAN[, STRING])".to_string()),
+            },
+            "json_parse" => match args.as_slice() {
+                [Object::Str(s)] => parse_json(s),
+                _ => Err("json_parse expects a single STRING argument".to_string()),
+            },
+            "json_stringify" => match args.as_slice() {
+                [value] => Ok(Object::Str(stringify_json(value)?)),
+                _ => Err("json_stringify expects a single argument".to_string()),
+            },
+            "keys" => match args.as_slice() {
+                [Object::Record(entries)] => Ok(Object::Array(
+                    entries.keys().map(|k| Object::Str(k.clone())).collect(),
+                )),
+                _ => Err("keys expects a RECORD argument".to_string()),
+            },
+            "values" => match args.as_slice() {
+                [Object::Record(entries)] => {
+                    Ok(Object::Array(entries.values().cloned().collect()))
+                }
+                _ => Err("values expects a RECORD argument".to_string()),
+            },
+            "has" => match args.as_slice() {
+                [Object::Record(entries), Object::Str(key)] => {
+                    Ok(Object::Bool(entries.contains_key(key)))
+                }
+                _ => Err("has expects (RECORD, STRING)".to_string()),
+            },
+            "slice" => match args.as_slice() {
+                [Object::Str(s), Object::Int(start), Object::Int(len)] => {
+                    if *start < 0 || *len < 0 {
+                        return Err("slice start/length must be >= 0".to_string());
+                    }
+                    let chars: Vec<char> = s.chars().collect();
+                    let start = (*start as usize).min(chars.len());
+                    let end = (start + *len as usize).min(chars.len());
+                    Ok(Object::Str(chars[start..end].iter().collect()))
+                }
+                _ => Err("slice expects (STRING, INTEGER, INTEGER)".to_string()),
+            },
+            "repeat" => match args.as_slice() {
+                [Object::Str(s), Object::Int(n)] => {
+                    if *n < 0 || s.len() * (*n as usize) > 1_000_000 {
+                        return Err("repeat result too large".to_string());
+                    }
+                    Ok(Object::Str(s.repeat(*n as usize)))
+                }
+                _ => Err("repeat expects (STRING, INTEGER)".to_string()),
+            },
+            "reverse" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Str(s.chars().rev().collect())),
+                _ => Err("reverse expects a STRING argument".to_string()),
+            },
+            "starts_with" => match args.as_slice() {
+                [Object::Str(s), Object::Str(prefix)] => Ok(Object::Bool(s.starts_with(prefix.as_str()))),
+                _ => Err("starts_with expects (STRING, STRING)".to_string()),
+            },
+            "ends_with" => match args.as_slice() {
+                [Object::Str(s), Object::Str(suffix)] => Ok(Object::Bool(s.ends_with(suffix.as_str()))),
+                _ => Err("ends_with expects (STRING, STRING)".to_string()),
+            },
+            "pi" => {
+                if args.is_empty() {
+                    Ok(Object::Float(std::f64::consts::PI))
+                } else {
+                    Err("pi() takes no arguments".to_string())
+                }
+            }
+            "tau" => {
+                if args.is_empty() {
+                    Ok(Object::Float(std::f64::consts::TAU))
+                } else {
+                    Err("tau() takes no arguments".to_string())
+                }
+            }
+            "range" => match args.as_slice() {
+                [Object::Int(n)] => {
+                    if *n < 0 || *n > 100_001 {
+                        return Err("range(n) expects 0 <= n <= 100001".to_string());
+                    }
+                    Ok(Object::Array((0..*n).map(Object::Int).collect()))
+                }
+                _ => Err("range expects a single INTEGER argument".to_string()),
             },
             "str" => match args.as_slice() {
                 [value] => Ok(Object::Str(value.to_string())),
@@ -3269,6 +3392,271 @@ fn type_name(obj: &Object) -> &'static str {
         Object::Array(_) => "ARRAY",
         Object::Builtin(_) => "BUILTIN",
     }
+}
+
+// ───────────────────────── JSON (zero-dependency) ─────────────────────────
+
+struct JsonParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsonParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek();
+        if ch.is_some() {
+            self.pos += 1;
+        }
+        ch
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &str) -> Result<(), String> {
+        for expected in lit.chars() {
+            if self.bump() != Some(expected) {
+                return Err(format!("invalid JSON literal, expected {}", lit));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Object, String> {
+        if depth > 256 {
+            return Err("JSON nesting too deep (max 256)".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => {
+                self.bump();
+                let mut entries = std::collections::BTreeMap::new();
+                self.skip_ws();
+                if self.peek() == Some('}') {
+                    self.bump();
+                    return Ok(Object::Record(entries));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.parse_string()?;
+                    self.skip_ws();
+                    if self.bump() != Some(':') {
+                        return Err("expected ':' in JSON object".to_string());
+                    }
+                    let value = self.parse_value(depth + 1)?;
+                    entries.insert(key, value);
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some('}') => break,
+                        other => return Err(format!("expected ',' or '}}' in JSON object, got {:?}", other)),
+                    }
+                }
+                Ok(Object::Record(entries))
+            }
+            Some('[') => {
+                self.bump();
+                let mut items = Vec::new();
+                self.skip_ws();
+                if self.peek() == Some(']') {
+                    self.bump();
+                    return Ok(Object::Array(items));
+                }
+                loop {
+                    items.push(self.parse_value(depth + 1)?);
+                    self.skip_ws();
+                    match self.bump() {
+                        Some(',') => continue,
+                        Some(']') => break,
+                        other => return Err(format!("expected ',' or ']' in JSON array, got {:?}", other)),
+                    }
+                }
+                Ok(Object::Array(items))
+            }
+            Some('"') => Ok(Object::Str(self.parse_string()?)),
+            Some('t') => {
+                self.expect_lit("true")?;
+                Ok(Object::Bool(true))
+            }
+            Some('f') => {
+                self.expect_lit("false")?;
+                Ok(Object::Bool(false))
+            }
+            Some('n') => {
+                self.expect_lit("null")?;
+                Ok(Object::Null)
+            }
+            Some(c) if c == '-' || c.is_ascii_digit() => self.parse_number(),
+            other => Err(format!("unexpected character in JSON: {:?}", other)),
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        let mut value: u32 = 0;
+        for _ in 0..4 {
+            let ch = self.bump().ok_or("unterminated \\u escape in JSON string")?;
+            let digit = ch.to_digit(16).ok_or("invalid hex in \\u escape")?;
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bump() != Some('"') {
+            return Err("expected JSON string".to_string());
+        }
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err("unterminated JSON string".to_string()),
+                Some('"') => break,
+                Some('\\') => match self.bump() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let first = self.parse_hex4()?;
+                        if (0xd800..0xdc00).contains(&first)
+                            && self.peek() == Some('\\')
+                            && self.chars.get(self.pos + 1) == Some(&'u')
+                        {
+                            self.bump();
+                            self.bump();
+                            let second = self.parse_hex4()?;
+                            if (0xdc00..0xe000).contains(&second) {
+                                let combined =
+                                    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                                out.push(char::from_u32(combined).unwrap_or('\u{fffd}'));
+                            } else {
+                                out.push('\u{fffd}');
+                            }
+                        } else {
+                            out.push(char::from_u32(first).unwrap_or('\u{fffd}'));
+                        }
+                    }
+                    other => return Err(format!("invalid JSON escape: {:?}", other)),
+                },
+                Some(c) => {
+                    if c == '\n' {
+                        return Err("unterminated JSON string (newline)".to_string());
+                    }
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_number(&mut self) -> Result<Object, String> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.bump();
+        }
+        let mut is_float = false;
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+            self.bump();
+        }
+        if self.peek() == Some('.') {
+            is_float = true;
+            self.bump();
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.bump();
+            }
+        }
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            is_float = true;
+            self.bump();
+            if matches!(self.peek(), Some('+') | Some('-')) {
+                self.bump();
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.bump();
+            }
+        }
+        let text: String = self.chars[start..self.pos].iter().collect();
+        if !is_float {
+            if let Ok(v) = text.parse::<i64>() {
+                return Ok(Object::Int(v));
+            }
+        }
+        text.parse::<f64>()
+            .map(Object::Float)
+            .map_err(|_| format!("invalid JSON number: {}", text))
+    }
+}
+
+fn parse_json(text: &str) -> Result<Object, String> {
+    let mut parser = JsonParser {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return Err(format!(
+            "trailing characters in JSON at position {}",
+            parser.pos
+        ));
+    }
+    Ok(value)
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn stringify_json(value: &Object) -> Result<String, String> {
+    Ok(match value {
+        Object::Null => "null".to_string(),
+        Object::Bool(v) => v.to_string(),
+        Object::Int(v) => v.to_string(),
+        Object::Float(v) => {
+            if !v.is_finite() {
+                return Err("cannot serialize non-finite number to JSON".to_string());
+            }
+            format!("{}", v)
+        }
+        Object::Str(s) => escape_json_string(s),
+        Object::Array(items) => {
+            let parts: Result<Vec<String>, String> = items.iter().map(stringify_json).collect();
+            format!("[{}]", parts?.join(","))
+        }
+        Object::Record(entries) => {
+            let mut parts: Vec<String> = Vec::new();
+            for (key, val) in entries {
+                parts.push(format!("{}:{}", escape_json_string(key), stringify_json(val)?));
+            }
+            format!("{{{}}}", parts.join(","))
+        }
+        other => return Err(format!("cannot serialize {} to JSON", type_name(other))),
+    })
 }
 
 /// One-shot convenience: lex, parse and evaluate `source` in a fresh

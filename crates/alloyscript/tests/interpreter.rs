@@ -577,6 +577,40 @@ fn mesh_materials_and_skinning() {
 }
 
 #[test]
+fn json_and_functional_stdlib() {
+    // JSON round-trip through records/arrays/escapes.
+    assert_eq!(
+        eval_display("let v = json_parse(\"{\\\"name\\\": \\\"photon\\\", \\\"n\\\": 42, \\\"xs\\\": [1, 2.5, true, null]}\"); v.name;"),
+        "photon"
+    );
+    eval_int("let v = json_parse(\"[1, 2, 3]\"); v[1];", 2);
+    assert_eq!(
+        eval_display("json_stringify({b: 2, a: [1, \"x\"]});"),
+        "{\"a\":[1,\"x\"],\"b\":2}"
+    );
+    assert_eq!(eval_display("json_stringify(json_parse(\"{\\\"k\\\": \\\"a\\\\nb\\\"}\"));"), "{\"k\":\"a\\nb\"}");
+    assert_eq!(eval_display("type(json_parse(\"1.5\"));"), "FLOAT");
+    assert!(eval_source("json_parse(\"{\");").is_err());
+    assert!(eval_source("json_stringify(canvas(1, 1));").is_err());
+
+    // map/filter/reduce + record helpers + string tools.
+    assert_eq!(eval_display("map([1, 2, 3], fn(x) { x * 2 });"), "[2, 4, 6]");
+    assert_eq!(eval_display("filter([1, 2, 3, 4], fn(x) { x % 2 == 0 });"), "[2, 4]");
+    eval_int("reduce([1, 2, 3, 4], 0, fn(acc, x) { acc + x });", 10);
+    assert_eq!(eval_display("keys({b: 1, a: 2});"), "[a, b]");
+    assert_eq!(eval_display("values({b: 1, a: 2});"), "[2, 1]");
+    assert_eq!(eval_display("has({x: 1}, \"x\");"), "true");
+    assert_eq!(eval_display("has({x: 1}, \"y\");"), "false");
+    assert_eq!(eval_display("slice(\"alloyscript\", 0, 5);"), "alloyscript".replace("script", ""));
+    assert_eq!(eval_display("repeat(\"ab\", 3);"), "ababab");
+    assert_eq!(eval_display("reverse(\"abc\");"), "cba");
+    assert_eq!(eval_display("starts_with(\"photon\", \"pho\");"), "true");
+    assert_eq!(eval_display("ends_with(\"photon\", \"ton\");"), "true");
+    assert_eq!(eval_display("range(4);"), "[0, 1, 2, 3]");
+    assert!(eval_display("pi();").starts_with("3.14159"));
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);

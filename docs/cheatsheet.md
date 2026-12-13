@@ -105,7 +105,7 @@ if (len(items) > 0 && items[0] == "go") { print("starting"); }
 | Limit       | Value                          |
 | ----------- | ------------------------------ |
 | Fuel        | 1,000,000 steps per run/eval — exhaustion stops execution (infinite loops end here) |
-| Call depth  | 256 — max nested calls/recursion |
+| Call depth  | 1000 — max nested calls/recursion |
 | `photon.sleep` | clamped to 5000 ms max per call |
 
 ## Gotchas

@@ -72,7 +72,16 @@ non-functions are errors.
 - Strings: `upper(s)`, `lower(s)`, `trim(s)`, `contains(s, sub)`,
   `replace(s, from, to)`, `split(s, sep)` → array (empty sep splits
   into characters), `join(array, sep)` → string (display form of items)
-- Math: `abs(int)`, `min(int, int)`, `max(int, int)`
+- Math: `abs/min/max` (int or float), `sin cos tan sqrt pow` → FLOAT,
+  `floor ceil round` → INTEGER, `pi()`, `tau()`
+- JSON: `json_parse(text)` → value (records/arrays/strings/numbers/
+  booleans/null; nesting cap 256), `json_stringify(value)` → text
+  (record keys sorted; non-finite floats and non-data values error)
+- Functional: `map(array, fn)`, `filter(array, fn)`, `reduce(array, init, fn)`
+- Records/strings: `keys(record)`, `values(record)`, `has(record, key)`,
+  `slice(s, start, len)`, `repeat(s, n)`, `reverse(s)`,
+  `starts_with(s, sub)`, `ends_with(s, sub)`, `range(n)` → `[0..n)`,
+  `str(x)`, `code_at(s, i)`, `index_of(s, sub)`
 
 ## Indexing
 
@@ -83,7 +92,7 @@ and wrong-type indexing are errors.
 
 - **Fuel**: default 1,000,000 steps per evaluation; every statement and
   expression node spends 1. Exhaustion is an error, never a hang.
-- **Call depth**: default 256 nested function calls. Exceeding it is an
+- **Call depth**: default 1000 nested function calls. Exceeding it is an
   error, never a stack overflow (evaluation runs on a big-stack worker
   thread; see `eval_source`).
 - **Wall clock**: `eval_source` additionally enforces a 30 s deadline,
