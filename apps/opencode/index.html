@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenCode — Photon</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #11161f; --panel2: #161d2b; --line: #1e2939;
+    --text: #d6deeb; --dim: #7f8ba3; --accent: #2f81f7; --accent2: #1f6feb;
+    --ok: #3fb68b; --bad: #f47067; --warn: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-sans-system, system-ui, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .02em; }
+  header .sub { color: var(--dim); font-size: 12px; }
+  header .ram { margin-left: auto; font-size: 12px; color: var(--ok); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; }
+  main { flex: 1; display: flex; min-height: 0; }
+  aside { width: 300px; border-right: 1px solid var(--line); background: var(--panel); overflow-y: auto; padding: 12px; }
+  aside.right { border-right: 0; border-left: 1px solid var(--line); width: 320px; }
+  section.chat { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 14px 0 8px; }
+  h2:first-child { margin-top: 0; }
+  label { display: block; font-size: 12px; color: var(--dim); margin: 6px 0 2px; }
+  input[type="text"], select, textarea { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font: inherit; }
+  textarea { resize: vertical; min-height: 44px; }
+  button { background: var(--accent2); color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; font: inherit; cursor: pointer; }
+  button:hover { background: var(--accent); }
+  button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--line); }
+  button.danger { background: #b62324; }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .session { padding: 8px 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; margin-bottom: 4px; }
+  .session:hover { background: var(--panel2); }
+  .session.selected { background: var(--panel2); border-color: var(--accent2); }
+  .session .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .session .m { font-size: 12px; color: var(--dim); }
+  .pill { font-size: 11px; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--line); color: var(--dim); margin-left: auto; white-space: nowrap; }
+  .pill.running, .pill.working { color: var(--ok); border-color: var(--ok); }
+  .pill.error, .pill.blocked { color: var(--bad); border-color: var(--bad); }
+  .pill.done, .pill.idle { color: var(--warn); }
+  #transcript { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 82%; padding: 9px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
+  .msg .who { font-size: 11px; color: var(--dim); margin-bottom: 2px; text-transform: uppercase; letter-spacing: .06em; }
+  .msg.prompt { align-self: flex-end; background: var(--accent2); color: #fff; border-bottom-right-radius: 3px; }
+  .msg.prompt .who { color: #bcd7ff; }
+  .msg.assistant, .msg.output, .msg.message { align-self: flex-start; background: var(--panel2); border: 1px solid var(--line); border-bottom-left-radius: 3px; }
+  .msg.tool, .msg.thinking { align-self: flex-start; background: transparent; border: 1px dashed var(--line); font-family: ui-monospace, monospace; font-size: 12.5px; color: var(--dim); }
+  .msg.error, .msg.system { align-self: center; color: var(--bad); font-family: ui-monospace, monospace; font-size: 12.5px; }
+  .msg.system { color: var(--dim); }
+  .composer { border-top: 1px solid var(--line); padding: 12px 16px; background: var(--panel); }
+  .empty { color: var(--dim); text-align: center; padding: 40px 20px; }
+  .kv { font-size: 12.5px; }
+  .kv div { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+  .kv .k { color: var(--dim); }
+  .found { color: var(--ok); } .missing { color: var(--bad); }
+  .model-row { font-family: ui-monospace, monospace; font-size: 12px; padding: 3px 0; border-bottom: 1px solid var(--line); }
+  .model-row .p { color: var(--dim); }
+  #models { max-height: 40vh; overflow-y: auto; }
+  .hint { font-size: 12px; color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>OpenCode</h1>
+  <span class="sub">Photon port — daemon-driven sessions, no Electron</span>
+  <span class="ram" id="ram">daemon backend · ~3 MB</span>
+</header>
+<main>
+  <aside>
+    <h2>New session</h2>
+    <label>Provider</label>
+    <select id="provider"></select>
+    <label>Working directory</label>
+    <input type="text" id="cwd" value="/home/ola/Documents/Default Project/photon">
+    <label>Title</label>
+    <input type="text" id="title" placeholder="optional">
+    <label class="row" style="color:var(--text);font-size:13px;"><input type="checkbox" id="worktree" checked> git worktree (isolated branch)</label>
+    <div class="row" style="margin-top:10px;">
+      <button id="create">Create session</button>
+      <button id="refresh-sessions" class="secondary">Refresh</button>
+    </div>
+    <h2>Sessions</h2>
+    <div id="sessions"><div class="hint">loading…</div></div>
+  </aside>
+
+  <section class="chat">
+    <div id="transcript"><div class="empty">Select or create a session.<br>Prompts run through the Photon daemon's agent drivers<br>(OpenCode headless / ACP / PTY) — streamed live over SSE.</div></div>
+    <div class="composer">
+      <div class="row">
+        <textarea id="prompt" placeholder="Message the agent…  (Enter to send, Shift+Enter for newline)" disabled></textarea>
+      </div>
+      <div class="row" style="margin-top:8px; justify-content:flex-end;">
+        <span class="hint" id="session-state" style="margin-right:auto;"></span>
+        <button id="stop" class="danger" disabled>Stop</button>
+        <button id="send" disabled>Send</button>
+      </div>
+    </div>
+  </section>
+
+  <aside class="right">
+    <h2>Providers</h2>
+    <div id="providers" class="kv"><div class="hint">loading…</div></div>
+    <h2>OpenCode model catalog</h2>
+    <div class="row">
+      <input type="text" id="model-filter" placeholder="filter models…">
+      <button id="load-models" class="secondary">Load</button>
+    </div>
+    <div id="models" class="hint" style="margin-top:6px;">From your local OpenCode server (178+ models). Photon drives them via the opencode/opencode-acp/opencode-pty providers.</div>
+    <h2>About this port</h2>
+    <p class="hint">Same workflow as the OpenCode desktop app — parallel sessions, live streaming, stop control — served by the 3&nbsp;MB Photon daemon instead of an Electron shell. Open this page in any browser; the heavy lifting is the agent CLIs you already run.</p>
+  </aside>
+</main>
+
+<script>
+var token = "__PHOTON_TOKEN__";
+var selected = null, lastEventId = 0, sessionsCache = [], modelsCache = [];
+var es = null;
+
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+  return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({ "Authorization": "Bearer " + token }, opts.headers || {});
+  return fetch(path, opts);
+}
+function $(id) { return document.getElementById(id); }
+
+async function loadProviders() {
+  try {
+    var status = await (await api("/api/status")).json();
+    $("providers").innerHTML = status.providers.map(function (p) {
+      return "<div><span class=\"k\">" + esc(p.display_name) + "</span><span class=\"" +
+        (p.found ? "found" : "missing") + "\">" + (p.found ? "found" : "not on PATH") + "</span></div>";
+    }).join("");
+    var sel = $("provider");
+    var wanted = ["opencode","opencode-acp","opencode-pty","fake","copilot-acp","claude-pty","codex-pty"];
+    var avail = status.providers.filter(function (p) { return wanted.indexOf(p.id) >= 0; });
+    sel.innerHTML = avail.map(function (p) {
+      return "<option value=\"" + esc(p.id) + "\"" + (p.found ? "" : " disabled") + ">" +
+        esc(p.display_name) + (p.found ? "" : " (missing)") + "</option>";
+    }).join("");
+  } catch (e) { $("providers").innerHTML = "<div class=\"hint\">error: " + esc(e) + "</div>"; }
+}
+
+async function refreshSessions() {
+  try {
+    sessionsCache = await (await api("/api/sessions")).json();
+    $("sessions").innerHTML = sessionsCache.map(function (s) {
+      return "<div class=\"session" + (selected === s.id ? " selected" : "") + "\" data-id=\"" + esc(s.id) + "\">" +
+        "<div class=\"row\"><span class=\"t\">" + esc(s.title || s.id) + "</span><span class=\"pill " + esc(s.state) + "\">" + esc(s.state) + "</span></div>" +
+        "<div class=\"m\">" + esc(s.provider) + " · " + esc(s.cwd || "") + "</div></div>";
+    }).join("") || "<div class=\"hint\">no sessions yet</div>";
+    document.querySelectorAll("#sessions .session").forEach(function (el) {
+      el.onclick = function () { selectSession(el.dataset.id); };
+    });
+    var cur = sessionsCache.find(function (s) { return s.id === selected; });
+    if (cur) $("session-state").textContent = cur.provider + " · " + cur.state + (cur.worktree_path ? " · wt: " + cur.worktree_path : "");
+  } catch (e) { $("sessions").innerHTML = "<div class=\"hint\">error: " + esc(e) + "</div>"; }
+}
+
+function appendEvent(e) {
+  var box = $("transcript");
+  var ph = box.querySelector(".empty"); if (ph) ph.remove();
+  var div = document.createElement("div");
+  div.className = "msg " + (e.kind || "assistant");
+  var who = e.kind === "prompt" ? "you" : (e.kind || "event");
+  div.innerHTML = "<div class=\"who\">" + esc(who) + "</div>" + esc(e.content || "");
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  lastEventId = e.id;
+}
+
+async function replayEvents() {
+  if (!selected) return;
+  var events = await (await api("/api/sessions/" + selected + "/events?after=0")).json();
+  $("transcript").innerHTML = "";
+  lastEventId = 0;
+  events.forEach(appendEvent);
+  if (!events.length) $("transcript").innerHTML = "<div class=\"empty\">No events yet — send a prompt.</div>";
+}
+
+function selectSession(id) {
+  selected = id; lastEventId = 0;
+  $("prompt").disabled = false; $("send").disabled = false; $("stop").disabled = false;
+  if (es) es.close();
+  $("transcript").innerHTML = "<div class=\"empty\">connecting…</div>";
+  es = new EventSource("/api/sessions/" + id + "/events/stream?token=" + token);
+  es.onopen = function () { replayEvents(); refreshSessions(); };
+  es.onmessage = function (ev) { try { appendEvent(JSON.parse(ev.data)); } catch (e) {} refreshSessions(); };
+  es.onerror = function () { /* EventSource auto-reconnects; poll below covers gaps */ };
+  refreshSessions();
+}
+
+$("create").onclick = async function () {
+  var res = await api("/api/sessions", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider: $("provider").value, cwd: $("cwd").value, title: $("title").value, worktree: $("worktree").checked }) });
+  var data = await res.json();
+  if (!res.ok) { alert("create failed: " + (data.error || res.status)); return; }
+  selectSession(data.id);
+};
+$("refresh-sessions").onclick = refreshSessions;
+
+async function sendPrompt() {
+  var text = $("prompt").value;
+  if (!selected || !text.trim()) return;
+  $("prompt").value = "";
+  await api("/api/sessions/" + selected + "/prompts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: text }) });
+  refreshSessions();
+}
+$("send").onclick = sendPrompt;
+$("prompt").addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+});
+$("stop").onclick = async function () {
+  if (!selected) return;
+  await api("/api/sessions/" + selected + "/stop", { method: "POST" });
+  refreshSessions();
+};
+
+function renderModels() {
+  var q = $("model-filter").value.toLowerCase();
+  var rows = modelsCache.filter(function (m) { return !q || (m.id + " " + m.provider).toLowerCase().indexOf(q) >= 0; });
+  $("models").innerHTML = rows.slice(0, 300).map(function (m) {
+    return "<div class=\"model-row\">" + esc(m.id) + " <span class=\"p\">" + esc(m.provider) + "</span></div>";
+  }).join("") || "<div class=\"hint\">no models match</div>";
+}
+$("load-models").onclick = async function () {
+  $("models").innerHTML = "<div class=\"hint\">loading catalog from OpenCode server…</div>";
+  try {
+    var res = await api("/api/apps/opencode/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "models" }) });
+    var data = await res.json();
+    if (data.error) throw new Error(data.error);
+    modelsCache = JSON.parse(data.result);
+    renderModels();
+  } catch (e) { $("models").innerHTML = "<div class=\"hint\">error: " + esc(e) + "</div>"; }
+};
+$("model-filter").addEventListener("input", renderModels);
+
+loadProviders();
+refreshSessions();
+setInterval(function () { if (selected) { refreshSessions(); } }, 4000);
+</script>
+</body>
+</html>

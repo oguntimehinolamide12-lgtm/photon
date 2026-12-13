@@ -248,6 +248,24 @@ Core-provided anywhere: `photon.log(...)` (tagged host output),
 - `photon.sessions.state(id)` → state string
 - `photon.sessions.events(id)` → array of `"kind: content"` strings
 - `photon.sleep(ms)` → sleeps, clamped to 0–5000 ms
+- `photon.sqlite.query(path, sql)` → array of records (read-only
+  connection, row-capped at 2000; writes impossible at SQLite level)
+- `photon.neon.payload()` → request-body string for app/workflow runs
+  (`null` when absent); apps read their parameters here
+- `photon.browser.search(query)` → array of `{title, url, snippet,
+  source}` records (Brave API when `PHOTON_BRAVE_API_KEY` or
+  `data/brave.key` is configured, else Mojeek/Bing/DuckDuckGo)
+- `photon.browser.fetch(url)` / `photon.browser.read(url)` → cleaned
+  page text (tags/scripts stripped, capped); `photon.browser.links(url)`
+  → array of `{title: link text, url, ...}` records. SSRF-guarded:
+  private/loopback/CGNAT/doc-range addresses rejected (pinned-IP
+  connect, per-redirect re-validation; `PHOTON_BROWSER_ALLOW_PRIVATE=1`
+  opts out)
+
+Hosted apps receive an **app-scoped token** in place of the master
+token (`__PHOTON_TOKEN__` injection): derived per app, accepted only
+for that app's `run`/`attachment`/`events/stream` endpoints — never
+for `/api/eval` or the generic host surface.
 
 Scripts are untrusted input: host calls are capability-scoped to the
 list above, concurrency-capped by the daemon, and always subject to

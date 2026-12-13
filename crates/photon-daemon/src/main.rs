@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use photon_core::{SessionState, SessionStore as CoreSessionStore};
 use photon_store::Store;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -588,7 +588,8 @@ fn serve() {
         photon_core::PROTOCOL_VERSION,
         port
     );
-    println!("open: http://127.0.0.1:{}/#token={}", port, token);
+    // Never print the token (terminal scrollback/logs are not a secret store).
+    println!("open: http://127.0.0.1:{}/  (console token: data/daemon.json)", port);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -712,7 +713,19 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
     };
 
     if method == "GET" && normalize(&path).ends_with("/events/stream") {
-        handle_sse(stream, &ctx, &path, &query, &headers);
+        if path.contains("/api/apps/") {
+            handle_bridge_sse(&mut stream, &path, &query, &ctx);
+        } else {
+            handle_sse(stream, &ctx, &path, &query, &headers);
+        }
+        return;
+    }
+
+    // App statics go through the byte-safe path (CSP + immutable cache
+    // for hashed assets); route()'s text pipeline would corrupt
+    // binary assets via from_utf8_lossy.
+    if method == "GET" && path.starts_with("/apps/") {
+        serve_app_static_bytes(&mut stream, &path, &ctx);
         return;
     }
 
@@ -726,6 +739,101 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(payload.as_bytes());
+}
+
+/// Bridge event stream for hosted apps (the Electron ipcRenderer.on
+/// counterpart). Emits `data: {"channel": ..., "value": ...}` lines.
+/// App-specific event production is intentionally minimal here: the
+/// openbot app polls its DB sequence; other apps get heartbeats and
+/// can extend via their own endpoints later.
+fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<Ctx>) {
+    let seg: Vec<&str> = path.split('/').collect();
+    let app = seg.get(3).copied().unwrap_or("");
+    let token = query_param(query, "token").unwrap_or_default();
+    if token != ctx.token && token != scoped_token(&ctx.token, app) {
+        let payload = "{\"error\":\"unauthorized\"}";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        return;
+    }
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: bridge connected\n\n"
+    );
+    let _ = stream.flush();
+    let presence_line = "data: {\"channel\":\"servers:presence\",\"value\":{\"serverId\":\"local\",\"snapshot\":{\"serverId\":\"local\",\"members\":[{\"id\":\"local-user\",\"username\":\"you\",\"email\":null,\"role\":\"owner\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"disabled\":false,\"online\":true,\"typingAgentId\":null}],\"updatedAt\":\"2026-12-13T00:00:00.000Z\"}}}\n\n";
+    if app == "openbot" {
+        // Presence snapshot (shape per preload
+        // decodeScopedTeamPresence). Emitted every cycle below, not
+        // just on connect: the renderer subscribes after connecting,
+        // and a one-shot snapshot races the subscription.
+        if stream.write_all(presence_line.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+    // OpenBot bridge: notify on DB sequence advance (heartbeat-typed
+    // event the shim may use to refresh). Other apps: heartbeat only.
+    let db_path = std::env::var("PHOTON_OPENBOT_DB").unwrap_or_else(|_| {
+        format!(
+            "{}/.config/OpenBot/openbot.db",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let mut last_seq: i64 = -1;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if app == "openbot" && stream.write_all(presence_line.as_bytes()).is_err() {
+            return;
+        }
+        if app == "openbot" {
+            if let Ok(alloyscript::Object::Array(items)) = sqlite_query(
+                &db_path,
+                "SELECT COALESCE(MAX(sequence), 0) AS seq FROM orchestration_events",
+            ) {
+                if let Some(first) = items.first() {
+                    if let Some(alloyscript::Object::Int(seq)) = first
+                        .clone()
+                        .into_records_get("seq")
+                    {
+                        if seq != last_seq {
+                            last_seq = seq;
+                            let line = format!(
+                                "data: {{\"channel\":\"photon:seq\",\"value\":{}}}\n\n",
+                                seq
+                            );
+                            if stream.write_all(line.as_bytes()).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if stream.write_all(b": heartbeat\n\n").is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+}
+
+trait RecordGet {
+    fn into_records_get(self, key: &str) -> Option<alloyscript::Object>;
+}
+
+impl RecordGet for alloyscript::Object {
+    fn into_records_get(self, key: &str) -> Option<alloyscript::Object> {
+        match self {
+            alloyscript::Object::Record(map) => map.get(key).cloned(),
+            _ => None,
+        }
+    }
 }
 
 fn http_reason(code: u16) -> &'static str {
@@ -853,8 +961,14 @@ fn route(
     if !path.starts_with("/api/") {
         return (404, "text/plain", "not found".to_string());
     }
-    let expected = format!("Bearer {}", ctx.token);
-    if headers.get("authorization").map(|s| s.as_str()) != Some(expected.as_str()) {
+    // Master token: full API. Scoped app tokens (injected into hosted
+    // app HTML in place of the master token): only that app's own
+    // run/attachment endpoints — never /api/eval or generic host APIs,
+    // so third-party renderer JS never holds shell-equivalent power.
+    let authorization = headers.get("authorization").map(|s| s.as_str());
+    let master_ok = authorization == Some(format!("Bearer {}", ctx.token).as_str());
+    let scoped_ok = !master_ok && scoped_app_allowed(authorization, method, &path, &ctx.token);
+    if !master_ok && !scoped_ok {
         return (
             401,
             "application/json",
@@ -912,7 +1026,7 @@ fn route(
             }))
         }
         ("GET", Some("apps")) if seg.len() == 3 => list_apps(ctx),
-        ("POST", Some("apps")) if seg.len() == 5 && seg[4] == "run" => run_app(seg[3], ctx),
+        ("POST", Some("apps")) if seg.len() == 5 && seg[4] == "run" => run_app(seg[3], body, ctx),
         ("GET", Some("sessions")) if seg.len() == 3 => {
             match ctx.store.list_sessions() {
                 Ok(sessions) => json(serde_json::to_value(sessions).unwrap()),
@@ -1019,6 +1133,137 @@ fn route(
     }
 }
 
+/// Per-app scoped token: derived from the master token, accepted only
+/// for that app's own run/attachment endpoints. Hosted (third-party)
+/// app HTML gets this token injected instead of the master token, so
+/// bundle JS can never reach /api/eval or generic host functions.
+fn scoped_token(master: &str, app: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(master.as_bytes());
+    hasher.update(b":photon-app:");
+    hasher.update(app.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest[..24].iter().map(|b| format!("{:02x}", b)).collect();
+    format!("app-{}", hex)
+}
+
+fn scoped_app_allowed(authorization: Option<&str>, method: &str, path: &str, master: &str) -> bool {
+    let Some(token) = authorization.and_then(|a| a.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    let seg: Vec<&str> = path.split('/').collect();
+    // ["", "api", "apps", name, "run"] (POST) or ["", "api", "apps", name, "attachment", ...] (GET)
+    if seg.len() < 5 || seg[1] != "api" || seg[2] != "apps" {
+        return false;
+    }
+    let app = seg[3];
+    if app.is_empty() || token != scoped_token(master, app) {
+        return false;
+    }
+    (method == "POST" && seg.len() == 5 && seg[4] == "run")
+        || (method == "GET" && seg[4] == "attachment")
+        || (method == "GET" && seg.len() == 6 && seg[4] == "events" && seg[5] == "stream")
+}
+
+const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'self' blob: data:";
+
+fn app_content_type(ext: Option<&str>) -> &'static str {
+    match ext {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("wasm") => "application/wasm",
+        Some("mp3") => "audio/mpeg",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("txt") | Some("md") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Byte-safe static serving for hosted apps, with CSP + cache headers.
+/// Writes directly to the stream (route()'s String pipeline corrupts
+/// binary assets).
+fn serve_app_static_bytes(stream: &mut TcpStream, path: &str, ctx: &Arc<Ctx>) {
+    let seg: Vec<&str> = path.split('/').collect();
+    let app_name = seg.get(2).copied().unwrap_or("");
+    // "/apps/<name>" without trailing slash: relative ./assets/ refs
+    // would resolve against /apps/ — redirect to the canonical slash.
+    if seg.len() == 3 || (seg.len() == 4 && seg[3].is_empty() && false) {
+        let location = format!("{}/", path);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            location
+        );
+        return;
+    }
+    let rel = if seg.len() > 3 {
+        seg[3..].join("/")
+    } else {
+        String::new()
+    };
+    let rel = if rel.is_empty() { "index.html".to_string() } else { rel };
+    let root = ctx.apps_dir.join(app_name);
+    let root_canon = match std::fs::canonicalize(&root) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    };
+    let canon = match std::fs::canonicalize(root.join(&rel)) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    };
+    if !canon.starts_with(&root_canon) {
+        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let mut bytes = match std::fs::read(&canon) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    };
+    let ct = app_content_type(canon.extension().and_then(|e| e.to_str()));
+    if ct.starts_with("text/html") || ct.starts_with("text/javascript") {
+        // Inject the SCOPED token only (never the master token).
+        let text = String::from_utf8_lossy(&bytes).replace("__PHOTON_TOKEN__", &scoped_token(&ctx.token, app_name));
+        bytes = text.into_bytes();
+    }
+    let cache = if rel.contains("/assets/") || rel.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+        ct,
+        bytes.len(),
+        cache,
+        APP_CSP
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&bytes);
+}
+
 fn serve_app_static(path: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
     let seg: Vec<&str> = path.split('/').collect();
     let app_name = seg.get(2).copied().unwrap_or("");
@@ -1046,9 +1291,23 @@ fn serve_app_static(path: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
             let ct = match canon.extension().and_then(|e| e.to_str()) {
                 Some("html") => "text/html; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
-                Some("js") => "text/javascript; charset=utf-8",
+                Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
                 Some("json") => "application/json",
                 Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("gif") => "image/gif",
+                Some("webp") => "image/webp",
+                Some("ico") => "image/x-icon",
+                Some("woff2") => "font/woff2",
+                Some("woff") => "font/woff",
+                Some("ttf") => "font/ttf",
+                Some("otf") => "font/otf",
+                Some("wasm") => "application/wasm",
+                Some("mp3") => "audio/mpeg",
+                Some("mp4") => "video/mp4",
+                Some("webm") => "video/webm",
+                Some("txt") | Some("md") => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
             let mut text = String::from_utf8_lossy(&bytes).into_owned();
@@ -1105,7 +1364,7 @@ fn list_apps(ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
     (200, "application/json", json!(apps).to_string())
 }
 
-fn run_app(name: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+fn run_app(name: &str, body: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
     let entry = ctx.apps_dir.join(name).join("main.as");
     let source = match std::fs::read_to_string(&entry) {
         Ok(s) => s,
@@ -1117,7 +1376,18 @@ fn run_app(name: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
             )
         }
     };
-    match alloyscript::eval_source_with_host(&source, make_host(Arc::clone(ctx), None)) {
+    // The request body (JSON) becomes the app's payload, readable in
+    // AlloyScript via photon.neon.payload() — apps are interactive
+    // programs, not just one-shot reports.
+    let payload_opt = if body.trim().is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    };
+    match alloyscript::eval_source_with_host(
+        &source,
+        make_host(Arc::clone(ctx), payload_opt),
+    ) {
         Ok((result, output)) => (
             200,
             "application/json",
@@ -1643,6 +1913,22 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 }
                 _ => Err("photon.sessions.stop(id)".to_string()),
             },
+            "photon.sqlite.query" => match args.as_slice() {
+                [O::Str(path), O::Str(sql)] => sqlite_query(path, sql),
+                _ => Err("photon.sqlite.query(path, sql)".to_string()),
+            },
+            "photon.browser.search" => match args.as_slice() {
+                [O::Str(query)] => browser_search(query, &ctx),
+                _ => Err("photon.browser.search(query)".to_string()),
+            },
+            "photon.browser.fetch" | "photon.browser.read" => match args.as_slice() {
+                [O::Str(url)] => browser_fetch(url).map(O::Str),
+                _ => Err("photon.browser.fetch(url)".to_string()),
+            },
+            "photon.browser.links" => match args.as_slice() {
+                [O::Str(url)] => browser_links(url),
+                _ => Err("photon.browser.links(url)".to_string()),
+            },
             "photon.neon.payload" => Ok(match &payload {
                 Some(text) => O::Str(text.clone()),
                 None => O::Null,
@@ -1650,6 +1936,761 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
             other => Err(format!("unknown host function: {}", other)),
         }
     })
+}
+
+/// Read-only SQLite query for app backends (e.g. an OpenBot port
+/// reading its own DB without an Electron shell). Returns an array of
+/// records; row-capped. The connection is opened read-only, so writes
+/// are impossible at the SQLite level, not just by convention.
+fn sqlite_query(path: &str, sql: &str) -> Result<alloyscript::Object, String> {
+    use rusqlite::types::Value as SqlValue;
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("sqlite open {}: {}", path, e))?;
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("sqlite prepare: {}", e))?;
+    if stmt.column_count() == 0 {
+        return Err("sqlite query returned no columns (expected a SELECT)".to_string());
+    }
+    let cols: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("sqlite query: {}", e))?;
+    let mut out: Vec<alloyscript::Object> = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| format!("sqlite row: {}", e))? {
+        if out.len() >= 2000 {
+            break;
+        }
+        let mut record: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+        for (i, col) in cols.iter().enumerate() {
+            let value: SqlValue = row
+                .get(i)
+                .map_err(|e| format!("sqlite value: {}", e))?;
+            record.insert(
+                col.clone(),
+                match value {
+                    SqlValue::Null => alloyscript::Object::Null,
+                    SqlValue::Integer(n) => alloyscript::Object::Int(n),
+                    SqlValue::Real(f) => alloyscript::Object::Float(f),
+                    SqlValue::Text(s) => alloyscript::Object::Str(s),
+                    SqlValue::Blob(b) => alloyscript::Object::Str(String::from_utf8_lossy(&b).into_owned()),
+                },
+            );
+        }
+        out.push(alloyscript::Object::Record(record));
+    }
+    Ok(alloyscript::Object::Array(out))
+}
+
+// ───────────────────────── Agent browser (WS-7) ─────────────────────────
+// Lightweight, non-Chromium browsing for agents: search (Brave API
+// when a key is configured, else Mojeek/Bing/DuckDuckGo scraping) +
+// fetch/read with HTML stripping. Live JS rendering escalates to a
+// WebKitGTK helper (separate spike). SSRF-guarded by default.
+
+const BROWSER_UA: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 PhotonBrowser/0.1";
+
+fn url_query_escape(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
+}
+
+fn html_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            out.push(c);
+            continue;
+        }
+        let mut entity = String::new();
+        let mut terminated = false;
+        for next in chars.by_ref() {
+            if next == ';' {
+                terminated = true;
+                break;
+            }
+            if next == '&' || next == '<' || next.is_whitespace() || entity.len() > 12 {
+                entity.push(next);
+                break;
+            }
+            entity.push(next);
+        }
+        if !terminated {
+            out.push('&');
+            out.push_str(&entity);
+            continue;
+        }
+        let decoded = match entity.as_str() {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => {
+                if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+        };
+        match decoded {
+            Some(ch) => out.push(ch),
+            None => {
+                out.push('&');
+                out.push_str(&entity);
+                out.push(';');
+            }
+        }
+    }
+    out
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut in_script = false;
+    let mut in_style = false;
+    let mut tag_buf = String::new();
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_script || in_style {
+            if c == '<' {
+                in_tag = true;
+                tag_buf.clear();
+                tag_buf.push(c);
+            } else if in_tag {
+                tag_buf.push(c);
+                if c == '>' {
+                    // Reconstruct "</script" check on the buffered tag.
+                    let lower = tag_buf.to_lowercase();
+                    let closes = (in_script && lower.starts_with("</script"))
+                        || (in_style && lower.starts_with("</style"));
+                    in_tag = false;
+                    if closes {
+                        in_script = false;
+                        in_style = false;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            tag_buf.push(c);
+        } else if in_tag {
+            tag_buf.push(c);
+            if c == '>' {
+                let lower = tag_buf.to_lowercase();
+                if lower.starts_with("<script") {
+                    in_script = true;
+                } else if lower.starts_with("<style") {
+                    in_style = true;
+                } else if lower.starts_with("<br") || lower.starts_with("</p")
+                    || lower.starts_with("</div") || lower.starts_with("</li")
+                    || lower.starts_with("</tr") || lower.starts_with("</h")
+                {
+                    out.push('\n');
+                }
+                in_tag = false;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn collapse_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_ws = true;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !last_ws {
+                out.push(' ');
+                last_ws = true;
+            }
+        } else {
+            out.push(c);
+            last_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Manual blocked-range predicate (std's is_private/is_global miss
+/// CGNAT 100.64/10, documentation ranges, and v4-mapped IPv6).
+/// Covers: loopback, private, link-local, CGNAT, doc/benchmark
+/// ranges, multicast, unspecified, NAT64 well-known prefix, and
+/// IPv4-mapped/6to4 IPv6 (unwrapped and rechecked).
+fn ip_is_blocked(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0 // 0.0.0.0/8
+                || o[0] == 10
+                || (o[0] == 100 && (o[1] & 0xc0) == 0x40) // 100.64.0.0/10 CGNAT
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (o[1] & 0xf0) == 16)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmark
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+                || o[0] >= 240 // 240.0.0.0/4 incl. 255.255.255.255
+                || o[0] == 224 // multicast (224/4 partly covered above)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            // IPv4-mapped ::ffff:a.b.c.d — unwrap and recheck.
+            if segs[..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return ip_is_blocked(std::net::IpAddr::V4(v4));
+            }
+            (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0) // NAT64 64:ff9b::/96
+                || (segs[0] == 0x2002) // 6to4 embeds IPv4 — block wholesale
+        }
+    }
+}
+
+/// Resolve a URL's host and reject private/loopback targets (SSRF
+/// guard) unless PHOTON_BROWSER_ALLOW_PRIVATE=1.
+fn browser_guard_url(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| format!("browser only supports http/https URLs: {}", url))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = hostport
+        .strip_prefix('[')
+        .map(|h| h.split(']').next().unwrap_or(h).to_string())
+        .unwrap_or_else(|| hostport.split(':').next().unwrap_or(hostport).to_string());
+    let allow_private = std::env::var("PHOTON_BROWSER_ALLOW_PRIVATE").as_deref() == Ok("1");
+    if !allow_private {
+        use std::net::ToSocketAddrs;
+        let port = if url.starts_with("https://") { 443 } else { 80 };
+        // Literal IPs fast-path; names resolve below.
+        let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
+        } else {
+            format!("{}:{}", host, port)
+                .to_socket_addrs()
+                .map(|it| it.collect())
+                .unwrap_or_default()
+        };
+        for addr in addrs {
+            let ip = addr.ip();
+            if ip_is_blocked(ip) {
+                return Err(format!(
+                    "browser: blocked private/loopback address {} (set PHOTON_BROWSER_ALLOW_PRIVATE=1 to allow)",
+                    ip
+                ));
+            }
+        }
+    }
+    Ok(url.to_string())
+}
+
+fn http_get(url: &str, extra_headers: &[(&str, &str)], cap: usize) -> Result<String, String> {
+    // Pinned-IP Python fetch is primary: it re-validates the resolved
+    // IP on every redirect hop and connects to the validated address
+    // (SNI/cert against the hostname), eliminating DNS-rebinding
+    // TOCTOU. It also survives networks that tarpit rustls
+    // fingerprints (observed locally). ureq is the fallback.
+    match http_get_python(url, extra_headers, cap) {
+        Ok(body) => Ok(body),
+        Err(primary) => match http_get_ureq(url, extra_headers, cap) {
+            Ok(body) => Ok(body),
+            Err(fallback) => Err(format!(
+                "GET {} failed (python-pinned: {}; ureq: {})",
+                url, primary, fallback
+            )),
+        },
+    }
+}
+
+fn http_get_ureq(url: &str, extra_headers: &[(&str, &str)], cap: usize) -> Result<String, String> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(25))
+        .build();
+    let mut current = browser_guard_url(url)?;
+    for _hop in 0..6 {
+        let mut req = agent
+            .get(&current)
+            .set("User-Agent", BROWSER_UA)
+            .set("Accept", "text/html,application/xhtml+xml,*/*")
+            .set("Accept-Language", "en-US,en;q=0.9");
+        for (name, value) in extra_headers {
+            req = req.set(name, value);
+        }
+        let resp = req.call().map_err(|e| format!("GET {}: {}", current, e))?;
+        let status = resp.status();
+        if [301u16, 302, 303, 307, 308].contains(&status) {
+            let location = resp
+                .header("Location")
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("GET {}: redirect without Location", current))?;
+            // Resolve relative Location against current, re-guard.
+            let next = if location.starts_with("http://") || location.starts_with("https://") {
+                location
+            } else if let Some(stripped) = location.strip_prefix('/') {
+                let after = current.find("://").map(|i| i + 3).unwrap_or(0);
+                let origin_end = current[after..]
+                    .find('/')
+                    .map(|i| after + i)
+                    .unwrap_or(current.len());
+                format!("{}/{}", &current[..origin_end], stripped)
+            } else {
+                let dir = current.rsplit_once('/').map(|(d, _)| d).unwrap_or(&current);
+                format!("{}/{}", dir, location)
+            };
+            current = browser_guard_url(&next)?;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take(cap as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read {}: {}", current, e))?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Err(format!("GET {}: too many redirects", url))
+}
+
+/// Pinned-IP fetch via python3 stdlib (socket + ssl + http.client):
+/// resolves, rejects blocked ranges (incl. v4-mapped/CGNAT/doc via
+/// `is_global`), connects to the validated IP with SNI for the
+/// hostname, re-pins on every redirect, streams with a hard cap.
+/// Extra headers travel via environment — never argv (ps-visible).
+fn http_get_python(url: &str, extra_headers: &[(&str, &str)], cap: usize) -> Result<String, String> {
+    let script = r#"
+import sys, os, socket, ssl, urllib.parse, ipaddress, http.client
+url, ua, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+allow = os.environ.get("PHOTON_BROWSER_ALLOW_PRIVATE") == "1"
+def blocked(ip):
+    if allow: return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        m = ip.ipv4_mapped
+        if m is not None: return blocked(m)
+        if ip.sixtofour is not None: return blocked(ip.sixtofour)
+        return (not ip.is_global) or ip.is_multicast
+    return (not ip.is_global) or ip.is_multicast
+def fetch_once(u):
+    p = urllib.parse.urlparse(u)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ValueError("unsupported URL: " + u)
+    host = p.hostname
+    port = p.port or (443 if p.scheme == "https" else 80)
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    chosen = None
+    for fam, _t, _pr, _cn, sa in infos:
+        ip = ipaddress.ip_address(sa[0])
+        if not blocked(ip):
+            chosen = sa[0]
+            break
+    if chosen is None:
+        raise ValueError("blocked address for " + host)
+    path = p.path or "/"
+    if p.query: path += "?" + p.query
+    headers = {"User-Agent": ua, "Accept": "text/html,*/*",
+               "Accept-Language": "en-US,en;q=0.9", "Connection": "close"}
+    hn = os.environ.get("PHOTON_BROWSER_HDR_NAME")
+    hv = os.environ.get("PHOTON_BROWSER_HDR_VALUE")
+    if hn and hv: headers[hn] = hv
+    headers["Host"] = host if port in (80, 443) else "%s:%d" % (host, port)
+    if p.scheme == "https":
+        ctx = ssl.create_default_context()
+        raw = socket.create_connection((chosen, port), timeout=20)
+        conn = http.client.HTTPSConnection(chosen, port, context=ctx, timeout=20)
+        conn.sock = ctx.wrap_socket(raw, server_hostname=host)
+    else:
+        conn = http.client.HTTPConnection(chosen, port, timeout=20)
+    conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers.items(): conn.putheader(k, v)
+    conn.endheaders()
+    return conn.getresponse()
+cur = url
+body = b""
+for hop in range(6):
+    r = fetch_once(cur)
+    if r.status in (301, 302, 303, 307, 308):
+        loc = r.getheader("Location")
+        r.read()
+        if not loc: raise ValueError("redirect without Location")
+        cur = urllib.parse.urljoin(cur, loc)
+        continue
+    chunks = []
+    remaining = cap
+    while remaining > 0:
+        chunk = r.read(min(65536, remaining))
+        if not chunk: break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    body = b"".join(chunks)
+    break
+else:
+    raise ValueError("too many redirects")
+sys.stdout.buffer.write(body)
+"#;
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg(script).arg(url).arg(BROWSER_UA).arg(cap.to_string());
+    if let Some((name, value)) = extra_headers.first() {
+        cmd.env("PHOTON_BROWSER_HDR_NAME", name);
+        cmd.env("PHOTON_BROWSER_HDR_VALUE", value);
+    }
+    let output = cmd.output().map_err(|e| format!("spawn python3: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let last_line = err.lines().last().unwrap_or("").to_string();
+        return Err(format!("python pinned fetch failed: {}", last_line));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn result_record(title: &str, url: &str, snippet: &str, source: &str) -> alloyscript::Object {
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("title".into(), alloyscript::Object::Str(title.to_string()));
+    rec.insert("url".into(), alloyscript::Object::Str(url.to_string()));
+    rec.insert("snippet".into(), alloyscript::Object::Str(snippet.to_string()));
+    rec.insert("source".into(), alloyscript::Object::Str(source.to_string()));
+    alloyscript::Object::Record(rec)
+}
+
+fn brave_api_key(ctx: &Arc<Ctx>) -> Option<String> {
+    if let Ok(key) = std::env::var("PHOTON_BRAVE_API_KEY") {
+        if !key.trim().is_empty() {
+            return Some(key.trim().to_string());
+        }
+    }
+    let file = ctx.data_dir.join("brave.key");
+    std::fs::read_to_string(file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn search_brave(query: &str, key: &str) -> Result<Vec<alloyscript::Object>, String> {
+    let url = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count=10",
+        url_query_escape(query)
+    );
+    let raw = http_get(&url, &[("X-Subscription-Token", key)], 512 * 1024)?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("brave response not JSON: {}", e))?;
+    let results = value
+        .get("web")
+        .and_then(|w| w.get("results"))
+        .and_then(|r| r.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .take(10)
+        .map(|item| {
+            result_record(
+                item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                item.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                item.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                "brave",
+            )
+        })
+        .collect())
+}
+
+/// Text content of the first anchor in a segment (tags stripped),
+/// tolerant of `<strong>`-wrapped titles and mid-tag segment starts.
+fn anchor_text(segment: &str) -> String {
+    let from = segment.find("<a").unwrap_or(0);
+    let Some(gt_rel) = segment[from..].find('>') else {
+        return String::new();
+    };
+    let start = from + gt_rel + 1;
+    let end = segment[start..]
+        .find("</a>")
+        .map(|i| start + i)
+        .unwrap_or(segment.len());
+    collapse_ws(&html_unescape(&strip_tags(&segment[start..end])))
+}
+
+fn extract_attr(segment: &str, attr: &str) -> Option<String> {
+    let needle = format!("{}=\"", attr);
+    let start = segment.find(&needle)? + needle.len();
+    let end = segment[start..].find('"')? + start;
+    Some(segment[start..end].to_string())
+}
+
+fn search_mojeek(query: &str) -> Result<Vec<alloyscript::Object>, String> {
+    let url = format!("https://www.mojeek.com/search?q={}", url_query_escape(query));
+    let html = http_get(&url, &[], 512 * 1024)?;
+    let mut out = Vec::new();
+    // Mojeek marks results with <a class="title" href="...">Title</a>
+    // followed by <p class="s">snippet</p> (attribute order varies).
+    let mut rest = html.as_str();
+    while out.len() < 10 {
+        let Some(tpos) = rest.find("class=\"title\"") else { break };
+        let seg = &rest[tpos..];
+        let Some(href) = extract_attr(seg, "href") else {
+            rest = &rest[tpos + 10..];
+            continue;
+        };
+        let title = anchor_text(seg);
+        let snippet = seg
+            .split("<p class=\"s\">")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .unwrap_or("");
+        out.push(result_record(
+            &title,
+            &html_unescape(&href),
+            &collapse_ws(&html_unescape(snippet)),
+            "mojeek",
+        ));
+        rest = &seg[href.len() + title.len() + 16..];
+    }
+    Ok(out)
+}
+
+fn search_bing(query: &str) -> Result<Vec<alloyscript::Object>, String> {
+    let url = format!("https://www.bing.com/search?q={}", url_query_escape(query));
+    let html = http_get(&url, &[], 1024 * 1024)?;
+    let mut out = Vec::new();
+    for chunk in html.split("b_algo").skip(1).take(10) {
+        let Some(h2pos) = chunk.find("<h2") else { continue };
+        let seg = &chunk[h2pos..];
+        let Some(href) = extract_attr(seg, "href") else { continue };
+        // Bing wraps results in /ck/a redirects; keep the redirect when
+        // no direct wrapper param is trivially decodable (fetch layer
+        // follows redirects once and reports the final URL).
+        let title = anchor_text(seg);
+        let snippet = seg
+            .split("<p")
+            .nth(1)
+            .and_then(|s| s.split('>').nth(1))
+            .and_then(|s| s.split('<').next())
+            .unwrap_or("");
+        let decoded_href = html_unescape(&href).replace("&amp;", "&");
+        let target = bing_redirect_decode(&decoded_href).unwrap_or(decoded_href);
+        out.push(result_record(
+            &title,
+            &target,
+            &collapse_ws(&html_unescape(snippet)),
+            "bing",
+        ));
+    }
+    Ok(out)
+}
+
+/// Bing /ck/a redirects carry the real URL base64-encoded in the
+/// `u` parameter behind a 2-char "a1" prefix. Decode when present.
+fn bing_redirect_decode(url: &str) -> Option<String> {
+    let marker = url.find("&u=")?;
+    let value = &url[marker + 3..];
+    let encoded = value.split('&').next()?;
+    let encoded = encoded.strip_prefix("a1")?;
+    let decoded = base64_decode_bytes(encoded)?;
+    let text = String::from_utf8(decoded).ok()?;
+    if text.starts_with("http://") || text.starts_with("https://") {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+fn base64_decode_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut values: Vec<u32> = Vec::new();
+    for b in text.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        values.push(v as u32);
+    }
+    let mut out = Vec::new();
+    for chunk in values.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, v) in chunk.iter().enumerate() {
+            n |= v << (18 - 6 * i);
+        }
+        match chunk.len() {
+            4 => {
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+                out.push(n as u8);
+            }
+            3 => {
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+            }
+            2 => out.push((n >> 16) as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn search_ddg(query: &str) -> Result<Vec<alloyscript::Object>, String> {
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        url_query_escape(query)
+    );
+    let html = http_get(&url, &[], 512 * 1024)?;
+    let mut out = Vec::new();
+    let mut rest = html.as_str();
+    while out.len() < 10 {
+        let Some(p) = rest.find("result__a") else { break };
+        let seg = &rest[p..];
+        let Some(href) = extract_attr(seg, "href") else {
+            rest = &rest[p + 9..];
+            continue;
+        };
+        let decoded = html_unescape(&href).replace("&amp;", "&");
+        let target = decoded
+            .split("uddg=")
+            .nth(1)
+            .map(|u| {
+                let enc = u.split('&').next().unwrap_or(u);
+                // Minimal percent-decode.
+                let mut bytes: Vec<u8> = Vec::new();
+                let b = enc.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'%' && i + 2 < b.len() {
+                        if let Ok(v) = u8::from_str_radix(&enc[i + 1..i + 3], 16) {
+                            bytes.push(v);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    bytes.push(b[i]);
+                    i += 1;
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .unwrap_or(decoded);
+        let title = anchor_text(seg);
+        out.push(result_record(&title, &target, "", "duckduckgo"));
+        rest = &seg[href.len() + 24..];
+    }
+    Ok(out)
+}
+
+fn browser_search(query: &str, ctx: &Arc<Ctx>) -> Result<alloyscript::Object, String> {
+    let mut errors: Vec<String> = Vec::new();
+    if let Some(key) = brave_api_key(ctx) {
+        match search_brave(query, &key) {
+            Ok(results) if !results.is_empty() => {
+                return Ok(alloyscript::Object::Array(results));
+            }
+            Ok(_) => errors.push("brave: no results".to_string()),
+            Err(e) => errors.push(format!("brave: {}", e)),
+        }
+    }
+    for (name, attempt) in [
+        ("mojeek", search_mojeek as fn(&str) -> Result<Vec<alloyscript::Object>, String>),
+        ("bing", search_bing as fn(&str) -> Result<Vec<alloyscript::Object>, String>),
+        ("duckduckgo", search_ddg as fn(&str) -> Result<Vec<alloyscript::Object>, String>),
+    ] {
+        match attempt(query) {
+            Ok(results) if !results.is_empty() => {
+                return Ok(alloyscript::Object::Array(results));
+            }
+            Ok(_) => errors.push(format!("{}: no results", name)),
+            Err(e) => errors.push(format!("{}: {}", name, e)),
+        }
+    }
+    Err(format!(
+        "browser.search: all backends failed for {:?}: {}",
+        query,
+        errors.join("; ")
+    ))
+}
+
+fn browser_fetch(url: &str) -> Result<String, String> {
+    let url = browser_guard_url(url)?;
+    let html = http_get(&url, &[], 512 * 1024)?;
+    let text = collapse_ws(&html_unescape(&strip_tags(&html)));
+    Ok(text.chars().take(20_000).collect())
+}
+
+fn browser_links(url: &str) -> Result<alloyscript::Object, String> {
+    let url = browser_guard_url(url)?;
+    let html = http_get(&url, &[], 512 * 1024)?;
+    let mut out = Vec::new();
+    let mut rest = html.as_str();
+    while out.len() < 100 {
+        let Some(p) = rest.find("<a ") else { break };
+        let seg = &rest[p..];
+        let Some(gt) = seg.find('>') else { break };
+        let tag = &seg[..gt];
+        let Some(href) = extract_attr(tag, "href") else {
+            rest = &seg[gt..];
+            continue;
+        };
+        let text_raw = seg[gt + 1..].split('<').next().unwrap_or("");
+        let text = collapse_ws(&html_unescape(text_raw));
+        let href = html_unescape(&href);
+        let absolute = if href.starts_with("http://") || href.starts_with("https://") {
+            href.clone()
+        } else if let Some(stripped) = href.strip_prefix('/') {
+            let after_scheme = url.find("://").map(|i| i + 3).unwrap_or(0);
+            let origin_end = url[after_scheme..]
+                .find('/')
+                .map(|i| after_scheme + i)
+                .unwrap_or(url.len());
+            format!("{}/{}", &url[..origin_end], stripped)
+        } else if !href.is_empty() && !href.starts_with('#') && !href.starts_with("javascript:") {
+            let dir = url.rsplit_once('/').map(|(d, _)| d).unwrap_or(&url);
+            format!("{}/{}", dir, href)
+        } else {
+            String::new()
+        };
+        if !absolute.is_empty() {
+            out.push(result_record(&text, &absolute, "", "link"));
+        }
+        rest = &seg[gt + 1..];
+    }
+    Ok(alloyscript::Object::Array(out))
 }
 
 fn max_working() -> usize {
@@ -1804,5 +2845,42 @@ fn stop_session(session_id: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String)
             json!({ "error": "session not found" }).to_string(),
         ),
         Err(e) => (500, "application/json", json!({ "error": e }).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().expect("test ip")
+    }
+
+    #[test]
+    fn ssrf_blocked_ranges() {
+        for blocked in [
+            "127.0.0.1", "10.0.0.5", "172.16.0.9", "192.168.1.1", "169.254.169.254",
+            "100.64.0.1", "192.0.2.1", "198.51.100.7", "203.0.113.9", "198.18.0.1",
+            "0.0.0.0", "224.0.0.1", "::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "fe80::1", "fd00::1", "2001:db8::1", "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(ip_is_blocked(ip(blocked)), "{} must be blocked", blocked);
+        }
+        for allowed in ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            assert!(!ip_is_blocked(ip(allowed)), "{} must be allowed", allowed);
+        }
+    }
+
+    #[test]
+    fn scoped_tokens_are_app_bound() {
+        let master = "m".repeat(64);
+        let tok = scoped_token(&master, "openbot");
+        let bearer = format!("Bearer {}", tok);
+        assert!(scoped_app_allowed(Some(&bearer), "POST", "/api/apps/openbot/run", &master));
+        assert!(!scoped_app_allowed(Some(&bearer), "POST", "/api/eval", &master));
+        assert!(!scoped_app_allowed(Some(&bearer), "POST", "/api/apps/opencode/run", &master));
+        assert!(!scoped_app_allowed(Some(&bearer), "POST", "/api/sessions", &master));
+        let master_bearer = format!("Bearer {}", master);
+        assert!(!scoped_app_allowed(Some(&master_bearer), "POST", "/api/apps/openbot/run", &master));
     }
 }

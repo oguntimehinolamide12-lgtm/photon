@@ -1,0 +1,11 @@
+# Renderer bundle is extracted from the installed OpenBot AppImage
+# (54MB upstream JS/fonts/images) — regenerate with:
+#   python3 scripts/extract-openbot-bundle.py
+photon-preload.js
+assets/
+browser-pip-controls.html
+browser-pip.html
+browser-window.html
+helper.html
+server-setup.html
+team-webrtc.html

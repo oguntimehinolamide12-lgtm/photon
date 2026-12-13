@@ -14,6 +14,9 @@ photon-core = { version = "0.1.0", path = "../photon-core" }
 photon-store = { version = "0.1.0", path = "../photon-store" }
 photon-agent = { version = "0.1.0", path = "../photon-agent" }
 alloyscript = { version = "0.1.0", path = "../alloyscript" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = { version = "2", features = ["rustls"] }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
