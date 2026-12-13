@@ -36,17 +36,26 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
     _win.add(_view)
     _win.show_all()
 
+    _load_state = {"finished": False}
+
+    def _on_load(_v, event):
+        if event == WebKit2.LoadEvent.FINISHED:
+            _load_state["finished"] = True
+
+    _view.connect("load-changed", _on_load)
+
     def _pump_until_loaded(timeout=20.0):
+        _load_state["finished"] = False
         ctx = GLib.MainContext.default()
         start = _time.time()
         while _time.time() - start < timeout:
             while ctx.pending():
                 ctx.iteration(False)
             ctx.iteration(True)
-            if _view.get_load_status() == WebKit2.LoadStatus.FINISHED:
+            if _load_state["finished"]:
                 return True
             _time.sleep(0.05)
-        return _view.get_load_status() == WebKit2.LoadStatus.FINISHED
+        return _load_state["finished"]
 
     def _shot(fmt):
         result = {}

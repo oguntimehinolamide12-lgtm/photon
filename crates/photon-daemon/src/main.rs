@@ -3440,15 +3440,8 @@ fn browser_render(url: &str, screenshot: bool) -> Result<alloyscript::Object, St
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    let mut cmd = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
-        let mut c = std::process::Command::new("xvfb-run");
-        c.arg("-a").arg("python3").arg(&helper).arg(&url);
-        c
-    } else {
-        let mut c = std::process::Command::new("python3");
-        c.arg(&helper).arg(&url);
-        c
-    };
+    let mut cmd = std::process::Command::new("xvfb-run");
+    cmd.arg("-a").arg("python3").arg(&helper).arg(&url);
     if screenshot {
         cmd.arg("screenshot").arg(tmp_png.to_string_lossy().to_string());
     } else {
@@ -5255,15 +5248,10 @@ impl AlloyscriptValue {
 fn render_session_spawn() -> Result<RenderSession, String> {
     let helper = webkit_helper_path()
         .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
-    let mut cmd = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
-        let mut c = std::process::Command::new("xvfb-run");
-        c.arg("-a").arg("python3").arg(&helper).arg("--serve");
-        c
-    } else {
-        let mut c = std::process::Command::new("python3");
-        c.arg(&helper).arg("--serve");
-        c
-    };
+    // Always xvfb-run: direct DISPLAY=:0 Gtk snapshot segfaults in
+    // this WebKitGTK build (proven); xvfb is slower but reliable.
+    let mut cmd = std::process::Command::new("xvfb-run");
+    cmd.arg("-a").arg("python3").arg(&helper).arg("--serve");
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -5289,15 +5277,22 @@ fn render_session_exchange(
         .stdin
         .flush()
         .map_err(|e| format!("render session flush: {}", e))?;
-    let mut line = String::new();
-    session
-        .reader
-        .read_line(&mut line)
-        .map_err(|e| format!("render session read: {}", e))?;
-    if line.trim().is_empty() {
-        return Err("render session produced no response (EOF)".to_string());
+    // Skip non-JSON noise lines (GTK/EGL warnings can reach stdout
+    // under xvfb) until the helper's JSON response line arrives.
+    for _ in 0..50 {
+        let mut line = String::new();
+        let n = session
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("render session read: {}", e))?;
+        if n == 0 {
+            return Err("render session produced no response (EOF)".to_string());
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            return Ok(v);
+        }
     }
-    serde_json::from_str(&line).map_err(|e| format!("render session JSON: {}", e))
+    Err("render session produced no JSON response".to_string())
 }
 
 /// Screenshot via the persistent render session (spawns on demand,
