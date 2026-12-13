@@ -258,6 +258,23 @@ print(fib(10));</textarea>
 </body>
 </html>"##;
 
+struct TerminalInner {
+    agent_id: String,
+    cwd: String,
+    stdin: Mutex<std::process::ChildStdin>,
+    child: Mutex<Option<std::process::Child>>,
+    buffer: Mutex<String>,
+    seq: Mutex<i64>,
+    running: Mutex<bool>,
+    total_bytes: Mutex<u64>,
+    dropped_bytes: Mutex<u64>,
+    exit_code: Mutex<Option<i32>>,
+}
+
+fn lock_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone)]
 struct BrowserTab {
     id: String,
@@ -277,6 +294,7 @@ struct Ctx {
     schedules: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     browser_tabs: Mutex<Vec<BrowserTab>>,
     browser_active: Mutex<Option<String>>,
+    terminals: Mutex<HashMap<String, Arc<TerminalInner>>>,
 }
 
 fn apps_dir() -> PathBuf {
@@ -591,6 +609,7 @@ fn serve() {
         schedules: Arc::new(Mutex::new(HashMap::new())),
         browser_tabs: Mutex::new(Vec::new()),
         browser_active: Mutex::new(None),
+        terminals: Mutex::new(HashMap::new()),
     });
     spawn_scheduler(Arc::clone(&ctx));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind photon daemon");
@@ -671,6 +690,16 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
         None => (raw_path.clone(), String::new()),
     };
 
+    // Reject dot-segments outright (no normalization surprises,
+    // defeats /apps/../ traversal before routing).
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut content_length: usize = 0;
     loop {
@@ -692,6 +721,30 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
             }
         }
     }
+    // Host validation (DNS-rebinding defense): only loopback hosts.
+    let host_ok = match headers.get("host") {
+        Some(host) => {
+            let h = host.trim().to_lowercase();
+            let bare = h
+                .rsplit_once(':')
+                .filter(|(name, port)| {
+                    port.chars().all(|c| c.is_ascii_digit())
+                        && !(name.contains(':') && !name.starts_with('['))
+                })
+                .map(|(name, _)| name)
+                .unwrap_or(&h);
+            matches!(bare, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+        }
+        None => false,
+    };
+    if !host_ok {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+
     let body_text = if headers
         .get("transfer-encoding")
         .map(|v| v.to_lowercase().contains("chunked"))
@@ -916,6 +969,11 @@ fn handle_openbot_attachment(
         deny(stream, 403, "Forbidden", "{\"error\":\"attachment outside openbot home\"}");
         return;
     }
+    let file_len = std::fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
+    if file_len > 100 * 1024 * 1024 {
+        deny(stream, 413, "Payload Too Large", "{\"error\":\"attachment too large\"}");
+        return;
+    }
     let bytes = match std::fs::read(&canon_file) {
         Ok(b) => b,
         Err(_) => {
@@ -923,15 +981,23 @@ fn handle_openbot_attachment(
             return;
         }
     };
-    // Content-Type: prefer mimeType from stored metadata.
+    // Content-Type: mimeType from stored metadata, strictly allowlisted
+    // (token/token shape, no CRLF or parameter injection).
+    let mime_ok = |m: &str| {
+        m.len() <= 100
+            && m.contains('/')
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-./+".contains(c))
+    };
     let mime = serde_json::from_str::<Value>(&metadata)
         .ok()
-        .and_then(|v| v.get("mimeType").and_then(|m| m.as_str()).map(|s| s.to_string()));
+        .and_then(|v| v.get("mimeType").and_then(|m| m.as_str()).map(|s| s.to_string()))
+        .filter(|m| mime_ok(m));
     let ct = mime.unwrap_or_else(|| {
         app_content_type(canon_file.extension().and_then(|e| e.to_str())).to_string()
     });
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: private, max-age=300\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nConnection: close\r\n\r\n",
         ct,
         bytes.len()
     );
@@ -987,10 +1053,58 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
         )
     });
     let mut last_seq: i64 = -1;
+    let mut term_offsets: HashMap<String, usize> = HashMap::new();
+    let mut term_exited: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        if app == "openbot" && stream.write_all(presence_line.as_bytes()).is_err() {
-            return;
+        if app == "openbot" {
+            // Terminal output deltas + exit notices for open panes.
+            let terms: Vec<(String, Arc<TerminalInner>)> = ctx
+                .terminals
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            for (agent_id, inner) in terms {
+                let buf = lock_poison(&inner.buffer).clone();
+                let total = *lock_poison(&inner.total_bytes) as usize;
+                let dropped = *lock_poison(&inner.dropped_bytes) as usize;
+                // New subscribers start at the live end (no scrollback replay).
+                let offset = term_offsets.entry(agent_id.clone()).or_insert(total);
+                let start = if *offset < dropped {
+                    0usize
+                } else {
+                    (*offset - dropped).min(buf.len())
+                };
+                if buf.len() > start {
+                    let delta = buf[start..].to_string();
+                    let seq = *lock_poison(&inner.seq);
+                    *offset = total;
+                    let line = format!(
+                        "data: {{\"channel\":\"terminal:output\",\"value\":{{\"agentId\":{},\"data\":{},\"seq\":{}}}}}\n\n",
+                        serde_json::json!(agent_id).to_string(),
+                        serde_json::json!(delta).to_string(),
+                        seq
+                    );
+                    if stream.write_all(line.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+                if !*inner.running.lock().unwrap() && !term_exited.contains(&agent_id) {
+                    term_exited.insert(agent_id.clone());
+                    let line = format!(
+                        "data: {{\"channel\":\"terminal:exit\",\"value\":{{\"agentId\":{},\"exitCode\":0}}}}\n\n",
+                        serde_json::json!(agent_id).to_string()
+                    );
+                    if stream.write_all(line.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            }
+            if stream.write_all(presence_line.as_bytes()).is_err() {
+                return;
+            }
         }
         if app == "openbot" {
             if let Ok(alloyscript::Object::Array(items)) = sqlite_query(
@@ -1227,7 +1341,9 @@ fn route(
             }))
         }
         ("GET", Some("apps")) if seg.len() == 3 => list_apps(ctx),
-        ("POST", Some("apps")) if seg.len() == 5 && seg[4] == "run" => run_app(seg[3], body, ctx),
+        ("POST", Some("apps")) if seg.len() == 5 && seg[4] == "run" => {
+            run_app(seg[3], body, headers, ctx)
+        }
         ("GET", Some("sessions")) if seg.len() == 3 => {
             match ctx.store.list_sessions() {
                 Ok(sessions) => json(serde_json::to_value(sessions).unwrap()),
@@ -1323,7 +1439,10 @@ fn route(
         ("POST", Some("eval")) => {
             let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
             let source = value.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            match alloyscript::eval_source_with_host(source, make_host(Arc::clone(ctx), None)) {
+            match alloyscript::eval_source_with_host(
+                source,
+                make_host(Arc::clone(ctx), None, true, None),
+            ) {
                 Ok((result, output)) => {
                     json(json!({ "result": result.to_string(), "output": output }))
                 }
@@ -1400,9 +1519,21 @@ fn app_content_type(ext: Option<&str>) -> &'static str {
 /// Byte-safe static serving for hosted apps, with CSP + cache headers.
 /// Writes directly to the stream (route()'s String pipeline corrupts
 /// binary assets).
+fn valid_app_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn serve_app_static_bytes(stream: &mut TcpStream, path: &str, ctx: &Arc<Ctx>) {
     let seg: Vec<&str> = path.split('/').collect();
     let app_name = seg.get(2).copied().unwrap_or("");
+    if !valid_app_name(app_name) {
+        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     // "/apps/<name>" without trailing slash: relative ./assets/ refs
     // would resolve against /apps/ — redirect to the canonical slash.
     if seg.len() == 3 || (seg.len() == 4 && seg[3].is_empty() && false) {
@@ -1428,6 +1559,19 @@ fn serve_app_static_bytes(stream: &mut TcpStream, path: &str, ctx: &Arc<Ctx>) {
             return;
         }
     };
+    // Confinement: app root must be a direct child of the apps dir.
+    match std::fs::canonicalize(&ctx.apps_dir) {
+        Ok(apps_canon) => {
+            if root_canon.parent() != Some(apps_canon.as_path()) {
+                let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        }
+        Err(_) => {
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    }
     let canon = match std::fs::canonicalize(root.join(&rel)) {
         Ok(p) => p,
         Err(_) => {
@@ -1495,6 +1639,9 @@ fn app_is_trusted(app_dir: &std::path::Path) -> bool {
 fn serve_app_static(path: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
     let seg: Vec<&str> = path.split('/').collect();
     let app_name = seg.get(2).copied().unwrap_or("");
+    if !valid_app_name(app_name) {
+        return (404, "text/plain", "app not found".to_string());
+    }
     let rel = if seg.len() > 3 {
         seg[3..].join("/")
     } else {
@@ -1592,7 +1739,12 @@ fn list_apps(ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
     (200, "application/json", json!(apps).to_string())
 }
 
-fn run_app(name: &str, body: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+fn run_app(
+    name: &str,
+    body: &str,
+    headers: &HashMap<String, String>,
+    ctx: &Arc<Ctx>,
+) -> (u16, &'static str, String) {
     let entry = ctx.apps_dir.join(name).join("main.as");
     let source = match std::fs::read_to_string(&entry) {
         Ok(s) => s,
@@ -1612,9 +1764,15 @@ fn run_app(name: &str, body: &str, ctx: &Arc<Ctx>) -> (u16, &'static str, String
     } else {
         Some(body.to_string())
     };
+    // Privilege: master-token callers and trusted first-party apps
+    // run privileged; scoped-token app runs do not (sys.exec and
+    // arbitrary fs are denied; see make_host gates).
+    let privileged = headers.get("authorization").map(|s| s.as_str())
+        == Some(format!("Bearer {}", ctx.token).as_str())
+        || app_is_trusted(&ctx.apps_dir.join(name));
     match alloyscript::eval_source_with_host(
         &source,
-        make_host(Arc::clone(ctx), payload_opt),
+        make_host(Arc::clone(ctx), payload_opt, privileged, Some(name.to_string())),
     ) {
         Ok((result, output)) => (
             200,
@@ -1641,7 +1799,7 @@ fn run_workflow(
     };
     match alloyscript::eval_source_with_host(
         &wf.source,
-        make_host(Arc::clone(ctx), payload_opt),
+        make_host(Arc::clone(ctx), payload_opt, true, None),
     ) {
         Ok((result, output)) => {
             let mut lines = output;
@@ -1988,9 +2146,27 @@ fn sys_exec(command: &str) -> String {
     }
 }
 
-fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
+fn make_host(
+    ctx: Arc<Ctx>,
+    payload: Option<String>,
+    privileged: bool,
+    app_name: Option<String>,
+) -> alloyscript::HostFn {
     Box::new(move |name: &str, args: Vec<alloyscript::Object>| -> Result<alloyscript::Object, String> {
         use alloyscript::Object as O;
+        // Terminal shells are the one deliberately exposed capability
+        // for the scoped OpenBot bridge (Electron parity: its renderer
+        // had terminal IPC too, contained by CSP). Everything else
+        // powerful stays privileged-only (see sys.exec/fs gates).
+        if !privileged
+            && app_name.as_deref() != Some("openbot")
+            && name.starts_with("photon.terminal.")
+        {
+            return Err(
+                "photon.terminal.* requires a privileged context or the openbot app bridge"
+                    .to_string(),
+            );
+        }
         match name {
             "photon.providers" => Ok(O::Array(
                 photon_agent::agent_specs()
@@ -2066,21 +2242,48 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 _ => Err("photon.sleep(ms)".to_string()),
             },
             "photon.sys.info" => Ok(O::Str(sys_info())),
-            "photon.sys.exec" => match args.as_slice() {
-                [O::Str(cmd)] => Ok(O::Str(sys_exec(cmd))),
-                _ => Err("photon.sys.exec(command)".to_string()),
-            },
+            "photon.sys.exec" => {
+                if !privileged {
+                    return Err(
+                        "photon.sys.exec requires a privileged (master/trusted) context".to_string(),
+                    );
+                }
+                match args.as_slice() {
+                    [O::Str(cmd)] => Ok(O::Str(sys_exec(cmd))),
+                    _ => Err("photon.sys.exec(command)".to_string()),
+                }
+            }
             "photon.fs.read" => match args.as_slice() {
-                [O::Str(path)] => std::fs::read_to_string(path)
-                    .map(O::Str)
-                    .map_err(|e| format!("read {}: {}", path, e)),
+                [O::Str(path)] => {
+                    if !privileged && !path_under_openbot_config(path) {
+                        return Err(format!(
+                            "photon.fs.read denied outside OpenBot config dir in unprivileged context: {}",
+                            path
+                        ));
+                    }
+                    std::fs::read_to_string(path)
+                        .map(O::Str)
+                        .map_err(|e| format!("read {}: {}", path, e))
+                }
                 _ => Err("photon.fs.read(path)".to_string()),
             },
             "photon.fs.write" => match args.as_slice() {
-                [O::Str(path), O::Str(content)] => std::fs::write(path, content)
-                    .map(|_| O::Bool(true))
-                    .map_err(|e| format!("write {}: {}", path, e)),
+                [O::Str(path), O::Str(content)] => {
+                    if !privileged && !path_under_openbot_config(path) {
+                        return Err(format!(
+                            "photon.fs.write denied outside OpenBot config dir in unprivileged context: {}",
+                            path
+                        ));
+                    }
+                    std::fs::write(path, content)
+                        .map(|_| O::Bool(true))
+                        .map_err(|e| format!("write {}: {}", path, e))
+                }
                 _ => Err("photon.fs.write(path, content)".to_string()),
+            },
+            "photon.opencode.catalog" => match args.as_slice() {
+                [] => opencode_catalog(),
+                _ => Err("photon.opencode.catalog() takes no arguments".to_string()),
             },
             "photon.notify" => match args.as_slice() {
                 [O::Str(title), O::Str(msg)] => {
@@ -2142,7 +2345,15 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 _ => Err("photon.sessions.stop(id)".to_string()),
             },
             "photon.sqlite.query" => match args.as_slice() {
-                [O::Str(path), O::Str(sql)] => sqlite_query(path, sql),
+                [O::Str(path), O::Str(sql)] => {
+                    if !privileged && path != &openbot_db_path() {
+                        return Err(
+                            "photon.sqlite.query denied for arbitrary paths in unprivileged context (OpenBot DB only)"
+                                .to_string(),
+                        );
+                    }
+                    sqlite_query(path, sql)
+                }
                 _ => Err("photon.sqlite.query(path, sql)".to_string()),
             },
             "photon.browser.search" => match args.as_slice() {
@@ -2168,6 +2379,23 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 }),
                 _ => Err("photon.browser.screenshot(url)".to_string()),
             },
+            "photon.openbot.mark_read" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(through_id)] => {
+                    openbot_mark_read(agent_id, Some(through_id), false)
+                }
+                [O::Str(agent_id), O::Null] => openbot_mark_read(agent_id, None, false),
+                _ => Err("photon.openbot.mark_read(agentId, throughMessageId|null)".to_string()),
+            },
+            "photon.openbot.mark_unread" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(from_id)] => {
+                    openbot_mark_read(agent_id, Some(from_id), true)
+                }
+                _ => Err("photon.openbot.mark_unread(agentId, fromMessageId)".to_string()),
+            },
+            "photon.openbot.read_states" => match args.as_slice() {
+                [] => openbot_read_states(),
+                _ => Err("photon.openbot.read_states() takes no arguments".to_string()),
+            },
             "photon.openbot.send" => match args.as_slice() {
                 [O::Str(agent_id), O::Str(text)] => openbot_send(agent_id, text, None),
                 [O::Str(agent_id), O::Str(text), O::Str(client_id)] => {
@@ -2177,19 +2405,16 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 _ => Err("photon.openbot.send(agentId, text[, clientMessageId])".to_string()),
             },
             "photon.browser.tab_open" => match args.as_slice() {
-                [O::Str(url)] => Ok(browser_tab_open(&ctx, url, None, None)),
-                [O::Str(url), O::Str(owner_thread), O::Str(owner_agent)] => Ok(browser_tab_open(
-                    &ctx,
-                    url,
-                    Some(owner_thread),
-                    Some(owner_agent),
-                )),
-                [O::Str(url), O::Null, O::Null] => Ok(browser_tab_open(&ctx, url, None, None)),
+                [O::Str(url)] => browser_tab_open(&ctx, url, None, None),
+                [O::Str(url), O::Str(owner_thread), O::Str(owner_agent)] => {
+                    browser_tab_open(&ctx, url, Some(owner_thread), Some(owner_agent))
+                }
+                [O::Str(url), O::Null, O::Null] => browser_tab_open(&ctx, url, None, None),
                 [O::Str(url), O::Str(owner_thread), O::Null] => {
-                    Ok(browser_tab_open(&ctx, url, Some(owner_thread), None))
+                    browser_tab_open(&ctx, url, Some(owner_thread), None)
                 }
                 [O::Str(url), O::Null, O::Str(owner_agent)] => {
-                    Ok(browser_tab_open(&ctx, url, None, Some(owner_agent)))
+                    browser_tab_open(&ctx, url, None, Some(owner_agent))
                 }
                 _ => Err("photon.browser.tab_open(url[, ownerThreadId, ownerAgentId])".to_string()),
             },
@@ -2214,7 +2439,7 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
             },
             "photon.browser.tab_navigate" => match args.as_slice() {
                 [O::Str(id), O::Str(url)] => {
-                    Ok(alloyscript::Object::Bool(browser_tab_navigate(&ctx, id, url)))
+                    browser_tab_navigate(&ctx, id, url).map(alloyscript::Object::Bool)
                 }
                 _ => Err("photon.browser.tab_navigate(tabId, url)".to_string()),
             },
@@ -2228,6 +2453,33 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
             "photon.browser.capture_preview" => match args.as_slice() {
                 [O::Str(id)] => browser_capture_preview(&ctx, id),
                 _ => Err("photon.browser.capture_preview(tabId)".to_string()),
+            },
+            "photon.terminal.open" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(cwd)] => terminal_open(&ctx, agent_id, cwd),
+                [O::Str(agent_id)] => terminal_open(&ctx, agent_id, ""),
+                _ => Err("photon.terminal.open(agentId[, cwd])".to_string()),
+            },
+            "photon.terminal.write" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(data)] => {
+                    Ok(alloyscript::Object::Bool(terminal_write(&ctx, agent_id, data)))
+                }
+                _ => Err("photon.terminal.write(agentId, data)".to_string()),
+            },
+            "photon.terminal.resize" => match args.as_slice() {
+                [O::Str(agent_id), _, _] => {
+                    Ok(alloyscript::Object::Bool(terminal_exists(&ctx, agent_id)))
+                }
+                _ => Err("photon.terminal.resize(agentId, cols, rows)".to_string()),
+            },
+            "photon.terminal.close" => match args.as_slice() {
+                [O::Str(agent_id)] => {
+                    Ok(alloyscript::Object::Bool(terminal_close(&ctx, agent_id)))
+                }
+                _ => Err("photon.terminal.close(agentId)".to_string()),
+            },
+            "photon.terminal.snapshot" => match args.as_slice() {
+                [O::Str(agent_id)] => Ok(terminal_snapshot(&ctx, agent_id)),
+                _ => Err("photon.terminal.snapshot(agentId)".to_string()),
             },
             "photon.openbot.paths" => match args.as_slice() {
                 [] => Ok(openbot_paths_record()),
@@ -3020,6 +3272,24 @@ fn base64_encode_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Private 0700 temp dir for screenshot artifacts (never shared /tmp).
+fn private_shot_dir() -> std::path::PathBuf {
+    let dir = data_dir().join("tmp-shot");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    dir
+}
+
 fn webkit_helper_path() -> Option<String> {
     if let Ok(p) = std::env::var("PHOTON_WEBKIT_HELPER") {
         if !p.is_empty() {
@@ -3050,7 +3320,7 @@ fn browser_render(url: &str, screenshot: bool) -> Result<alloyscript::Object, St
     let url = browser_guard_url(url)?;
     let helper = webkit_helper_path()
         .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
-    let tmp_png = std::env::temp_dir().join(format!(
+    let tmp_png = private_shot_dir().join(format!(
         "photon-shot-{}-{}.png",
         std::process::id(),
         std::time::SystemTime::now()
@@ -3261,20 +3531,7 @@ fn openbot_send(
     client_message_id: Option<&str>,
 ) -> Result<alloyscript::Object, String> {
     let db_path = openbot_db_path();
-    // Single-writer gate: default ALLOW live writes (the owner asked
-    // for sends to just work). Semantics while Electron runs: rows
-    // land coherently (proven write set), Electron's in-memory drain
-    // won't see the delivery until its next reconcile/restart —
-    // the message is visible in Photon immediately and drains on
-    // Electron boot (proven). Set PHOTON_OPENBOT_STRICT_GATE=1 to
-    // refuse writes while Electron is running (pre-caution mode).
-    let strict_gate = std::env::var("PHOTON_OPENBOT_STRICT_GATE").as_deref() == Ok("1");
-    if strict_gate && openbot_process_running() {
-        return Err(
-            "openbot is running — writes refused (PHOTON_OPENBOT_STRICT_GATE=1). Stop OpenBot to write, or unset the strict gate."
-                .to_string(),
-        );
-    }
+    openbot_write_gate()?;
     let agent_id = agent_id_in.trim().to_string();
     let text = text_in.trim().to_string();
     if agent_id.is_empty() || agent_id.len() > 128 {
@@ -3819,12 +4076,20 @@ fn browser_tab_title(url: &str) -> String {
     }
 }
 
+const BROWSER_TABS_MAX: usize = 25;
+
 fn browser_tab_open(
     ctx: &Arc<Ctx>,
     url: &str,
     owner_thread: Option<&str>,
     owner_agent: Option<&str>,
-) -> alloyscript::Object {
+) -> Result<alloyscript::Object, String> {
+    if url != "about:blank" {
+        browser_guard_url(url)?;
+    }
+    if url.len() > 8192 {
+        return Err("browser tab url too long".to_string());
+    }
     let tab = BrowserTab {
         id: uuid4_string().unwrap_or_else(|_| "tab-1".to_string()),
         title: browser_tab_title(url),
@@ -3834,9 +4099,15 @@ fn browser_tab_open(
     };
     let record = browser_tab_record(&tab);
     let id = tab.id.clone();
-    ctx.browser_tabs.lock().unwrap().push(tab);
+    {
+        let mut tabs = ctx.browser_tabs.lock().unwrap();
+        if tabs.len() >= BROWSER_TABS_MAX {
+            return Err(format!("browser tab limit reached ({})", BROWSER_TABS_MAX));
+        }
+        tabs.push(tab);
+    }
     *ctx.browser_active.lock().unwrap() = Some(id);
-    record
+    Ok(record)
 }
 
 fn browser_tab_close(ctx: &Arc<Ctx>, id: &str) -> bool {
@@ -3863,7 +4134,21 @@ fn browser_tab_activate(ctx: &Arc<Ctx>, id: &str) -> bool {
     }
 }
 
-fn browser_tab_navigate(ctx: &Arc<Ctx>, id: &str, url: &str) -> bool {
+fn browser_tab_navigate(
+    ctx: &Arc<Ctx>,
+    id: &str,
+    url: &str,
+) -> Result<bool, String> {
+    if url != "about:blank" {
+        browser_guard_url(url)?;
+    }
+    if url.len() > 8192 {
+        return Err("browser tab url too long".to_string());
+    }
+    Ok(browser_tab_navigate_inner(ctx, id, url))
+}
+
+fn browser_tab_navigate_inner(ctx: &Arc<Ctx>, id: &str, url: &str) -> bool {
     let mut tabs = ctx.browser_tabs.lock().unwrap();
     match tabs.iter_mut().find(|t| t.id == id) {
         Some(tab) => {
@@ -3888,7 +4173,7 @@ fn browser_capture_preview(ctx: &Arc<Ctx>, tab_id: &str) -> Result<alloyscript::
     let url = browser_guard_url(&url)?;
     let helper = webkit_helper_path()
         .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
-    let tmp_jpg = std::env::temp_dir().join(format!(
+    let tmp_jpg = private_shot_dir().join(format!(
         "photon-preview-{}-{}.jpg",
         std::process::id(),
         std::time::SystemTime::now()
@@ -3919,12 +4204,19 @@ fn browser_capture_preview(ctx: &Arc<Ctx>, tab_id: &str) -> Result<alloyscript::
     let value: Value =
         serde_json::from_str(&last_line).map_err(|e| format!("webkit helper JSON: {}", e))?;
     if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let _ = std::fs::remove_file(&tmp_jpg);
         return Err(format!(
             "capture failed: {}",
             value.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
         ));
     }
-    let bytes = std::fs::read(&tmp_jpg).map_err(|e| format!("read preview: {}", e))?;
+    let bytes = match std::fs::read(&tmp_jpg) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_jpg);
+            return Err(format!("read preview: {}", e));
+        }
+    };
     let _ = std::fs::remove_file(&tmp_jpg);
     if bytes.len() > 1_900_000 {
         return Err("preview too large".to_string());
@@ -3942,6 +4234,602 @@ fn browser_capture_preview(ctx: &Arc<Ctx>, tab_id: &str) -> Result<alloyscript::
     rec.insert("width".into(), alloyscript::Object::Int(width));
     rec.insert("height".into(), alloyscript::Object::Int(height));
     Ok(alloyscript::Object::Record(rec))
+}
+
+fn terminal_snapshot_record(inner: &TerminalInner) -> alloyscript::Object {
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert(
+        "agentId".into(),
+        alloyscript::Object::Str(inner.agent_id.clone()),
+    );
+    rec.insert("cwd".into(), alloyscript::Object::Str(inner.cwd.clone()));
+    rec.insert(
+        "data".into(),
+        alloyscript::Object::Str(lock_poison(&inner.buffer).clone()),
+    );
+    rec.insert(
+        "seq".into(),
+        alloyscript::Object::Int(*lock_poison(&inner.seq)),
+    );
+    rec.insert(
+        "running".into(),
+        alloyscript::Object::Bool(*lock_poison(&inner.running)),
+    );
+    alloyscript::Object::Record(rec)
+}
+
+fn terminal_exists(ctx: &Arc<Ctx>, agent_id: &str) -> bool {
+    ctx.terminals.lock().unwrap().contains_key(agent_id)
+}
+
+const TERMINAL_MAX: usize = 16;
+const TERMINAL_BUFFER_CAP: usize = 524_288;
+
+fn terminal_append(inner: &TerminalInner, text: &str) {
+    let mut b = lock_poison(&inner.buffer);
+    b.push_str(text);
+    *lock_poison(&inner.total_bytes) += text.len() as u64;
+    if b.len() > TERMINAL_BUFFER_CAP {
+        let mut cut = b.len() - TERMINAL_BUFFER_CAP;
+        while cut < b.len() && !b.is_char_boundary(cut) {
+            cut += 1;
+        }
+        b.drain(..cut);
+        *lock_poison(&inner.dropped_bytes) += cut as u64;
+    }
+    drop(b);
+    *lock_poison(&inner.seq) += 1;
+}
+
+/// Feed a raw chunk through UTF-8 carry-over so multibyte chars split
+/// across reads are never lossily corrupted.
+fn terminal_feed_bytes(inner: &TerminalInner, carry: &mut Vec<u8>, chunk: &[u8]) {
+    carry.extend_from_slice(chunk);
+    match std::str::from_utf8(carry) {
+        Ok(s) => {
+            let text = s.to_string();
+            carry.clear();
+            if !text.is_empty() {
+                terminal_append(inner, &text);
+            }
+        }
+        Err(e) => {
+            let valid = e.valid_up_to();
+            if valid > 0 {
+                let text = String::from_utf8_lossy(&carry[..valid]).into_owned();
+                terminal_append(inner, &text);
+            }
+            let rest: Vec<u8> = carry[valid..].to_vec();
+            carry.clear();
+            // Drop the invalid sequence (if any) and keep a possible
+            // incomplete tail for the next chunk.
+            match e.error_len() {
+                Some(n) => {
+                    let tail: Vec<u8> = rest.iter().skip(n).copied().collect();
+                    carry.extend_from_slice(&tail);
+                    terminal_append(inner, "\u{fffd}");
+                }
+                None => carry.extend_from_slice(&rest),
+            }
+        }
+    }
+}
+
+fn terminal_open(
+    ctx: &Arc<Ctx>,
+    agent_id: &str,
+    cwd_in: &str,
+) -> Result<alloyscript::Object, String> {
+    // Hold the map lock across check+spawn+insert: serializes opens
+    // (no orphan shells from concurrent opens).
+    let mut terms = ctx.terminals.lock().unwrap();
+    if let Some(existing) = terms.get(agent_id) {
+        if *lock_poison(&existing.running) {
+            return Ok(terminal_snapshot_record(existing));
+        }
+        // Dead terminal: respawn fresh.
+        terms.remove(agent_id);
+    }
+    if terms.len() >= TERMINAL_MAX {
+        return Err(format!(
+            "terminal limit reached ({}) — close a terminal first",
+            TERMINAL_MAX
+        ));
+    }
+    let cwd = if !cwd_in.is_empty() && std::path::Path::new(cwd_in).is_dir() {
+        cwd_in.to_string()
+    } else {
+        std::env::var("HOME").unwrap_or_default()
+    };
+    let mut child = std::process::Command::new("bash")
+        .arg("-i")
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env("TERM", "xterm-256color")
+        .env("PS1", "$ ")
+        .spawn()
+        .map_err(|e| format!("spawn terminal shell: {}", e))?;
+    let stdin = child.stdin.take().expect("piped stdin");
+    let inner = Arc::new(TerminalInner {
+        agent_id: agent_id.to_string(),
+        cwd: cwd.clone(),
+        stdin: Mutex::new(stdin),
+        child: Mutex::new(Some(child)),
+        buffer: Mutex::new(String::new()),
+        seq: Mutex::new(0),
+        running: Mutex::new(true),
+        total_bytes: Mutex::new(0),
+        dropped_bytes: Mutex::new(0),
+        exit_code: Mutex::new(None),
+    });
+    // Reader threads (stdout).
+    if let Some(stdout) = lock_poison(&inner.child)
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+    {
+        let inner2 = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut s = stdout;
+            let mut buf = [0u8; 8192];
+            let mut carry: Vec<u8> = Vec::new();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => terminal_feed_bytes(&inner2, &mut carry, &buf[..n]),
+                }
+            }
+            if !carry.is_empty() {
+                let text = String::from_utf8_lossy(&carry).into_owned();
+                terminal_append(&inner2, &text);
+            }
+            *lock_poison(&inner2.running) = false;
+        });
+    }
+    // Reader thread (stderr).
+    if let Some(stderr) = lock_poison(&inner.child)
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+    {
+        let inner2 = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut s = stderr;
+            let mut buf = [0u8; 8192];
+            let mut carry: Vec<u8> = Vec::new();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => terminal_feed_bytes(&inner2, &mut carry, &buf[..n]),
+                }
+            }
+            if !carry.is_empty() {
+                let text = String::from_utf8_lossy(&carry).into_owned();
+                terminal_append(&inner2, &text);
+            }
+        });
+    }
+    // Reaper: poll exit status, record the real code.
+    {
+        let inner2 = Arc::clone(&inner);
+        std::thread::spawn(move || loop {
+            let done = {
+                let mut guard = lock_poison(&inner2.child);
+                match guard.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => {
+                            *lock_poison(&inner2.exit_code) =
+                                Some(status.code().unwrap_or(-1));
+                            *lock_poison(&inner2.running) = false;
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => true,
+                    },
+                    None => true,
+                }
+            };
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+    }
+    let record = terminal_snapshot_record(&inner);
+    terms.insert(agent_id.to_string(), inner);
+    Ok(record)
+}
+
+fn terminal_close(ctx: &Arc<Ctx>, agent_id: &str) -> bool {
+    let inner = ctx.terminals.lock().unwrap().remove(agent_id);
+    match inner {
+        Some(inner) => {
+            if let Some(mut child) = lock_poison(&inner.child).take() {
+                let _ = child.kill();
+            }
+            *lock_poison(&inner.running) = false;
+            true
+        }
+        None => false,
+    }
+}
+
+fn terminal_write(ctx: &Arc<Ctx>, agent_id: &str, data: &str) -> bool {
+    use std::io::Write;
+    let inner = {
+        let terms = ctx.terminals.lock().unwrap();
+        match terms.get(agent_id) {
+            Some(t) => Arc::clone(t),
+            None => return false,
+        }
+    };
+    if !*lock_poison(&inner.running) {
+        return false;
+    }
+    // Bounded write: a blocked foreground pipe must not pin the
+    // caller's HTTP thread forever.
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let data_owned = data.to_string();
+    std::thread::spawn(move || {
+        let mut stdin = lock_poison(&inner.stdin);
+        let ok = stdin.write_all(data_owned.as_bytes()).is_ok() && stdin.flush().is_ok();
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap_or(false)
+}
+
+fn terminal_snapshot(ctx: &Arc<Ctx>, agent_id: &str) -> alloyscript::Object {
+    let inner = {
+        let terms = ctx.terminals.lock().unwrap();
+        terms.get(agent_id).map(Arc::clone)
+    };
+    match inner {
+        Some(inner) => terminal_snapshot_record(&inner),
+        None => alloyscript::Object::Null,
+    }
+}
+
+
+fn openbot_write_gate() -> Result<(), String> {
+    let strict = std::env::var("PHOTON_OPENBOT_STRICT_GATE").as_deref() == Ok("1");
+    if strict && openbot_process_running() {
+        return Err(
+            "openbot is running — writes refused (PHOTON_OPENBOT_STRICT_GATE=1). Stop OpenBot to write, or unset the strict gate."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn openbot_member_for_thread(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<String, String> {
+    let mut stmt = conn.prepare(
+        "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND author = 'user' ORDER BY ordinal DESC LIMIT 20",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(rusqlite::params![thread_id], |r| r.get::<_, String>(0));
+    if let Ok(rows) = rows {
+        for row in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<Value>(&row) {
+                if let Some(id) = v
+                    .get("senderMember")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|x| x.as_str())
+                {
+                    if !id.is_empty() && id.len() <= 128 {
+                        return Ok(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok("local-user".to_string())
+}
+
+fn openbot_read_state_record(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    member_id: &str,
+) -> Result<alloyscript::Object, String> {
+    let through: Option<String> = conn
+        .query_row(
+            "SELECT through_message_id FROM projection_thread_reads WHERE thread_id = ?1 AND member_id = ?2",
+            rusqlite::params![thread_id, member_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let through_ordinal: i64 = match &through {
+        Some(tid) => conn
+            .query_row(
+                "SELECT ordinal FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                rusqlite::params![thread_id, tid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(-1),
+        None => -1,
+    };
+    let unread_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1 AND author <> 'user' AND ordinal > ?2",
+            rusqlite::params![thread_id, through_ordinal],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let first_unread: Option<String> = conn
+        .query_row(
+            "SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1 AND author <> 'user' AND ordinal > ?2 ORDER BY ordinal ASC LIMIT 1",
+            rusqlite::params![thread_id, through_ordinal],
+            |r| r.get(0),
+        )
+        .ok();
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("unreadCount".into(), alloyscript::Object::Int(unread_count));
+    rec.insert(
+        "firstUnreadMessageId".into(),
+        first_unread
+            .map(alloyscript::Object::Str)
+            .unwrap_or(alloyscript::Object::Null),
+    );
+    rec.insert(
+        "throughMessageId".into(),
+        through
+            .map(alloyscript::Object::Str)
+            .unwrap_or(alloyscript::Object::Null),
+    );
+    Ok(alloyscript::Object::Record(rec))
+}
+
+fn openbot_thread_for_agent(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+) -> Result<String, String> {
+    let agent_json: String = conn
+        .query_row(
+            "SELECT agent_json FROM projection_agents WHERE agent_id = ?1",
+            rusqlite::params![agent_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| format!("agent not found: {}", agent_id))?;
+    let obj: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+    Ok(obj
+        .get("threadId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("openbot-thread-{}", agent_id)))
+}
+
+fn openbot_mark_read(
+    agent_id: &str,
+    message_id: Option<&str>,
+    unread: bool,
+) -> Result<alloyscript::Object, String> {
+    openbot_write_gate().map_err(|e| e.to_string())?;
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<alloyscript::Object, String> {
+        let schema_version: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), -1) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if schema_version != 73 {
+            return Err(format!(
+                "unsupported OpenBot schema version {} (port pinned to 73)",
+                schema_version
+            ));
+        }
+        let thread_id = openbot_thread_for_agent(&conn, agent_id).map_err(|e| e.to_string())?;
+        let member_id = openbot_member_for_thread(&conn, &thread_id).map_err(|e| e.to_string())?;
+        let (_, now) = now_iso_ms();
+        let through: Option<String> = if unread {
+            let from_id = message_id.unwrap_or("");
+            let from_ord: Option<i64> = conn
+                .query_row(
+                    "SELECT ordinal FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                    rusqlite::params![thread_id, from_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            match from_ord {
+                Some(ord) => conn
+                    .query_row(
+                        "SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1 AND ordinal < ?2 ORDER BY ordinal DESC LIMIT 1",
+                        rusqlite::params![thread_id, ord],
+                        |r| r.get(0),
+                    )
+                    .ok(),
+                None => None,
+            }
+        } else {
+            match message_id {
+                Some(mid) if !mid.is_empty() => Some(mid.to_string()),
+                _ => conn
+                    .query_row(
+                        "SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                        rusqlite::params![thread_id],
+                        |r| r.get(0),
+                    )
+                    .ok(),
+            }
+        };
+        conn.execute(
+            "INSERT INTO projection_thread_reads (thread_id, member_id, through_message_id, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(thread_id, member_id) DO UPDATE SET through_message_id = excluded.through_message_id, updated_at = excluded.updated_at",
+            rusqlite::params![thread_id, member_id, through, now],
+        ).map_err(|e| e.to_string())?;
+        openbot_read_state_record(&conn, &thread_id, &member_id)
+    })();
+    match result {
+        Ok(v) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn openbot_read_states() -> Result<alloyscript::Object, String> {
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    let mut stmt = conn.prepare(
+        "SELECT a.agent_id, t.thread_id FROM projection_agents a JOIN projection_threads t ON t.agent_id = a.agent_id ORDER BY a.sort_order",
+    ).map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+    drop(stmt);
+    let mut out: Vec<alloyscript::Object> = Vec::new();
+    for (agent_id, thread_id) in rows {
+        let member_id = openbot_member_for_thread(&conn, &thread_id)
+            .unwrap_or_else(|_| "local-user".to_string());
+        if let Ok(state) = openbot_read_state_record(&conn, &thread_id, &member_id) {
+            if let alloyscript::Object::Record(mut rec) = state {
+                rec.insert(
+                    "agentId".into(),
+                    alloyscript::Object::Str(agent_id),
+                );
+                out.push(alloyscript::Object::Record(rec));
+            }
+        }
+    }
+    Ok(alloyscript::Object::Array(out))
+}
+
+fn path_under_openbot_config(path: &str) -> bool {
+    if path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let cfg = openbot_config_dir();
+    std::path::Path::new(path).starts_with(&cfg)
+}
+
+/// OpenCode model catalog via the local OpenCode server, fetched
+/// in-daemon (credentials never enter argv or AlloyScript strings).
+/// URL host must be loopback. Returns [{id, provider}] for
+/// text-output models.
+fn opencode_catalog() -> Result<alloyscript::Object, String> {
+    let svc_path = std::env::var("PHOTON_OPENCODE_SERVICE_JSON").unwrap_or_else(|_| {
+        format!(
+            "{}/.local/state/opencode/service.json",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let text = std::fs::read_to_string(&svc_path)
+        .map_err(|e| format!("read {}: {}", svc_path, e))?;
+    let svc: Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse service.json: {}", e))?;
+    let url = svc
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "service.json: missing url".to_string())?
+        .trim_end_matches('/')
+        .to_string();
+    let password = svc
+        .get("password")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "service.json: missing password".to_string()).map_err(|e| e.to_string())?;
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "service url must be http(s)".to_string())?
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = authority
+        .strip_prefix('[')
+        .map(|h| h.split(']').next().unwrap_or(h))
+        .unwrap_or_else(|| authority.split(':').next().unwrap_or(authority));
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(format!("opencode service url host is not loopback: {}", host));
+    }
+    let auth = format!(
+        "Basic {}",
+        base64_encode_bytes(format!("opencode:{}", password).as_bytes())
+    );
+    use std::io::Read;
+    let resp = ureq::get(&format!("{}/api/model", url))
+        .set("Authorization", &auth)
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| format!("opencode catalog fetch: {}", e))?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("opencode catalog read: {}", e))?;
+    let parsed: Value =
+        serde_json::from_str(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("opencode catalog JSON: {}", e))?;
+    let items = if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else {
+        parsed
+            .get("data")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut out: Vec<alloyscript::Object> = Vec::new();
+    for item in &items {
+        let is_text = item
+            .get("capabilities")
+            .and_then(|c| c.get("output"))
+            .and_then(|o| o.as_array())
+            .map(|arr| arr.iter().any(|v| v.as_str() == Some("text")))
+            .unwrap_or(false);
+        if !is_text {
+            continue;
+        }
+        let id = item
+            .get("modelID")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let provider = item
+            .get("providerID")
+            .and_then(|v| v.as_str())
+            .unwrap_or("opencode");
+        let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+        rec.insert("id".into(), alloyscript::Object::Str(id.to_string()));
+        rec.insert(
+            "provider".into(),
+            alloyscript::Object::Str(provider.to_string()),
+        );
+        out.push(alloyscript::Object::Record(rec));
+        if out.len() >= 400 {
+            break;
+        }
+    }
+    Ok(alloyscript::Object::Array(out))
 }
 
 fn max_working() -> usize {

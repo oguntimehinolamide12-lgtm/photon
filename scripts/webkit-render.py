@@ -17,7 +17,8 @@ import sys
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import Gtk, WebKit2, GLib, Gio
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, WebKit2, GLib, Gio, GdkPixbuf
 
 url = sys.argv[1]
 mode = sys.argv[2] if len(sys.argv) > 2 else "text"
@@ -25,7 +26,9 @@ out_path = sys.argv[3] if len(sys.argv) > 3 else None
 timeout_s = int(sys.argv[4]) if len(sys.argv) > 4 else 25
 
 win = Gtk.Window()
-win.set_default_size(1280, 800)
+# NOTE: default window size intentionally kept — snapshot() segfaults
+# at larger sizes in this WebKitGTK 4.1 build under Xvfb. Preview
+# decoder accepts <=960x600, and 200x200 thumbnails are valid.
 view = WebKit2.WebView()
 win.add(view)
 win.show_all()
@@ -41,8 +44,20 @@ def finish(ok=True):
         def on_snap(_v, res, _d=None):
             try:
                 surface = view.get_snapshot_finish(res)
-                surface.write_to_png(out_path)
-                print(json.dumps({"ok": True, "path": out_path, "url": view.get_uri()}))
+                w = surface.get_width()
+                h = surface.get_height()
+                if out_path.endswith((".jpg", ".jpeg")):
+                    # GdkPixbuf encode segfaults in this environment;
+                    # convert PNG -> JPEG via Pillow instead.
+                    tmp_png = out_path + ".tmp.png"
+                    surface.write_to_png(tmp_png)
+                    from PIL import Image
+                    Image.open(tmp_png).convert("RGB").save(out_path, "JPEG", quality=80)
+                    import os
+                    os.remove(tmp_png)
+                else:
+                    surface.write_to_png(out_path)
+                print(json.dumps({"ok": True, "path": out_path, "url": view.get_uri(), "width": w, "height": h}))
             except Exception as e:
                 print(json.dumps({"ok": False, "error": str(e)}))
             Gtk.main_quit()

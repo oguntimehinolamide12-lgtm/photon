@@ -29,6 +29,13 @@ let read_json_file = fn(path) {
     v
 };
 
+let read_own = fn(name) { read_json_file(CFG + "photon-pref-" + name + ".json") };
+let write_own = fn(name, value) { photon.fs.write(CFG + "photon-pref-" + name + ".json", json_stringify(value)); };
+let write_pref = fn(path, value) { photon.fs.write(path, json_stringify(value)); };
+let arg_payload = fn(raw) {
+    if (type(raw) == "RECORD" && has(raw, "payload")) { raw.payload ?? {} } else { raw }
+};
+
 let sanitize_id = fn(s) {
     let out = "";
     for (ch in s) {
@@ -143,7 +150,35 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let p = read_json_file(CFG + "openbot-logo-color-preference-v1.json");
     {color: get(p, "color") ?? "white"}
 } else if (channel == "app:get-language-preference") {
-    {language: "system"}
+    let pref = read_json_file(CFG + "openbot-language-preference-v1.json");
+    let lang = if ((get(pref, "version") ?? 0) == 1) { get(pref, "language") ?? "system" } else { "system" };
+    let langs = ["system", "en", "ar", "de", "es", "fr", "he", "it", "ja", "ko", "nl", "pl", "pt", "ru", "th", "tr", "zh", "zh-Hant"];
+    {language: if (lang in langs) { lang } else { "system" }}
+} else if (channel == "app:set-language-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let lang = get(p, "language") ?? "system";
+    let langs = ["system", "en", "ar", "de", "es", "fr", "he", "it", "ja", "ko", "nl", "pl", "pt", "ru", "th", "tr", "zh", "zh-Hant"];
+    if (!(lang in langs)) {
+        {error: "invalid language: " + lang}
+    } else {
+        write_pref(CFG + "openbot-language-preference-v1.json", {version: 1, language: lang});
+        {language: lang}
+    }
+} else if (channel == "app:get-interface-size-preference") {
+    let pref = read_own("interface-size");
+    {percent: get(pref, "percent") ?? 100}
+} else if (channel == "app:set-interface-size-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let pct = get(p, "percent") ?? 100;
+    let allowed = [67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+    if (!(pct in allowed)) {
+        {error: "invalid interface size percent: " + pct}
+    } else {
+        write_own("interface-size", {percent: pct});
+        {percent: pct}
+    }
 } else if (channel == "app:get-analytics-preference" || channel == "app:get-analytics-default") {
     let p = read_json_file(CFG + "openbot-analytics-preference-v1.json");
     {enabled: get(p, "enabled") ?? false}
@@ -170,9 +205,23 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         quitGuard: get(p, "quitGuard") ?? null
     }
 } else if (channel == "app:get-external-link-preference") {
-    {target: {kind: "default"}}
+    let pref = read_own("external-link");
+    {target: get(pref, "target") ?? {kind: "default"}}
+} else if (channel == "app:set-external-link-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let target = get(p, "target") ?? {kind: "default"};
+    write_own("external-link", {target: target});
+    {target: target}
 } else if (channel == "app:get-remote-session-reuse") {
-    {keepBetweenRuns: false}
+    let pref = read_own("remote-session-reuse");
+    {keepBetweenRuns: get(pref, "keepBetweenRuns") ?? false}
+} else if (channel == "app:set-remote-session-reuse") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let v = get(p, "keepBetweenRuns") ?? false;
+    write_own("remote-session-reuse", {keepBetweenRuns: v});
+    {keepBetweenRuns: v}
 } else if (channel == "app:get-approval-automation") {
     let p = read_json_file(CFG + "openbot-approval-automation-v3.json");
     {
@@ -180,7 +229,15 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         autoApproveOverrides: get(p, "autoApproveOverrides") ?? {}
     }
 } else if (channel == "notifications:get-preference") {
-    {desktopNotifications: true, messagePreview: true}
+    let pref = read_own("notifications");
+    {desktopNotifications: get(pref, "desktopNotifications") ?? true, messagePreview: get(pref, "messagePreview") ?? true}
+} else if (channel == "notifications:set-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cur = read_own("notifications");
+    let merged = merge({desktopNotifications: true, messagePreview: true}, cur, p);
+    write_own("notifications", merged);
+    {desktopNotifications: get(merged, "desktopNotifications") ?? true, messagePreview: get(merged, "messagePreview") ?? true}
 } else if (channel == "dynamic-island:get-preference") {
     let p = read_json_file(CFG + "openbot-dynamic-island-preference-v1.json");
     {
@@ -196,7 +253,25 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "dynamic-island:get-built-in-display-geometry") {
     null
 } else if (channel == "update:get-preference") {
-    {autoDownload: false, allowRemoteUpdates: false, autoInstall: false, earlyAccess: false}
+    let pref = read_own("update");
+    {
+        autoDownload: get(pref, "autoDownload") ?? false,
+        allowRemoteUpdates: get(pref, "allowRemoteUpdates") ?? false,
+        autoInstall: get(pref, "autoInstall") ?? false,
+        earlyAccess: get(pref, "earlyAccess") ?? false
+    }
+} else if (channel == "update:set-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cur = read_own("update");
+    let merged = merge({autoDownload: false, allowRemoteUpdates: false, autoInstall: false, earlyAccess: false}, cur, p);
+    write_own("update", merged);
+    {
+        autoDownload: get(merged, "autoDownload") ?? false,
+        allowRemoteUpdates: get(merged, "allowRemoteUpdates") ?? false,
+        autoInstall: get(merged, "autoInstall") ?? false,
+        earlyAccess: get(merged, "earlyAccess") ?? false
+    }
 } else if (channel == "update:get-status") {
     {
         phase: "unsupported",
@@ -274,23 +349,13 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     ];
     let catalog = [];
     try {
-        let svc = json_parse(photon.fs.read("/home/ola/.local/state/opencode/service.json"));
-        let auth = base64_encode("opencode:" + svc.password);
-        let raw = photon.sys.exec(
-            "curl -s -m 10 -H 'Authorization: Basic " + auth + "' '" + svc.url + "/api/model'"
-        );
-        let parsed = json_parse(raw);
-        let all = if (type(parsed) == "ARRAY") { parsed } else { get(parsed, "data") ?? [] };
-        let text_models = filter(all, fn(m) {
-            let caps = get(m, "capabilities") ?? {};
-            let outs = get(caps, "output") ?? [];
-            "text" in outs
-        });
-        catalog = filter(unique(map(slice(text_models, 0, 40), fn(m) {
-            let mid = get(m, "modelID") ?? get(m, "id") ?? "unknown";
+        let all = photon.opencode.catalog();
+        catalog = filter(unique(map(slice(all, 0, 40), fn(m) {
+            let mid = get(m, "id") ?? "unknown";
+            let prov = get(m, "provider") ?? "opencode";
             {
-                provider: "opencode",
-                id: "opencode/" + mid,
+                provider: prov,
+                id: prov + "/" + mid,
                 name: slice(mid, 0, 100),
                 description: "OpenCode catalog",
                 defaultReasoningEffort: "medium",
@@ -300,7 +365,24 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     } catch (e) { catalog = []; }
     if (len(catalog) > 0) { catalog } else { fallback }
 } else if (channel == "agent:list-conversation-reads") {
-    {}
+    let rows = photon.openbot.read_states();
+    let states = {};
+    for (row in rows) {
+        states[row.agentId] = {
+            unreadCount: row.unreadCount,
+            firstUnreadMessageId: row.firstUnreadMessageId,
+            throughMessageId: row.throughMessageId
+        };
+    }
+    states
+} else if (channel == "agent:mark-conversation-read") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    photon.openbot.mark_read(sanitize_id(get(p, "agentId") ?? ""), get(p, "throughMessageId") ?? null)
+} else if (channel == "agent:mark-conversation-unread") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    photon.openbot.mark_unread(sanitize_id(get(p, "agentId") ?? ""), sanitize_id(get(p, "fromMessageId") ?? ""))
 } else if (channel == "agent:get-sidebar-layout") {
     {revision: 0, sections: [], order: ["people", "unassigned"], agentAssignments: {}, agentOrder: []}
 } else if (channel == "agent:sidebar-pins:get") {
@@ -400,9 +482,23 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "app:report-renderer-timing") {
     null
 } else if (channel == "crm:settings") {
-    {enabled: false}
+    let pref = read_own("crm");
+    {enabled: get(pref, "enabled") ?? false}
+} else if (channel == "crm:set-settings") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let v = get(p, "enabled") ?? false;
+    write_own("crm", {enabled: v});
+    {enabled: v}
 } else if (channel == "email:settings") {
-    {enabled: false}
+    let pref = read_own("email");
+    {enabled: get(pref, "enabled") ?? false}
+} else if (channel == "email:set-settings") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let v = get(p, "enabled") ?? false;
+    write_own("email", {enabled: v});
+    {enabled: v}
 } else if (channel == "workflows:list") {
     []
 } else if (channel == "storage:get-dashboard") {
@@ -478,7 +574,8 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     if (atype == "before") {
         let cur = {};
         try { cur = json_parse(b64url_decode(get(anchor, "cursor") ?? "")); } catch (e) { cur = {}; }
-        if (has(cur, "messageId")) {
+        let nums_ok = type(get(cur, "groupFirst")) == "INTEGER" && type(get(cur, "turnRank")) == "INTEGER" && type(get(cur, "ordinal")) == "INTEGER" && type(get(cur, "groupStart")) == "STRING" && type(get(cur, "groupId")) == "STRING" && type(get(cur, "createdAt")) == "STRING";
+        if (has(cur, "messageId") && nums_ok) {
             where_key = where_key + " AND (group_start, group_first, group_id, turn_rank, created_at, ordinal, message_id) < " + key_tuple(cur);
         }
     } else if (atype == "around") {
@@ -557,7 +654,39 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let aid3 = if (type(p3) == "STRING") { sanitize_id(p3) } else { sanitize_id(get(p3, "agentId") ?? "") };
     {agentId: aid3, pins: []}
 } else if (channel == "host-admin:get-personality") {
-    {responseStyle: "natural"}
+    let pref = read_own("personality");
+    let style = get(pref, "responseStyle") ?? "natural";
+    {responseStyle: if (style == "classic") { "classic" } else { "natural" }}
+} else if (channel == "host-admin:set-personality") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let style = get(p, "responseStyle") ?? "natural";
+    if (!(style == "natural" || style == "classic")) {
+        {error: "invalid responseStyle: " + style}
+    } else {
+        write_own("personality", {responseStyle: style});
+        {responseStyle: style}
+    }
+} else if (channel == "host-admin:get-turn-limits") {
+    let pref = read_own("turn-limits");
+    {
+        turnLimit: get(pref, "turnLimit") ?? null,
+        automaticTurnLimit: get(pref, "automaticTurnLimit") ?? null,
+        agentTaskLimit: get(pref, "agentTaskLimit") ?? null,
+        defaultAgentTaskLimit: get(pref, "defaultAgentTaskLimit") ?? 4
+    }
+} else if (channel == "host-admin:set-turn-limits") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cur = read_own("turn-limits");
+    let merged = merge({turnLimit: null, automaticTurnLimit: null, agentTaskLimit: null, defaultAgentTaskLimit: 4}, cur, p);
+    write_own("turn-limits", merged);
+    {
+        turnLimit: get(merged, "turnLimit") ?? null,
+        automaticTurnLimit: get(merged, "automaticTurnLimit") ?? null,
+        agentTaskLimit: get(merged, "agentTaskLimit") ?? null,
+        defaultAgentTaskLimit: get(merged, "defaultAgentTaskLimit") ?? 4
+    }
 } else if (channel == "agent:list-installed-skills") {
     []
 } else if (channel == "servers:mcp:list") {
@@ -585,6 +714,144 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     }
 } else if (channel == "near-wallet:status") {
     {state: "signed-out", account: null, balances: [], depositAssets: [], allAgents: false, agentIds: [], rules: [], payments: [], signing: null, ownerBackup: null, error: null}
+} else if (channel == "app:set-appearance-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let path = CFG + "openbot-appearance-preference-v1.json";
+    let cur = read_json_file(path);
+    let merged = merge(cur, p);
+    write_pref(path, merged);
+    {
+        appearance: get(merged, "appearance") ?? "dark",
+        transparentWindow: get(merged, "transparentWindow") ?? false,
+        palette: get(merged, "palette") ?? null,
+        palettes: get(merged, "palettes") ?? [],
+        chatBackgroundLight: get(merged, "chatBackgroundLight") ?? null,
+        chatBackgroundDark: get(merged, "chatBackgroundDark") ?? null,
+        interfaceFont: get(merged, "interfaceFont") ?? null,
+        codeFont: get(merged, "codeFont") ?? null
+    }
+} else if (channel == "app:set-logo-color-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let path = CFG + "openbot-logo-color-preference-v1.json";
+    let cur = read_json_file(path);
+    let merged = merge(cur, p);
+    write_pref(path, merged);
+    {color: get(merged, "color") ?? "white"}
+} else if (channel == "app:set-analytics-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let path = CFG + "openbot-analytics-preference-v1.json";
+    let cur = read_json_file(path);
+    let merged = merge(cur, p);
+    write_pref(path, merged);
+    {enabled: get(merged, "enabled") ?? false}
+} else if (channel == "app:set-behavior-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let path = CFG + "openbot-app-behavior-preference-v1.json";
+    let cur = read_json_file(path);
+    let merged = merge(cur, p);
+    write_pref(path, merged);
+    {
+        launchAtLogin: get(merged, "launchAtLogin") ?? null,
+        keepRunningInBackground: get(merged, "keepRunningInBackground") ?? null,
+        keepAwake: get(merged, "keepAwake") ?? null,
+        keepAwakeOnBattery: get(merged, "keepAwakeOnBattery") ?? null,
+        quitGuard: get(merged, "quitGuard") ?? null
+    }
+} else if (channel == "dynamic-island:set-preference") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let path = CFG + "openbot-dynamic-island-preference-v1.json";
+    let cur = read_json_file(path);
+    let merged = merge(cur, p);
+    write_pref(path, merged);
+    {
+        enabled: get(merged, "enabled") ?? false,
+        hapticsEnabled: get(merged, "hapticsEnabled") ?? true,
+        idleVisible: get(merged, "idleVisible") ?? true,
+        additionalDisplaysEnabled: get(merged, "additionalDisplaysEnabled") ?? true,
+        widthPercent: get(merged, "widthPercent") ?? 100,
+        heightPercent: get(merged, "heightPercent") ?? 100,
+        serverVisibility: get(merged, "serverVisibility") ?? {},
+        newServersVisible: get(merged, "newServersVisible") ?? true
+    }
+} else if (channel == "terminal:open") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = sanitize_id(get(p, "agentId") ?? "");
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let cwd = if (len(wrows) > 0) { wrows[0].wp ?? "" } else { "" };
+    photon.terminal.open(aid, cwd)
+} else if (channel == "terminal:write") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    photon.terminal.write(sanitize_id(get(p, "agentId") ?? ""), get(p, "data") ?? "");
+    null
+} else if (channel == "terminal:resize") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    photon.terminal.resize(sanitize_id(get(p, "agentId") ?? ""), get(p, "cols") ?? 80, get(p, "rows") ?? 24);
+    null
+} else if (channel == "billing:get-state") {
+    {available: false, hasCustomer: false, servers: []}
+} else if (channel == "skills:local-list") {
+    []
+} else if (channel == "skills:list-installed") {
+    []
+} else if (channel == "crm:overview") {
+    {statuses: [], tags: [], privateFields: [], agentIds: [], proposals: [], sources: []}
+} else if (channel == "crm:customers") {
+    {customers: [], next: null}
+} else if (channel == "email:overview") {
+    {accounts: [], folders: [], tags: [], rules: []}
+} else if (channel == "email:list") {
+    {threads: [], next: null}
+} else if (channel == "email:thread") {
+    {messages: []}
+} else if (channel == "messaging:get-discord-access") {
+    {allowedRoles: []}
+} else if (channel == "messaging:start-whatsapp-link") {
+    {status: "idle", qr: null, code: null, workspaceId: null, error: null}
+} else if (channel == "storage:change-dashboard") {
+    {revision: 0, cards: []}
+} else if (channel == "remote-desktop:check-setup") {
+    {
+        platform: "linux",
+        hostName: "This Computer",
+        username: "you",
+        checkedAt: null,
+        screenRecording: "unavailable",
+        accessibility: "unavailable",
+        service: "unavailable",
+        displays: "unavailable",
+        guiSession: "unavailable",
+        restartRequired: false,
+        activeSessions: 0,
+        message: "Remote desktop is not available in the Photon port"
+    }
+} else if (channel == "app:set-provider-on" || channel == "app:set-provider-api-key" || channel == "app:set-provider-account-pool" || channel == "app:set-live-voice-account") {
+    {
+        phase: "ready",
+        cliVersion: null,
+        message: null,
+        auth: {kind: "photon"},
+        capabilities: {chat: "ready", browser: "ready", computerUse: "unavailable"},
+        providers: [],
+        fullAccess: true
+    }
+} else if (channel == "agent:interrupt") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = sanitize_id(get(p, "agentId") ?? "");
+    let trows2 = photon.sqlite.query(DB, "SELECT active_turn_id FROM projection_threads WHERE agent_id = '" + aid + "' LIMIT 1");
+    if (len(trows2) > 0 && (trows2[0].active_turn_id ?? null) != null) {
+        {error: "cannot interrupt a live Electron turn from the Photon port (stopped-app model)"}
+    } else {
+        null
+    }
 } else {
     {error: "unimplemented channel: " + channel}
 };
