@@ -198,10 +198,20 @@
     // streamed frame events (daemon WebKit session -> SSE ->
     // browser:live-view-event), same surface as the old Chromium
     // BrowserView — no external window.
-    if (channel === "browser:open" || channel === "browser:navigate" || channel === "browser:close" || channel === "browser:activate") {
-      invoke("browser:get-display-state").then(function (state) {
-        dispatchLocal("browser:display-state-event", state);
-      }).catch(function () {});
+    if (channel === "browser:open" || channel === "browser:navigate" || channel === "browser:close" || channel === "browser:activate" || channel === "browser:start-live-view") {
+      // The panel subscribes to display-state after mount; retry
+      // briefly so the synth lands once a listener exists.
+      var attempts = 0;
+      var tryDispatch = function () {
+        invoke("browser:get-display-state").then(function (state) {
+          if (listeners.has("browser:display-state-event")) {
+            dispatchLocal("browser:display-state-event", state);
+          } else if (attempts++ < 8) {
+            setTimeout(tryDispatch, 700);
+          }
+        }).catch(function () { if (attempts++ < 8) setTimeout(tryDispatch, 700); });
+      };
+      tryDispatch();
     }
   }
 

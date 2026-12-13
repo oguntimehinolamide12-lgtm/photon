@@ -47,6 +47,21 @@ Browser ──GET /apps/openbot/──► Photon daemon (static bundle, byte-saf
   app statics, byte-identical binary serving (no lossy UTF-8), no
   token in stdout.
 
+## Launching
+
+- **Photon Shell (recommended):** `openbot-photon` (desktop launcher
+  "OpenBot (Photon)") starts `tools/photon-shell.py` — a native
+  GTK/WebKitGTK window hosting this UI. The browser panel is a
+  **real embedded WebKit view** overlaid exactly on the panel
+  surface: fully interactive (click/type/scroll in-page), no
+  screenshots, no Chromium, no Snap (system WebKitGTK library).
+  Chat stays usable beside it; tab ownership badges come from the
+  same display-state the Electron app used.
+- **Browser tab:** `http://127.0.0.1:7420/apps/openbot/` in any
+  browser. The panel there shows streamed frames from the daemon's
+  WebKit render session (best-effort surface; the Shell is the
+  real live browser).
+
 ## Regenerate the bundle
 
 The 54 MB renderer bundle is gitignored (upstream PolyForm-Noncommercial
