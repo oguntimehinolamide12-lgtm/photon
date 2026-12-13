@@ -39,6 +39,21 @@ let sanitize_id = fn(s) {
     out
 };
 
+let sql_str = fn(s) { "'" + replace(s, "'", "''") + "'" };
+
+let b64url_encode = fn(text) {
+    let b = replace(replace(base64_encode(text), "+", "-"), "/", "_");
+    let end = len(b);
+    while (end > 0 && slice(b, end - 1, 1) == "=") { end = end - 1; }
+    slice(b, 0, end)
+};
+
+let b64url_decode = fn(text) {
+    let b = replace(replace(text, "-", "+"), "_", "/");
+    let pad = (4 - (len(b) % 4)) % 4;
+    base64_decode(b + repeat("=", pad))
+};
+
 let payload_text = photon.neon.payload() ?? "{}";
 let req = json_parse(payload_text);
 let channel = req.channel ?? "";
@@ -229,7 +244,42 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "remote-desktop:list") {
     []
 } else if (channel == "agent:list-models") {
-    []
+    // Real catalog: local OpenCode server (/api/model), text-output
+    // models only, mapped to OpenBot's provider/model id convention
+    // ("opencode/<modelID>" as stored in agent records). Falls back
+    // to the static trio when the catalog is unreachable.
+    let fallback = [
+        {provider: "opencode", id: "opencode/muse-ember-1.1-free", name: "Muse Ember 1.1 Free", description: "OpenCode free-tier model (current roster default)", defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"]},
+        {provider: "opencode", id: "auto", name: "OpenCode Auto", description: "OpenCode automatic model selection", defaultReasoningEffort: "medium", supportedReasoningEfforts: ["medium"]},
+        {provider: "copilot", id: "auto", name: "Copilot Auto", description: "GitHub Copilot automatic model selection", defaultReasoningEffort: "medium", supportedReasoningEfforts: ["medium"]}
+    ];
+    let catalog = [];
+    try {
+        let svc = json_parse(photon.fs.read("/home/ola/.local/state/opencode/service.json"));
+        let auth = base64_encode("opencode:" + svc.password);
+        let raw = photon.sys.exec(
+            "curl -s -m 10 -H 'Authorization: Basic " + auth + "' '" + svc.url + "/api/model'"
+        );
+        let parsed = json_parse(raw);
+        let all = if (type(parsed) == "ARRAY") { parsed } else { get(parsed, "data") ?? [] };
+        let text_models = filter(all, fn(m) {
+            let caps = get(m, "capabilities") ?? {};
+            let outs = get(caps, "output") ?? [];
+            "text" in outs
+        });
+        catalog = unique(map(slice(text_models, 0, 40), fn(m) {
+            let mid = get(m, "modelID") ?? get(m, "id") ?? "unknown";
+            {
+                provider: "opencode",
+                id: "opencode/" + mid,
+                name: mid,
+                description: "OpenCode catalog",
+                defaultReasoningEffort: "medium",
+                supportedReasoningEfforts: ["low", "medium", "high"]
+            }
+        }));
+    } catch (e) { catalog = []; }
+    if (len(catalog) > 0) { catalog } else { fallback }
 } else if (channel == "agent:list-conversation-reads") {
     {}
 } else if (channel == "agent:get-sidebar-layout") {
@@ -327,9 +377,17 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let aid0 = if (type(p0) == "STRING") { sanitize_id(p0) } else { sanitize_id(get(p0, "agentId") ?? "") };
     {agentId: aid0, tasks: [], limit: 16}
 } else if (channel == "agent:read-conversation-page") {
+    // Real paging with the app's own cursor format: base64url(JSON
+    // {version,groupStart,groupFirst,groupId,turnRank,createdAt,
+    // ordinal,messageId}); anchors: latest | before(cursor) |
+    // around(messageId). Order key = the six ORDER_KEY_COLUMNS.
     let scoped = args[0] ?? {};
     let p = scoped.payload ?? {};
     let agent_id = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let limit_raw = get(p, "limit") ?? 50;
+    let limit = if (type(limit_raw) == "INTEGER" && limit_raw >= 1 && limit_raw <= 100) { limit_raw } else { 50 };
+    let anchor = get(p, "anchor") ?? {};
+    let atype = get(anchor, "type") ?? "latest";
     let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
     let thread_id = "";
     let active_turn = null;
@@ -339,17 +397,76 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         active_turn = trows[0].active_turn_id;
         revision = trows[0].last_event_sequence ?? 0;
     }
-    let rows = photon.sqlite.query(DB, "SELECT message_json FROM projection_thread_messages WHERE thread_id = '" + thread_id + "' ORDER BY ordinal DESC LIMIT 51");
-    let has_older = len(rows) > 50;
-    let msgs = reverse(map(rows, fn(r) { json_parse(r.message_json ?? "{}"); }));
+    let col_list = "group_start, group_first, group_id, turn_rank, created_at, ordinal, message_id, message_json";
+    let order_desc = "ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC";
+    let key_tuple = fn(c) {
+        "(" + sql_str(c.groupStart ?? "") + ", " + str(c.groupFirst ?? 0) + ", " + sql_str(c.groupId ?? "") + ", " + str(c.turnRank ?? 0) + ", " + sql_str(c.createdAt ?? "") + ", " + str(c.ordinal ?? 0) + ", " + sql_str(c.messageId ?? "") + ")"
+    };
+    let where_key = "thread_id = " + sql_str(thread_id);
+    let page_error = "";
+    if (atype == "before") {
+        let cur = {};
+        try { cur = json_parse(b64url_decode(get(anchor, "cursor") ?? "")); } catch (e) { cur = {}; }
+        if (has(cur, "messageId")) {
+            where_key = where_key + " AND (group_start, group_first, group_id, turn_rank, created_at, ordinal, message_id) < " + key_tuple(cur);
+        }
+    } else if (atype == "around") {
+        let amid = sanitize_id(get(anchor, "messageId") ?? "");
+        let arows = photon.sqlite.query(DB, "SELECT group_start, group_first, group_id, turn_rank, created_at, ordinal, message_id FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " AND message_id = " + sql_str(amid) + " LIMIT 1");
+        if (len(arows) > 0) {
+            let arow = arows[0];
+            let acur = {
+                groupStart: arow.group_start, groupFirst: arow.group_first, groupId: arow.group_id,
+                turnRank: arow.turn_rank, createdAt: arow.created_at, ordinal: arow.ordinal, messageId: arow.message_id
+            };
+            where_key = where_key + " AND (group_start, group_first, group_id, turn_rank, created_at, ordinal, message_id) <= " + key_tuple(acur);
+        }
+    }
+    let rows = photon.sqlite.query(DB, "SELECT " + col_list + " FROM projection_thread_messages WHERE " + where_key + " " + order_desc + " LIMIT " + str(limit + 1));
+    let has_older = len(rows) > limit;
+    let take_rows = if (has_older) { slice(rows, 0, limit) } else { rows };
+    let asc_rows = reverse(take_rows);
+    let msgs = map(asc_rows, fn(r) { json_parse(r.message_json ?? "{}"); });
+    // References: reply targets outside the page (main does the same).
+    let page_ids = map(msgs, fn(m) { get(m, "id") ?? ""; });
+    let ref_ids = [];
+    for (m in msgs) {
+        let rid = get(m, "replyToMessageId") ?? null;
+        if (rid != null && !(rid in page_ids) && !(rid in ref_ids)) {
+            ref_ids = push(ref_ids, sanitize_id(rid));
+        }
+    }
+    let references = {};
+    if (len(ref_ids) > 0) {
+        let in_list = join(map(ref_ids, fn(x) { sql_str(x); }), ", ");
+        let refrows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " AND message_id IN (" + in_list + ")");
+        for (rr in refrows) {
+            references[rr.message_id] = json_parse(rr.message_json ?? "{}");
+        }
+    }
+    let older_cursor = null;
+    if (has_older && len(asc_rows) > 0) {
+        let first = asc_rows[0];
+        let cursor_rec = {
+            version: 2,
+            groupStart: first.group_start,
+            groupFirst: first.group_first,
+            groupId: first.group_id,
+            turnRank: first.turn_rank,
+            createdAt: first.created_at,
+            ordinal: first.ordinal,
+            messageId: first.message_id
+        };
+        older_cursor = b64url_encode(json_stringify(cursor_rec));
+    }
     {
         agentId: agent_id,
         threadId: if (thread_id == "") { null } else { thread_id },
         activeTurnId: active_turn,
         revision: revision,
-        messages: if (has_older) { slice(msgs, 1, 50) } else { msgs },
-        references: {},
-        pageInfo: {hasOlder: has_older, olderCursor: null}
+        messages: msgs,
+        references: references,
+        pageInfo: {hasOlder: has_older, olderCursor: older_cursor}
     }
 } else if (channel == "agent:get-usage") {
     {limits: []}

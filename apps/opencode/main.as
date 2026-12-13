@@ -17,9 +17,10 @@ let out = if (action == "models") {
     let svc = json_parse(photon.fs.read("/home/ola/.local/state/opencode/service.json"));
     let auth = base64_encode("opencode:" + svc.password);
     let raw = photon.sys.exec(
-        "curl -s -m 15 -H 'Authorization: Basic " + auth + "' '" + svc.url + "/api/model?types=llm'"
+        "curl -s -m 15 -H 'Authorization: Basic " + auth + "' '" + svc.url + "/api/model'"
     );
-    let models = json_parse(raw);
+    let parsed = json_parse(raw);
+    let models = if (type(parsed) == "ARRAY") { parsed } else { get(parsed, "data") ?? [] };
     map(models, fn(m) {
         let id = get(m, "modelID") ?? get(m, "id") ?? "?";
         {id: id, provider: get(m, "providerID") ?? "?"}
