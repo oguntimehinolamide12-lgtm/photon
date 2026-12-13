@@ -7,9 +7,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="${1:-${PREFIX:-$HOME/.local}}"
 
 cargo build --release --manifest-path "$ROOT/Cargo.toml" -p photon-daemon -p alloyscript-cli
-mkdir -p "$PREFIX/bin"
+mkdir -p "$PREFIX/bin" "$PREFIX/share/photon"
 install -m 0755 "$ROOT/target/release/photon" "$PREFIX/bin/photon"
 install -m 0755 "$ROOT/target/release/alloyscript" "$PREFIX/bin/alloyscript"
+install -m 0644 "$ROOT/scripts/webkit-render.py" "$PREFIX/share/photon/webkit-render.py"
 
 echo "installed: $PREFIX/bin/photon, $PREFIX/bin/alloyscript"
 echo "try: photon --version && photon doctor"

@@ -46,6 +46,51 @@
   window.__photonBridgeErrors = [];
   window.__photonTrace = [];
 
+  // Rewrite Electron custom-protocol media URLs to Photon attachment
+  // routes. Stored messages embed openbot-attachment://file/<id> and
+  // visual URLs; fetches and media elements are rewritten at the
+  // edge so the DB is never rewritten (read-side only).
+  function rewriteAttachUrl(u) {
+    if (typeof u !== "string") return u;
+    var m = u.match(/^openbot-(?:remote-)?attachment:\/\/(?:file\/)?(.+)$/);
+    if (m) return "/api/apps/openbot/attachment/" + encodeURIComponent(m[1]) + "?token=" + encodeURIComponent(TOKEN);
+    var v = u.match(/^openbot-(?:remote-)?visual:\/\/(?:file\/)?(.+)$/);
+    if (v) return "/api/apps/openbot/attachment/" + encodeURIComponent(v[1]) + "?token=" + encodeURIComponent(TOKEN);
+    return u;
+  }
+  var origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    if (typeof input === "string") {
+      var r = rewriteAttachUrl(input);
+      if (r !== input) input = r;
+    } else if (input && typeof input.url === "string") {
+      var r2 = rewriteAttachUrl(input.url);
+      if (r2 !== input.url) input = new Request(r2, input);
+    }
+    return origFetch(input, init);
+  };
+  function rewriteEl(el) {
+    try {
+      ["src", "href"].forEach(function (attr) {
+        var v = el.getAttribute && el.getAttribute(attr);
+        if (v) { var r = rewriteAttachUrl(v); if (r !== v) el.setAttribute(attr, r); }
+      });
+    } catch (e) { /* ignore */ }
+  }
+  try {
+    new MutationObserver(function (muts) {
+      for (var mut of muts) {
+        if (mut.type === "attributes") rewriteEl(mut.target);
+        else for (var n of mut.addedNodes) {
+          if (n.nodeType === 1) {
+            rewriteEl(n);
+            if (n.querySelectorAll) n.querySelectorAll("[src],[href]").forEach(rewriteEl);
+          }
+        }
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "href"] });
+  } catch (e) { /* observer unavailable: fetch rewrite still covers previews */ }
+
   function serialize(value) {
     if (value instanceof Uint8Array) {
       var bin = "";

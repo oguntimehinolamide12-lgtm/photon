@@ -14,8 +14,14 @@
 // only with the app stopped (or via OpenBot's Team API) — the
 // copy-lab gate decides before any write code lands.
 
-let DB = "/home/ola/.config/OpenBot/openbot.db";
-let CFG = "/home/ola/.config/OpenBot/";
+// Config discovery + schema pin (critic gate): paths come from the
+// daemon (env PHOTON_OPENBOT_DB/_CONFIG/_HOME overrides, else
+// ~/.config/OpenBot + ~/OpenBot). The port is pinned to the OpenBot
+// 0.84.0 schema (73); other versions refuse rather than guess.
+let PATHS = photon.openbot.paths();
+let DB = PATHS.db;
+let CFG = PATHS.configDir + "/";
+let PINNED_SCHEMA = 73;
 
 let read_json_file = fn(path) {
     let v = {};
@@ -40,7 +46,9 @@ let args = req.args ?? [];
 
 let runtime_ready = {phase: "ready", progress: null, message: null, version: null};
 
-let out = if (channel == "app:get-info") {
+let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
+    {error: "unsupported OpenBot schema version " + PATHS.schemaVersion + " (port pinned to " + PINNED_SCHEMA + ")"}
+} else if (channel == "app:get-info") {
     {name: "OpenBot", version: "0.84.0", platform: "linux", variant: "production"}
 } else if (channel == "app:get-setup-state") {
     let setup = read_json_file(CFG + "openbot-setup-v2.json");

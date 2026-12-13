@@ -712,6 +712,11 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
         String::from_utf8_lossy(&body).into_owned()
     };
 
+    if method == "GET" && path.starts_with("/api/apps/openbot/attachment/") {
+        handle_openbot_attachment(&mut stream, &path, &query, &headers, &ctx);
+        return;
+    }
+
     if method == "GET" && normalize(&path).ends_with("/events/stream") {
         if path.contains("/api/apps/") {
             handle_bridge_sse(&mut stream, &path, &query, &ctx);
@@ -741,6 +746,186 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
     let _ = stream.write_all(payload.as_bytes());
 }
 
+fn openbot_db_path() -> String {
+    std::env::var("PHOTON_OPENBOT_DB").unwrap_or_else(|_| {
+        format!(
+            "{}/.config/OpenBot/openbot.db",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    })
+}
+
+fn openbot_config_dir() -> String {
+    std::env::var("PHOTON_OPENBOT_CONFIG").unwrap_or_else(|_| {
+        format!(
+            "{}/.config/OpenBot",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    })
+}
+
+fn openbot_home_dir() -> String {
+    std::env::var("PHOTON_OPENBOT_HOME").unwrap_or_else(|_| {
+        format!("{}/OpenBot", std::env::var("HOME").unwrap_or_default())
+    })
+}
+
+/// Config discovery + schema pin for the OpenBot bridge backend.
+/// schemaVersion = max(schema_migrations.version), or -1 when the DB
+/// is unreachable. The port is pinned to OpenBot 0.84.0 / schema 73;
+/// main.as refuses to serve other versions.
+fn openbot_paths_record() -> alloyscript::Object {
+    let db = openbot_db_path();
+    let schema_version: i64 = match sqlite_query(
+        &db,
+        "SELECT COALESCE(MAX(version), -1) AS v FROM schema_migrations",
+    ) {
+        Ok(alloyscript::Object::Array(items)) => items
+            .first()
+            .cloned()
+            .and_then(|r| r.into_records_get("v"))
+            .and_then(|v| match v {
+                alloyscript::Object::Int(n) => Some(n),
+                _ => None,
+            })
+            .unwrap_or(-1),
+        _ => -1,
+    };
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("db".into(), alloyscript::Object::Str(db));
+    rec.insert(
+        "configDir".into(),
+        alloyscript::Object::Str(openbot_config_dir()),
+    );
+    rec.insert(
+        "homeDir".into(),
+        alloyscript::Object::Str(openbot_home_dir()),
+    );
+    rec.insert(
+        "schemaVersion".into(),
+        alloyscript::Object::Int(schema_version),
+    );
+    alloyscript::Object::Record(rec)
+}
+
+/// Attachment bytes for the rehosted OpenBot UI:
+/// GET /api/apps/openbot/attachment/<attachment_id>?token=<scoped>
+/// (media elements cannot send Authorization headers, hence the
+/// query token — scoped to this app only, like the SSE endpoint).
+/// Files are confined to the OpenBot home tree.
+fn handle_openbot_attachment(
+    stream: &mut TcpStream,
+    path: &str,
+    query: &str,
+    headers: &HashMap<String, String>,
+    ctx: &Arc<Ctx>,
+) {
+    let deny = |stream: &mut TcpStream, code: u16, reason: &str, body: &str| {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            code,
+            reason,
+            body.len(),
+            body
+        );
+    };
+    let qtoken = query_param(query, "token").unwrap_or_default();
+    let header_ok = headers.get("authorization").map(|s| s.as_str())
+        == Some(format!("Bearer {}", ctx.token).as_str())
+        || scoped_app_allowed(
+            headers.get("authorization").map(|s| s.as_str()),
+            "GET",
+            "/api/apps/openbot/attachment/x",
+            &ctx.token,
+        );
+    let query_ok = qtoken == ctx.token || qtoken == scoped_token(&ctx.token, "openbot");
+    if !header_ok && !query_ok {
+        deny(stream, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
+        return;
+    }
+    let id = path
+        .strip_prefix("/api/apps/openbot/attachment/")
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    // Attachment ids are UUIDs or composite thread keys; reject any
+    // path separators / traversal up front (parameterized SQL below
+    // handles the rest).
+    if id.is_empty()
+        || id.len() > 200
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':')
+    {
+        deny(stream, 400, "Bad Request", "{\"error\":\"bad attachment id\"}");
+        return;
+    }
+    let db = openbot_db_path();
+    let conn = match rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            deny(stream, 500, "Internal Server Error", &format!("{{\"error\":\"db: {}\"}}", e));
+            return;
+        }
+    };
+    let row = conn.query_row(
+        "SELECT path, name, metadata_json FROM projection_attachments WHERE attachment_id = ?1",
+        rusqlite::params![id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    );
+    let (file_path, _name, metadata) = match row {
+        Ok(r) => r,
+        Err(_) => {
+            deny(stream, 404, "Not Found", "{\"error\":\"attachment not found\"}");
+            return;
+        }
+    };
+    let canon_file = match std::fs::canonicalize(&file_path) {
+        Ok(p) => p,
+        Err(_) => {
+            deny(stream, 404, "Not Found", "{\"error\":\"attachment file missing\"}");
+            return;
+        }
+    };
+    let home = match std::fs::canonicalize(openbot_home_dir()) {
+        Ok(p) => p,
+        Err(_) => {
+            deny(stream, 500, "Internal Server Error", "{\"error\":\"openbot home missing\"}");
+            return;
+        }
+    };
+    if !canon_file.starts_with(&home) {
+        deny(stream, 403, "Forbidden", "{\"error\":\"attachment outside openbot home\"}");
+        return;
+    }
+    let bytes = match std::fs::read(&canon_file) {
+        Ok(b) => b,
+        Err(_) => {
+            deny(stream, 404, "Not Found", "{\"error\":\"attachment unreadable\"}");
+            return;
+        }
+    };
+    // Content-Type: prefer mimeType from stored metadata.
+    let mime = serde_json::from_str::<Value>(&metadata)
+        .ok()
+        .and_then(|v| v.get("mimeType").and_then(|m| m.as_str()).map(|s| s.to_string()));
+    let ct = mime.unwrap_or_else(|| {
+        app_content_type(canon_file.extension().and_then(|e| e.to_str())).to_string()
+    });
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
+        ct,
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&bytes);
+}
+
 /// Bridge event stream for hosted apps (the Electron ipcRenderer.on
 /// counterpart). Emits `data: {"channel": ..., "value": ...}` lines.
 /// App-specific event production is intentionally minimal here: the
@@ -766,12 +951,16 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
     );
     let _ = stream.flush();
     let presence_line = "data: {\"channel\":\"servers:presence\",\"value\":{\"serverId\":\"local\",\"snapshot\":{\"serverId\":\"local\",\"members\":[{\"id\":\"local-user\",\"username\":\"you\",\"email\":null,\"role\":\"owner\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"disabled\":false,\"online\":true,\"typingAgentId\":null}],\"updatedAt\":\"2026-12-13T00:00:00.000Z\"}}}\n\n";
+    let status_line = "data: {\"channel\":\"agent:event\",\"value\":{\"serverId\":\"local\",\"event\":{\"type\":\"status\",\"status\":{\"phase\":\"ready\",\"cliVersion\":null,\"message\":null,\"auth\":{\"kind\":\"photon\"},\"capabilities\":{\"chat\":\"ready\",\"browser\":\"ready\",\"computerUse\":\"unavailable\"},\"providers\":[],\"fullAccess\":true}}}}\n\n";
     if app == "openbot" {
         // Presence snapshot (shape per preload
         // decodeScopedTeamPresence). Emitted every cycle below, not
         // just on connect: the renderer subscribes after connecting,
         // and a one-shot snapshot races the subscription.
         if stream.write_all(presence_line.as_bytes()).is_err() {
+            return;
+        }
+        if stream.write_all(status_line.as_bytes()).is_err() {
             return;
         }
         let _ = stream.flush();
@@ -802,11 +991,10 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
                     {
                         if seq != last_seq {
                             last_seq = seq;
-                            let line = format!(
-                                "data: {{\"channel\":\"photon:seq\",\"value\":{}}}\n\n",
-                                seq
-                            );
-                            if stream.write_all(line.as_bytes()).is_err() {
+                            // DB advanced (Electron wrote): nudge the
+                            // renderer with a full agent status event;
+                            // views re-read on their own schedules.
+                            if stream.write_all(status_line.as_bytes()).is_err() {
                                 return;
                             }
                             let _ = stream.flush();
@@ -1929,6 +2117,21 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 [O::Str(url)] => browser_links(url),
                 _ => Err("photon.browser.links(url)".to_string()),
             },
+            "photon.browser.render" => match args.as_slice() {
+                [O::Str(url)] => browser_render(url, false),
+                _ => Err("photon.browser.render(url)".to_string()),
+            },
+            "photon.browser.screenshot" => match args.as_slice() {
+                [O::Str(url)] => browser_render(url, true).map(|rec| {
+                    rec.into_records_get("screenshotB64")
+                        .unwrap_or(alloyscript::Object::Null)
+                }),
+                _ => Err("photon.browser.screenshot(url)".to_string()),
+            },
+            "photon.openbot.paths" => match args.as_slice() {
+                [] => Ok(openbot_paths_record()),
+                _ => Err("photon.openbot.paths() takes no arguments".to_string()),
+            },
             "photon.neon.payload" => Ok(match &payload {
                 Some(text) => O::Str(text.clone()),
                 None => O::Null,
@@ -2691,6 +2894,159 @@ fn browser_links(url: &str) -> Result<alloyscript::Object, String> {
         rest = &seg[gt + 1..];
     }
     Ok(alloyscript::Object::Array(out))
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn webkit_helper_path() -> Option<String> {
+    if let Ok(p) = std::env::var("PHOTON_WEBKIT_HELPER") {
+        if !p.is_empty() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    for cand in [
+        format!("{}/.local/share/photon/webkit-render.py", home),
+        "scripts/webkit-render.py".to_string(),
+        format!("{}/share/photon/webkit-render.py", home).replace("/share/photon/", "/.local/share/photon/"),
+    ] {
+        if std::path::Path::new(&cand).exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Live-render escalation for the agent browser: runs the page in a
+/// transient WebKitGTK webview (real JS, non-Chromium) via the
+/// python helper, returning extracted text/links or a PNG screenshot
+/// (base64). The helper process exits after the call — no standing
+/// browser process. SSRF guard runs before spawn; the webview itself
+/// follows redirects inside WebKit (residual risk noted: final-URL
+/// is reported back in the result for auditing).
+fn browser_render(url: &str, screenshot: bool) -> Result<alloyscript::Object, String> {
+    let url = browser_guard_url(url)?;
+    let helper = webkit_helper_path()
+        .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
+    let tmp_png = std::env::temp_dir().join(format!(
+        "photon-shot-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cmd = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
+        let mut c = std::process::Command::new("xvfb-run");
+        c.arg("-a").arg("python3").arg(&helper).arg(&url);
+        c
+    } else {
+        let mut c = std::process::Command::new("python3");
+        c.arg(&helper).arg(&url);
+        c
+    };
+    if screenshot {
+        cmd.arg("screenshot").arg(tmp_png.to_string_lossy().to_string());
+    } else {
+        cmd.arg("text");
+    }
+    cmd.arg("30");
+    let output = cmd.output().map_err(|e| format!("spawn webkit helper: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let last_line = stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with('{'))
+        .last()
+        .ok_or_else(|| {
+            format!(
+                "webkit helper produced no JSON (stderr: {})",
+                String::from_utf8_lossy(&output.stderr).trim().chars().take(300).collect::<String>()
+            )
+        })?
+        .to_string();
+    let value: Value =
+        serde_json::from_str(&last_line).map_err(|e| format!("webkit helper JSON: {}", e))?;
+    if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!(
+            "webkit render failed: {}",
+            value.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+        ));
+    }
+    let get_str = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("title".into(), alloyscript::Object::Str(get_str("title")));
+    rec.insert(
+        "url".into(),
+        alloyscript::Object::Str(value.get("url").and_then(|v| v.as_str()).unwrap_or(&url).to_string()),
+    );
+    rec.insert(
+        "text".into(),
+        alloyscript::Object::Str(get_str("text").chars().take(60_000).collect()),
+    );
+    let links: Vec<alloyscript::Object> = value
+        .get("links")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    let mut lr: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+                    lr.insert(
+                        "text".into(),
+                        alloyscript::Object::Str(
+                            item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        ),
+                    );
+                    lr.insert(
+                        "href".into(),
+                        alloyscript::Object::Str(
+                            item.get("href").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        ),
+                    );
+                    alloyscript::Object::Record(lr)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rec.insert("links".into(), alloyscript::Object::Array(links));
+    if screenshot {
+        let bytes = std::fs::read(&tmp_png).map_err(|e| format!("read screenshot: {}", e))?;
+        let _ = std::fs::remove_file(&tmp_png);
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("screenshot too large".to_string());
+        }
+        rec.insert(
+            "screenshotB64".into(),
+            alloyscript::Object::Str(base64_encode_bytes(&bytes)),
+        );
+    }
+    Ok(alloyscript::Object::Record(rec))
 }
 
 fn max_working() -> usize {

@@ -261,6 +261,11 @@ Core-provided anywhere: `photon.log(...)` (tagged host output),
   private/loopback/CGNAT/doc-range addresses rejected (pinned-IP
   connect, per-redirect re-validation; `PHOTON_BROWSER_ALLOW_PRIVATE=1`
   opts out)
+- `photon.browser.render(url)` → `{title, url, text, links}` from a
+  live WebKitGTK render (real JS execution, transient helper process);
+  `photon.browser.screenshot(url)` → base64 PNG string
+- `photon.openbot.paths()` → `{db, configDir, homeDir, schemaVersion}`
+  for the OpenBot port (env `PHOTON_OPENBOT_DB/_CONFIG/_HOME` overrides)
 
 Hosted apps receive an **app-scoped token** in place of the master
 token (`__PHOTON_TOKEN__` injection): derived per app, accepted only

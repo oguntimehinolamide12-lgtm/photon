@@ -29,7 +29,18 @@ Browser ──GET /apps/openbot/──► Photon daemon (static bundle, byte-saf
   `projection_thread_messages`, queues/waits/pins empties, connector
   statuses, storage, presence snapshots).
 - Events: daemon SSE at `/api/apps/openbot/events/stream` delivers
-  `servers:presence` snapshots and DB-sequence heartbeats.
+  `servers:presence` snapshots, full agent `status` events on connect
+  and on DB sequence advance.
+- Attachments: `openbot-attachment://file/<id>` URLs (stored messages,
+  previews) are rewritten by the bridge to
+  `/api/apps/openbot/attachment/<id>?token=<scoped>`; the daemon
+  serves bytes confined to `~/OpenBot` (parameterized SQL, 401 without
+  token). DB content itself is never rewritten.
+- Config discovery + schema pin: `photon.openbot.paths()` resolves
+  DB/config/home (env overrides `PHOTON_OPENBOT_DB/_CONFIG/_HOME`)
+  and the schema version; `main.as` refuses to serve unless the DB
+  is at the pinned OpenBot 0.84.0 schema (73). The extractor likewise
+  refuses mismatched bundle versions.
 - Security: hosted pages receive an **app-scoped token** (derived from
   the master token, accepted only for this app's run/attachment/event
   endpoints — never `/api/eval` or generic host APIs), CSP headers on
@@ -73,15 +84,13 @@ next step behind the same API.
   OpenBot's own Team API (loopback :38313, keypair/session auth —
   replication spike pending). Sending messages from the port is the
   next gate; until then the port is a faithful read mirror.
-- Attachment/custom-scheme URLs (`openbot-attachment://…`,
-  `openbot-avatar://…`) in stored messages are not yet rewritten to
-  Photon routes — affected previews render broken until the
-  attachment endpoint lands.
-- Live agent events beyond presence/sequence heartbeats are not yet
-  translated; refresh shows current DB state, streaming updates are
-  partial.
+- Live agent events: presence + full-status events stream on DB
+  changes; granular turn/message delta translation
+  (`conversation.snapshot-updated` etc.) is partial — views refresh
+  on status nudges and navigation, not per-token.
+- `openbot-avatar://` / server-logo custom-scheme URLs have no
+  endpoint yet (avatars render via seed fallback in most views).
 - Cua-driver computer-use is untouched (separate later build).
-- Hardcoded local paths (`~/.config/OpenBot/...`) in `main.as` —
-  single-machine port, config discovery is future work.
-- Version-locked to OpenBot 0.84.0 / DB schema 73; an upstream update
-  requires re-extraction and decoder re-verification.
+- Version-locked to OpenBot 0.84.0 / DB schema 73 (enforced at
+  runtime); an upstream update requires re-extraction, decoder
+  re-verification, and a pin bump.

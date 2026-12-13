@@ -42,16 +42,53 @@ def asar_files(asar_path):
     return data_start, list(walk(doc))
 
 
+PINNED_VERSION = "0.84.0"
+
+
+def asar_package_version(asar_path):
+    data_start, files = asar_files(asar_path)
+    for rel, off, size in files:
+        if rel == "package.json":
+            with open(asar_path, "rb") as f:
+                f.seek(data_start + off)
+                import json
+
+                return json.loads(f.read(size).decode("utf-8", "replace")).get("version")
+    return None
+
+
 def main():
     if not os.path.exists(APPIMAGE):
         sys.exit(f"AppImage not found: {APPIMAGE}")
-    mount = None
+    # Deterministic mount selection: prefer a mount whose asar
+    # package.json version matches the pin (stale mounts from crashed
+    # AppImages must not silently win).
+    candidates = []
     for cand in os.listdir("/tmp"):
         if cand.startswith(".mount_OpenBo") and os.path.exists(
             os.path.join("/tmp", cand, "resources", "app.asar")
         ):
-            mount = os.path.join("/tmp", cand)
-            break
+            candidates.append(os.path.join("/tmp", cand))
+    mount = None
+    for cand in candidates:
+        try:
+            if asar_package_version(os.path.join(cand, "resources", "app.asar")) == PINNED_VERSION:
+                mount = cand
+                break
+        except Exception:
+            continue
+    if mount is None and candidates:
+        found = None
+        try:
+            found = asar_package_version(os.path.join(candidates[0], "resources", "app.asar"))
+        except Exception:
+            pass
+        if found != PINNED_VERSION and os.environ.get("OPENBOT_EXTRACT_FORCE") != "1":
+            sys.exit(
+                f"refusing extract: mounted OpenBot version {found!r} != pinned {PINNED_VERSION!r} "
+                "(set OPENBOT_EXTRACT_FORCE=1 to override)"
+            )
+        mount = candidates[0]
     tmpdir = None
     if mount is None:
         tmpdir = tempfile.mkdtemp(prefix="openbot-extract-")
