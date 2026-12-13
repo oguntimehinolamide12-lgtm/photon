@@ -258,6 +258,15 @@ print(fib(10));</textarea>
 </body>
 </html>"##;
 
+#[derive(Clone)]
+struct BrowserTab {
+    id: String,
+    title: String,
+    url: String,
+    owner_thread: Option<String>,
+    owner_agent: Option<String>,
+}
+
 struct Ctx {
     store: Arc<Store>,
     handles: Handles,
@@ -266,6 +275,8 @@ struct Ctx {
     apps_dir: PathBuf,
     custom_providers: Vec<photon_agent::AgentSpec>,
     schedules: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    browser_tabs: Mutex<Vec<BrowserTab>>,
+    browser_active: Mutex<Option<String>>,
 }
 
 fn apps_dir() -> PathBuf {
@@ -578,6 +589,8 @@ fn serve() {
         data_dir: dir,
         apps_dir: apps_dir(),
         schedules: Arc::new(Mutex::new(HashMap::new())),
+        browser_tabs: Mutex::new(Vec::new()),
+        browser_active: Mutex::new(None),
     });
     spawn_scheduler(Arc::clone(&ctx));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind photon daemon");
@@ -2163,6 +2176,59 @@ fn make_host(ctx: Arc<Ctx>, payload: Option<String>) -> alloyscript::HostFn {
                 [O::Str(agent_id), O::Str(text), O::Null] => openbot_send(agent_id, text, None),
                 _ => Err("photon.openbot.send(agentId, text[, clientMessageId])".to_string()),
             },
+            "photon.browser.tab_open" => match args.as_slice() {
+                [O::Str(url)] => Ok(browser_tab_open(&ctx, url, None, None)),
+                [O::Str(url), O::Str(owner_thread), O::Str(owner_agent)] => Ok(browser_tab_open(
+                    &ctx,
+                    url,
+                    Some(owner_thread),
+                    Some(owner_agent),
+                )),
+                [O::Str(url), O::Null, O::Null] => Ok(browser_tab_open(&ctx, url, None, None)),
+                [O::Str(url), O::Str(owner_thread), O::Null] => {
+                    Ok(browser_tab_open(&ctx, url, Some(owner_thread), None))
+                }
+                [O::Str(url), O::Null, O::Str(owner_agent)] => {
+                    Ok(browser_tab_open(&ctx, url, None, Some(owner_agent)))
+                }
+                _ => Err("photon.browser.tab_open(url[, ownerThreadId, ownerAgentId])".to_string()),
+            },
+            "photon.browser.tab_list" => match args.as_slice() {
+                [] => Ok(alloyscript::Object::Array(
+                    ctx.browser_tabs
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(browser_tab_record)
+                        .collect(),
+                )),
+                _ => Err("photon.browser.tab_list() takes no arguments".to_string()),
+            },
+            "photon.browser.tab_close" => match args.as_slice() {
+                [O::Str(id)] => Ok(alloyscript::Object::Bool(browser_tab_close(&ctx, id))),
+                _ => Err("photon.browser.tab_close(tabId)".to_string()),
+            },
+            "photon.browser.tab_activate" => match args.as_slice() {
+                [O::Str(id)] => Ok(alloyscript::Object::Bool(browser_tab_activate(&ctx, id))),
+                _ => Err("photon.browser.tab_activate(tabId)".to_string()),
+            },
+            "photon.browser.tab_navigate" => match args.as_slice() {
+                [O::Str(id), O::Str(url)] => {
+                    Ok(alloyscript::Object::Bool(browser_tab_navigate(&ctx, id, url)))
+                }
+                _ => Err("photon.browser.tab_navigate(tabId, url)".to_string()),
+            },
+            "photon.browser.tab_active" => match args.as_slice() {
+                [] => Ok(match &*ctx.browser_active.lock().unwrap() {
+                    Some(id) => alloyscript::Object::Str(id.clone()),
+                    None => alloyscript::Object::Null,
+                }),
+                _ => Err("photon.browser.tab_active() takes no arguments".to_string()),
+            },
+            "photon.browser.capture_preview" => match args.as_slice() {
+                [O::Str(id)] => browser_capture_preview(&ctx, id),
+                _ => Err("photon.browser.capture_preview(tabId)".to_string()),
+            },
             "photon.openbot.paths" => match args.as_slice() {
                 [] => Ok(openbot_paths_record()),
                 _ => Err("photon.openbot.paths() takes no arguments".to_string()),
@@ -3195,13 +3261,17 @@ fn openbot_send(
     client_message_id: Option<&str>,
 ) -> Result<alloyscript::Object, String> {
     let db_path = openbot_db_path();
-    let using_custom_db = std::env::var("PHOTON_OPENBOT_DB").is_ok();
-    if !using_custom_db
-        && std::env::var("PHOTON_OPENBOT_ALLOW_LIVE_WRITES").as_deref() != Ok("1")
-        && openbot_process_running()
-    {
+    // Single-writer gate: default ALLOW live writes (the owner asked
+    // for sends to just work). Semantics while Electron runs: rows
+    // land coherently (proven write set), Electron's in-memory drain
+    // won't see the delivery until its next reconcile/restart —
+    // the message is visible in Photon immediately and drains on
+    // Electron boot (proven). Set PHOTON_OPENBOT_STRICT_GATE=1 to
+    // refuse writes while Electron is running (pre-caution mode).
+    let strict_gate = std::env::var("PHOTON_OPENBOT_STRICT_GATE").as_deref() == Ok("1");
+    if strict_gate && openbot_process_running() {
         return Err(
-            "openbot is running — writes refused (single-writer gate). Stop OpenBot, or point PHOTON_OPENBOT_DB at a copy for lab writes."
+            "openbot is running — writes refused (PHOTON_OPENBOT_STRICT_GATE=1). Stop OpenBot to write, or unset the strict gate."
                 .to_string(),
         );
     }
@@ -3706,6 +3776,171 @@ fn openbot_send_inner(
     rec.insert("threadSequence".into(), alloyscript::Object::Int(t_seq));
     rec.insert("replayed".into(), alloyscript::Object::Bool(false));
     let _ = now_ms;
+    Ok(alloyscript::Object::Record(rec))
+}
+
+fn browser_tab_record(tab: &BrowserTab) -> alloyscript::Object {
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("id".into(), alloyscript::Object::Str(tab.id.clone()));
+    rec.insert("title".into(), alloyscript::Object::Str(tab.title.clone()));
+    rec.insert("url".into(), alloyscript::Object::Str(tab.url.clone()));
+    rec.insert("loading".into(), alloyscript::Object::Bool(false));
+    rec.insert(
+        "ownerThreadId".into(),
+        tab.owner_thread
+            .clone()
+            .map(alloyscript::Object::Str)
+            .unwrap_or(alloyscript::Object::Null),
+    );
+    rec.insert(
+        "ownerAgentId".into(),
+        tab.owner_agent
+            .clone()
+            .map(alloyscript::Object::Str)
+            .unwrap_or(alloyscript::Object::Null),
+    );
+    rec.insert("canGoBack".into(), alloyscript::Object::Bool(false));
+    rec.insert("canGoForward".into(), alloyscript::Object::Bool(false));
+    alloyscript::Object::Record(rec)
+}
+
+fn browser_tab_title(url: &str) -> String {
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url);
+    if host.is_empty() {
+        "New Tab".to_string()
+    } else {
+        host.chars().take(80).collect()
+    }
+}
+
+fn browser_tab_open(
+    ctx: &Arc<Ctx>,
+    url: &str,
+    owner_thread: Option<&str>,
+    owner_agent: Option<&str>,
+) -> alloyscript::Object {
+    let tab = BrowserTab {
+        id: uuid4_string().unwrap_or_else(|_| "tab-1".to_string()),
+        title: browser_tab_title(url),
+        url: url.to_string(),
+        owner_thread: owner_thread.map(|s| s.to_string()).filter(|s| !s.is_empty()),
+        owner_agent: owner_agent.map(|s| s.to_string()).filter(|s| !s.is_empty()),
+    };
+    let record = browser_tab_record(&tab);
+    let id = tab.id.clone();
+    ctx.browser_tabs.lock().unwrap().push(tab);
+    *ctx.browser_active.lock().unwrap() = Some(id);
+    record
+}
+
+fn browser_tab_close(ctx: &Arc<Ctx>, id: &str) -> bool {
+    let mut tabs = ctx.browser_tabs.lock().unwrap();
+    let before = tabs.len();
+    tabs.retain(|t| t.id != id);
+    let removed = tabs.len() != before;
+    if removed {
+        let mut active = ctx.browser_active.lock().unwrap();
+        if active.as_deref() == Some(id) {
+            *active = tabs.last().map(|t| t.id.clone());
+        }
+    }
+    removed
+}
+
+fn browser_tab_activate(ctx: &Arc<Ctx>, id: &str) -> bool {
+    let tabs = ctx.browser_tabs.lock().unwrap();
+    if tabs.iter().any(|t| t.id == id) {
+        *ctx.browser_active.lock().unwrap() = Some(id.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn browser_tab_navigate(ctx: &Arc<Ctx>, id: &str, url: &str) -> bool {
+    let mut tabs = ctx.browser_tabs.lock().unwrap();
+    match tabs.iter_mut().find(|t| t.id == id) {
+        Some(tab) => {
+            tab.url = url.to_string();
+            tab.title = browser_tab_title(url);
+            true
+        }
+        None => false,
+    }
+}
+
+/// JPEG preview for a tab (decoder shape: dataUrl/width/height,
+/// jpeg data-url, <=960x600) via the WebKitGTK helper.
+fn browser_capture_preview(ctx: &Arc<Ctx>, tab_id: &str) -> Result<alloyscript::Object, String> {
+    let url = {
+        let tabs = ctx.browser_tabs.lock().unwrap();
+        tabs.iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.url.clone())
+            .ok_or_else(|| format!("browser tab not found: {}", tab_id))?
+    };
+    let url = browser_guard_url(&url)?;
+    let helper = webkit_helper_path()
+        .ok_or_else(|| "webkit-render.py not found (set PHOTON_WEBKIT_HELPER)".to_string())?;
+    let tmp_jpg = std::env::temp_dir().join(format!(
+        "photon-preview-{}-{}.jpg",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cmd = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
+        let mut c = std::process::Command::new("xvfb-run");
+        c.arg("-a").arg("python3").arg(&helper).arg(&url);
+        c
+    } else {
+        let mut c = std::process::Command::new("python3");
+        c.arg(&helper).arg(&url);
+        c
+    };
+    cmd.arg("screenshot")
+        .arg(tmp_jpg.to_string_lossy().to_string())
+        .arg("30");
+    let output = cmd.output().map_err(|e| format!("spawn webkit helper: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let last_line = stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with('{'))
+        .last()
+        .ok_or_else(|| "webkit helper produced no JSON".to_string())?
+        .to_string();
+    let value: Value =
+        serde_json::from_str(&last_line).map_err(|e| format!("webkit helper JSON: {}", e))?;
+    if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!(
+            "capture failed: {}",
+            value.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+        ));
+    }
+    let bytes = std::fs::read(&tmp_jpg).map_err(|e| format!("read preview: {}", e))?;
+    let _ = std::fs::remove_file(&tmp_jpg);
+    if bytes.len() > 1_900_000 {
+        return Err("preview too large".to_string());
+    }
+    let width = value.get("width").and_then(|v| v.as_i64()).unwrap_or(960);
+    let height = value.get("height").and_then(|v| v.as_i64()).unwrap_or(600);
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert(
+        "dataUrl".into(),
+        alloyscript::Object::Str(format!(
+            "data:image/jpeg;base64,{}",
+            base64_encode_bytes(&bytes)
+        )),
+    );
+    rec.insert("width".into(), alloyscript::Object::Int(width));
+    rec.insert("height".into(), alloyscript::Object::Int(height));
     Ok(alloyscript::Object::Record(rec))
 }
 

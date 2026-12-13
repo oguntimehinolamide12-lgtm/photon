@@ -309,8 +309,60 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     {agents: []}
 } else if (channel == "agent:notification-levels:list") {
     {server: null, agents: []}
+} else if (channel == "browser:open") {
+    let raw = args[0] ?? {};
+    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    let url = get(p, "url") ?? "about:blank";
+    let tab = photon.browser.tab_open(url, get(p, "ownerThreadId") ?? null, get(p, "ownerAgentId") ?? null);
+    if ((get(p, "focus") ?? true) == true) {
+        photon.browser.tab_activate(tab.id);
+    }
+    tab
+} else if (channel == "browser:list-tabs") {
+    photon.browser.tab_list()
+} else if (channel == "browser:activate") {
+    let raw = args[0] ?? {};
+    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    photon.browser.tab_activate(get(p, "tabId") ?? "");
+    null
+} else if (channel == "browser:close") {
+    let raw = args[0] ?? {};
+    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    photon.browser.tab_close(get(p, "tabId") ?? "");
+    null
+} else if (channel == "browser:navigate") {
+    let raw = args[0] ?? {};
+    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    photon.browser.tab_navigate(get(p, "tabId") ?? "", get(p, "url") ?? "about:blank");
+    null
+} else if (channel == "browser:reload") {
+    null
+} else if (channel == "browser:stop") {
+    null
+} else if (channel == "browser:take-control") {
+    null
+} else if (channel == "browser:release-control") {
+    null
+} else if (channel == "browser:start-live-view") {
+    null
+} else if (channel == "browser:stop-live-view") {
+    null
+} else if (channel == "browser:teach-start") {
+    null
+} else if (channel == "browser:teach-stop") {
+    []
+} else if (channel == "browser:capture-preview") {
+    let raw = args[0] ?? {};
+    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    photon.browser.capture_preview(get(p, "tabId") ?? "")
+} else if (channel == "browser:open-picture-in-picture" || channel == "browser:window-open") {
+    {x: 0, y: 0, width: 960, height: 600}
+} else if (channel == "browser:local-sign-in-finish") {
+    null
+} else if (channel == "browser:element-notes-take") {
+    []
 } else if (channel == "browser:get-display-state") {
-    {tabs: [], activeTabId: null}
+    {tabs: photon.browser.tab_list(), activeTabId: photon.browser.tab_active()}
 } else if (channel == "browser:get-control-state") {
     {sessions: []}
 } else if (channel == "agent:get-runtime-snapshot") {
