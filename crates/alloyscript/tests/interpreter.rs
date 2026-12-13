@@ -611,6 +611,348 @@ fn json_and_functional_stdlib() {
 }
 
 #[test]
+fn syntax_round2_operators_and_control() {
+    // null literal + null-coalescing + ternary.
+    assert_eq!(eval_display("null;"), "null");
+    eval_int("let x = null; (x ?? 41) + 1;", 42);
+    eval_int("let x = 7; x ?? 41;", 7);
+    assert_eq!(eval_display("true ? \"yes\" : \"no\";"), "yes");
+    assert_eq!(eval_display("1 > 2 ? \"yes\" : \"no\";"), "no");
+    // Word operators.
+    assert_eq!(eval_display("true and false;"), "false");
+    assert_eq!(eval_display("false or true;"), "true");
+    assert_eq!(eval_display("not false;"), "true");
+    // else-if chains.
+    eval_int(
+        "let x = 2; if (x == 1) { 10 } else if (x == 2) { 20 } else { 30 };",
+        20,
+    );
+    eval_int(
+        "let x = 9; if (x == 1) { 10 } else if (x == 2) { 20 } else { 30 };",
+        30,
+    );
+    // Compound assignment + ++/-- (pre and post).
+    eval_int("let x = 10; x += 5; x -= 3; x *= 2; x /= 4; x;", 6);
+    eval_int("let x = 5; let old = x++; old * 100 + x;", 506);
+    eval_int("let x = 5; ++x;", 6);
+    eval_int("let x = 5; --x;", 4);
+    eval_int("let x = 5; x--; x;", 4);
+    // loop { } with break.
+    eval_int("let n = 0; loop { n += 1; if (n >= 4) { break; } }; n;", 4);
+}
+
+#[test]
+fn bitwise_and_power() {
+    eval_int("12 & 10;", 8);
+    eval_int("12 | 10;", 14);
+    eval_int("12 ^ 10;", 6);
+    eval_int("~5;", -6);
+    eval_int("1 << 10;", 1024);
+    eval_int("256 >> 4;", 16);
+    eval_int("2 ** 10;", 1024);
+    eval_int("2 ** 3 ** 2;", 512); // right-associative
+    eval_int("-2 ** 2;", -4); // unary binds looser than **
+    eval_int("(-2) ** 2;", 4);
+    assert_eq!(eval_display("2.0 ** 0.5 > 1.41;"), "true");
+    assert!(eval_source("1 << 64;").is_err());
+    assert!(eval_source("1.5 & 2;").is_err());
+}
+
+#[test]
+fn literals_and_comments_round2() {
+    // Block comments, backtick and single-quoted strings.
+    eval_int("let x = /* multi\nline */ 41 + 1; x;", 42);
+    assert_eq!(eval_display("`tpl ${1 + 1}`;"), "tpl 2");
+    assert_eq!(eval_display("'single';"), "single");
+    assert_eq!(eval_display("'it\\'s';"), "it's");
+    // \x and \u escapes.
+    assert_eq!(eval_display("\"\\x41\\x42\";"), "AB");
+    assert_eq!(eval_display("\"\\u{41}BC\";"), "ABC");
+    assert_eq!(eval_display("\"\\u0041\";"), "A");
+    // Underscore separators and radix literals.
+    eval_int("1_000 + 0b1010 + 0o17;", 1025);
+    // Record shorthand + quoted keys + trailing commas everywhere.
+    assert_eq!(eval_display("let a = 1; let b = 2; {a, b};"), "{a: 1, b: 2}");
+    eval_int("let r = {\"my key\": 7,}; r[\"my key\"];", 7);
+    eval_int("[1, 2, 3,][2];", 3);
+    eval_int("len([1, 2,]);", 2);
+}
+
+#[test]
+fn destructuring_and_match() {
+    eval_int("let [a, b] = [3, 4]; a * 10 + b;", 34);
+    eval_int("let [head, ...tail] = [1, 2, 3, 4]; head * 100 + len(tail);", 103);
+    eval_int("let {x, y: z} = {x: 5, y: 6}; x * 10 + z;", 56);
+    eval_int("let {x, ...rest} = {x: 1, y: 2, z: 3}; len(rest);", 2);
+    eval_int("let {a, b} = {a: 1, b: 2}; a + b;", 3);
+    // Destructuring assignment (no let).
+    eval_int("let a = 0; let b = 0; [a, b] = [7, 8]; a * 10 + b;", 78);
+    eval_int("let x = 0; let y = 0; {x, y} = {x: 3, y: 4}; x * 10 + y;", 34);
+    // Literal pattern in let must match.
+    assert!(eval_source("let [1, x] = [2, 9];").is_err());
+    eval_int("let [1, x] = [1, 9]; x;", 9);
+
+    // match: literals, bindings, guards, array/record patterns, wildcard.
+    assert_eq!(eval_display("match (3) { 1 => \"one\", 3 => \"three\", _ => \"other\" };"), "three");
+    assert_eq!(eval_display("match (9) { 1 => \"one\", _ => \"other\" };"), "other");
+    eval_int("match (5) { n when n > 3 => n * 2, _ => 0 };", 10);
+    eval_int("match ([1, 2]) { [a, b] => a + b, _ => 0 };", 3);
+    eval_int("match ({v: 42}) { {v: n} => n, _ => 0 };", 42);
+    assert_eq!(eval_display("match (\"go\") { \"go\" => 1, _ => 0 };"), "1");
+    assert_eq!(eval_display("match (null) { null => \"nil\", _ => \"val\" };"), "nil");
+    let err = eval_source("match (5) { 1 => \"one\" };").unwrap_err();
+    assert!(err.contains("non-exhaustive"), "unexpected error: {}", err);
+}
+
+#[test]
+fn functions_round2() {
+    // Defaults (may reference earlier params) + variadic rest.
+    eval_int("let f = fn(a, b = a * 2) { a + b; }; f(3);", 9);
+    eval_int("let f = fn(a, b = 10) { a + b; }; f(1, 2);", 3);
+    eval_int("let f = fn(...xs) { len(xs); }; f(1, 2, 3);", 3);
+    eval_int("let f = fn(a, ...xs) { a + len(xs); }; f(10, 1, 2);", 12);
+    // Arrow bodies.
+    eval_int("let f = fn(x) => x * 3; f(7);", 21);
+    eval_int("map([1, 2], fn(x) => x + 1)[1];", 3);
+    // Spread into calls and array literals.
+    eval_int("let add3 = fn(a, b, c) { a + b + c; }; add3(...[1, 2, 3]);", 6);
+    assert_eq!(eval_display("[0, ...[1, 2], 3];"), "[0, 1, 2, 3]");
+    assert_eq!(eval_display("[...\"ab\"];"), "[a, b]");
+    // Arity errors still say so.
+    let err = eval_source("let f = fn(a, b) { a }; f(1);").unwrap_err();
+    assert!(err.contains("wrong number of arguments"), "unexpected: {}", err);
+    let err = eval_source("let f = fn(a, b = 1) { a }; f();").unwrap_err();
+    assert!(err.contains("wrong number of arguments"), "unexpected: {}", err);
+    // Non-default after default is a parse error.
+    assert!(eval_source("let f = fn(a = 1, b) { a };").is_err());
+}
+
+#[test]
+fn assignment_paths_and_equality() {
+    // Nested index/member assignment through variables.
+    eval_int("let a = [[1, 2], [3, 4]]; a[1][0] = 99; a[1][0];", 99);
+    eval_int("let r = {sub: {n: 1}}; r.sub.n = 42; r.sub.n;", 42);
+    eval_int("let r = {n: 1}; r.n += 9; r.n;", 10);
+    eval_int("let a = [5]; a[0]++; a[0];", 6);
+    eval_int("let r = {items: [0]}; r.items[0] = 7; r.items[0];", 7);
+    // Deep equality.
+    assert_eq!(eval_display("[1, [2, 3]] == [1, [2, 3]];"), "true");
+    assert_eq!(eval_display("[1, 2] == [1, 3];"), "false");
+    assert_eq!(eval_display("{a: 1, b: [2]} == {b: [2], a: 1};"), "true");
+    assert_eq!(eval_display("1 == 1.0;"), "true");
+    assert_eq!(eval_display("null == null;"), "true");
+    assert_eq!(eval_display("null == 0;"), "false");
+    // String ordering + membership operator.
+    assert_eq!(eval_display("\"apple\" < \"banana\";"), "true");
+    assert_eq!(eval_display("\"b\" >= \"a\";"), "true");
+    assert_eq!(eval_display("3 in [1, 2, 3];"), "true");
+    assert_eq!(eval_display("9 in [1, 2, 3];"), "false");
+    assert_eq!(eval_display("\"ell\" in \"hello\";"), "true");
+    assert_eq!(eval_display("\"x\" in {x: 1};"), "true");
+    assert_eq!(eval_display("\"y\" in {x: 1};"), "false");
+    // Optional member on null.
+    assert_eq!(eval_display("let r = null; r?.field;"), "null");
+    assert_eq!(eval_display("let r = {field: 8}; r?.field;"), "8");
+}
+
+#[test]
+fn for_loops_round2() {
+    eval_int("let s = 0; for (i, v in [10, 20, 30]) { s += i * v; }; s;", 80);
+    assert_eq!(eval_display("let s = \"\"; for (k in {b: 1, a: 2}) { s += k; }; s;"), "ab");
+    eval_int("let s = 0; for (i in 4) { s += i; }; s;", 6);
+}
+
+#[test]
+fn stdlib_format_and_parse() {
+    assert_eq!(eval_display("format(\"%s=%d\", \"n\", 42);"), "n=42");
+    assert_eq!(eval_display("format(\"%.2f\", 3.14159);"), "3.14");
+    assert_eq!(eval_display("format(\"%05d\", 42);"), "00042");
+    assert_eq!(eval_display("format(\"%-6s|\", \"ab\");"), "ab    |");
+    assert_eq!(eval_display("format(\"%x\", 255);"), "ff");
+    assert_eq!(eval_display("format(\"100%%\");"), "100%");
+    assert_eq!(eval_display("fmt(\"%s\", true);"), "true");
+    assert!(eval_source("format(\"%d\");").is_err());
+    assert!(eval_source("format(\"%q\", 1);").is_err());
+
+    eval_int("parse_int(\"42\");", 42);
+    eval_int("parse_int(\"ff\", 16);", 255);
+    eval_int("parse_int(\"-101\", 2);", -5);
+    assert!(eval_source("parse_int(\"nope\");").is_err());
+    assert_eq!(eval_display("parse_float(\"2.5\");"), "2.5");
+    eval_int("int(2.9);", 2);
+    eval_int("int(\"17\");", 17);
+    assert_eq!(eval_display("float(2);"), "2");
+    assert_eq!(eval_display("bool(0);"), "true"); // only false/null are falsy
+    assert_eq!(eval_display("bool(null);"), "false");
+}
+
+#[test]
+fn stdlib_math_and_predicates() {
+    assert_eq!(eval_display("log(exp(1)) > 0.99;"), "true");
+    assert_eq!(eval_display("format(\"%.2f\", log(100, 10));"), "2.00");
+    assert_eq!(eval_display("hypot(3, 4);"), "5");
+    assert_eq!(eval_display("atan2(1, 1) > 0.78;"), "true");
+    eval_int("clamp(15, 0, 10);", 10);
+    eval_int("clamp(-3, 0, 10);", 0);
+    eval_int("sign(-42);", -1);
+    assert_eq!(eval_display("is_nan(1.5);"), "false");
+    assert_eq!(eval_display("is_finite(1.5);"), "true");
+    assert_eq!(eval_display("is_int(1);"), "true");
+    assert_eq!(eval_display("is_float(1);"), "false");
+    assert_eq!(eval_display("is_number(1.5);"), "true");
+    assert_eq!(eval_display("is_string(\"x\");"), "true");
+    assert_eq!(eval_display("is_array([]);"), "true");
+    assert_eq!(eval_display("is_record({});"), "true");
+    assert_eq!(eval_display("is_null(null);"), "true");
+    assert_eq!(eval_display("is_function(fn() { 1 });"), "true");
+    assert!(eval_source("log(0);").is_err());
+}
+
+#[test]
+fn stdlib_strings_and_encoding() {
+    assert_eq!(eval_display("pad_start(\"7\", 3, \"0\");"), "007");
+    assert_eq!(eval_display("pad_end(\"ab\", 4);"), "ab  ");
+    assert_eq!(eval_display("trim_start(\"  x  \");"), "x  ");
+    assert_eq!(eval_display("trim_end(\"  x  \");"), "  x");
+    assert_eq!(eval_display("capitalize(\"hello\");"), "Hello");
+    assert_eq!(eval_display("title_case(\"hello WORLD\");"), "Hello World");
+    assert_eq!(eval_display("lines(\"a\\nb\\n\");"), "[a, b]");
+    assert_eq!(eval_display("words(\"  a  b c \");"), "[a, b, c]");
+    assert_eq!(eval_display("char(65);"), "A");
+    // hex / base64 / url round-trips.
+    assert_eq!(eval_display("hex_encode(\"AB\");"), "4142");
+    assert_eq!(eval_display("hex_decode(\"4142\");"), "AB");
+    assert_eq!(eval_display("base64_encode(\"hello\");"), "aGVsbG8=");
+    assert_eq!(eval_display("base64_decode(\"aGVsbG8=\");"), "hello");
+    assert_eq!(eval_display("base64_decode(base64_encode(\"photon!\"));"), "photon!");
+    assert_eq!(eval_display("url_encode(\"a b&c\");"), "a%20b%26c");
+    assert_eq!(eval_display("url_decode(\"a%20b%26c\");"), "a b&c");
+    assert_eq!(eval_display("url_decode(\"a+b\");"), "a b");
+    assert!(eval_source("base64_decode(\"!!!\");").is_err());
+    assert!(eval_source("hex_decode(\"123\");").is_err());
+}
+
+#[test]
+fn stdlib_collections() {
+    assert_eq!(eval_display("push([1, 2], 3);"), "[1, 2, 3]");
+    assert_eq!(eval_display("append([1], 2);"), "[1, 2]");
+    assert_eq!(eval_display("insert([1, 3], 1, 2);"), "[1, 2, 3]");
+    assert_eq!(eval_display("remove_at([1, 2, 3], 1);"), "[1, 3]");
+    assert_eq!(eval_display("remove([1, 2, 2, 3], 2);"), "[1, 2, 3]");
+    eval_int("first([9, 8]);", 9);
+    eval_int("last([9, 8]);", 8);
+    assert_eq!(eval_display("first([]);"), "null");
+    assert_eq!(eval_display("take([1, 2, 3], 2);"), "[1, 2]");
+    assert_eq!(eval_display("drop([1, 2, 3], 2);"), "[3]");
+    assert_eq!(eval_display("take(\"hello\", 2);"), "he");
+    assert_eq!(eval_display("chunk([1, 2, 3, 4, 5], 2);"), "[[1, 2], [3, 4], [5]]");
+    assert_eq!(eval_display("flatten([[1, [2]], 3]);"), "[1, 2, 3]");
+    assert_eq!(eval_display("unique([1, 2, 1, 3, 2]);"), "[1, 2, 3]");
+    assert_eq!(eval_display("zip([1, 2], [\"a\", \"b\"]);"), "[[1, a], [2, b]]");
+    assert_eq!(eval_display("enumerate([\"x\", \"y\"]);"), "[[0, x], [1, y]]");
+    eval_int("sum([1, 2, 3, 4]);", 10);
+    assert_eq!(eval_display("sum([1.5, 2]);"), "3.5");
+    eval_int("product([2, 3, 4]);", 24);
+    assert_eq!(eval_display("sort([3, 1, 2]);"), "[1, 2, 3]");
+    assert_eq!(eval_display("sorted([\"b\", \"a\"]);"), "[a, b]");
+    assert_eq!(eval_display("sort_by([\"bb\", \"a\", \"ccc\"], fn(s) { len(s) });"), "[a, bb, ccc]");
+    assert_eq!(eval_display("group_by([1, 2, 3, 4], fn(n) { n % 2 });"), "{0: [2, 4], 1: [1, 3]}");
+    assert_eq!(eval_display("any([0, \"\", null]);"), "true"); // 0 and "" are truthy
+    assert_eq!(eval_display("any([null, false]);"), "false");
+    assert_eq!(eval_display("all([1, 2], fn(n) { n > 0 });"), "true");
+    eval_int("find([5, 12, 8], fn(n) { n > 10 });", 12);
+    assert_eq!(eval_display("find([1, 2], fn(n) { n > 10 });"), "null");
+    eval_int("find_index([5, 12, 8], fn(n) { n > 10 });", 1);
+    eval_int("count([1, 2, 3, 4], fn(n) { n % 2 == 0 });", 2);
+    eval_int("count([\"a\", \"b\", \"a\"], \"a\");", 2);
+    eval_int("min([3, 1, 2]);", 1);
+    eval_int("max([3, 1, 2]);", 3);
+    assert_eq!(eval_display("reverse([1, 2, 3]);"), "[3, 2, 1]");
+    eval_int("len({a: 1, b: 2, c: 3});", 3);
+}
+
+#[test]
+fn stdlib_records() {
+    assert_eq!(eval_display("merge({a: 1}, {a: 2, b: 3});"), "{a: 2, b: 3}");
+    eval_int("get({a: 9}, \"a\");", 9);
+    assert_eq!(eval_display("get({a: 9}, \"zz\");"), "null");
+    eval_int("get({a: 9}, \"zz\", 77);", 77);
+    eval_int("get([10, 20], 1);", 20);
+    assert_eq!(eval_display("pick({a: 1, b: 2, c: 3}, [\"a\", \"c\"]);"), "{a: 1, c: 3}");
+    assert_eq!(eval_display("omit({a: 1, b: 2, c: 3}, [\"b\"]);"), "{a: 1, c: 3}");
+    assert_eq!(eval_display("entries({b: 2, a: 1});"), "[[a, 1], [b, 2]]");
+    assert_eq!(eval_display("from_entries([[\"x\", 1], [\"y\", 2]]);"), "{x: 1, y: 2}");
+    assert_eq!(eval_display("invert({a: \"x\", b: \"y\"});"), "{x: a, y: b}");
+}
+
+#[test]
+fn stdlib_random_hash_throw() {
+    // Deterministic RNG: two fresh interpreters, same seed, same draws.
+    let first = eval_display("seed_random(42); [random_int(1000), random_int(1000), random()];");
+    let second = eval_display("seed_random(42); [random_int(1000), random_int(1000), random()];");
+    assert_eq!(first, second);
+    let other = eval_display("seed_random(7); random_int(1000);");
+    assert_ne!(first, format!("[{}, {}, {}]", other, other, other));
+    eval_int("seed_random(1); let r = random_int(1, 1); r;", 1);
+    assert_eq!(
+        eval_display("seed_random(3); let c = random_choice([\"only\"]); c;"),
+        "only"
+    );
+    assert!(eval_source("random_int(0);").is_err());
+    assert!(eval_source("random_choice([]);").is_err());
+    // Hash is stable and value-sensitive.
+    assert_eq!(eval_display("hash(\"photon\");"), eval_display("hash(\"photon\");"));
+    assert_ne!(eval_display("hash(\"photon\");"), eval_display("hash(\"alloy\");"));
+    assert_eq!(eval_display("hash([1, 2]);"), eval_display("hash([1, 2]);"));
+    // throw is catchable; assert takes any truthy value.
+    assert_eq!(
+        eval_display("let m = \"\"; try { throw(\"boom\"); } catch (e) { m = e; }; contains(m, \"boom\");"),
+        "true"
+    );
+    assert_eq!(eval_display("try { fail(\"bad\"); } catch (e) { contains(e, \"bad\"); };"), "true");
+    assert_eq!(eval_display("assert(1);"), "null");
+    assert!(eval_source("assert(0 == 1, \"math broke\");").unwrap_err().contains("math broke"));
+    assert!(eval_display("now_ms()") != "0");
+}
+
+#[test]
+fn formatter_roundtrip_new_syntax() {
+    use alloyscript::{format::format_program, Lexer, Parser};
+    let sources = [
+        "let x = null; let y = x ?? 41; y += 1; y++; ++y; y;",
+        "let t = 1 > 2 ? \"a\" : \"b\"; t;",
+        "let f = fn(a, b = a * 2, ...rest) => a + b + len(rest); f(3);",
+        "let [head, ...tail] = [1, 2, 3]; let {x, y: z} = {x: 4, y: 5}; head + len(tail) + x + z;",
+        "let r = {n: 1}; r.n += 9; r?.n;",
+        "let a = [1, 2]; a[0] = 99; [0, ...a];",
+        "match (3) { 1 => \"one\", n when n > 2 => \"big\", _ => \"other\" };",
+        "let x = 2; if (x == 1) { 10 } else if (x == 2) { 20 } else { 30 };",
+        "let n = 0; loop { n += 1; if (n >= 3) { break; } }; n;",
+        "let s = 0; for (i, v in [10, 20]) { s += v + i; }; s;",
+        "let r = {\"my key\": 7}; r[\"my key\"] + (null == null ? 1 : 0) + 2 ** 3;",
+        "let a = 0; let b = 0; [a, b] = [7, 8]; a + b;",
+    ];
+    for source in sources {
+        let program = Parser::new(Lexer::new(source)).parse_program().unwrap();
+        let formatted = format_program(&program);
+        let reparsed = Parser::new(Lexer::new(&formatted))
+            .parse_program()
+            .unwrap_or_else(|e| panic!("reparse failed for {:?} -> {:?}: {}", source, formatted, e));
+        let reformatted = format_program(&reparsed);
+        assert_eq!(formatted, reformatted, "not idempotent for {:?}", source);
+        let (result_a, _) = eval_source(source).unwrap();
+        let (result_b, _) = eval_source(&formatted).unwrap();
+        assert_eq!(
+            result_a.to_string(),
+            result_b.to_string(),
+            "formatted program changed semantics: {:?} -> {:?}",
+            source,
+            formatted
+        );
+    }
+}
+
+#[test]
 fn errors_are_reported() {
     let err = eval_source("foobar;").unwrap_err();
     assert!(err.contains("foobar"), "unexpected error: {}", err);

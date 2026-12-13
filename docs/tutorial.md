@@ -69,7 +69,10 @@ Rules to remember:
   integer, `let s = "hi";` makes a string, `let ok = true;` makes a boolean.
 - Statements end with `;`.
 
-There are only integer numbers — no decimal/float literals.
+Numbers are integers (`42`, `0xFF`, `0b101`, `1_000`) or floats
+(`2.5`, `1e3`); int/float arithmetic promotes to float. Compound
+assignment (`x += 1`, also `r.f[0] += 1`) and `++`/`--` (pre- and
+postfix) work on variables, indexes, and record fields.
 
 ### Arithmetic and comparison operators
 
@@ -79,6 +82,10 @@ let b = (2 + 3) * 4;   // 20 — parentheses group as usual
 let c = 10 - 4;        // 6
 let d = 10 % 3;        // 1 — remainder
 let e = -a;            // unary minus
+let p = 2 ** 10;       // 1024 — power (right-associative: 2 ** 3 ** 2 == 512)
+let bits = (12 & 10) | (1 << 4);   // 24 — bitwise &, |, ^, ~, <<, >>
+let label = a > 10 ? "big" : "small";      // ternary
+let fallback = maybe ?? 7;                 // null-coalescing
 ```
 
 Comparisons produce booleans:
@@ -94,7 +101,8 @@ Comparisons produce booleans:
 
 ## 3. Strings
 
-Strings are written with double quotes. `+` concatenates two strings:
+Strings are written with double quotes — backticks and single quotes
+work identically (`` `text` ``, `'text'`). `+` concatenates two strings:
 
 ```alloyscript
 let greeting = "Hello";
@@ -110,8 +118,12 @@ Inside a string, a backslash escapes the next character:
 | ------ | -------------- |
 | `\n`   | newline        |
 | `\t`   | tab            |
+| `\r`   | carriage return |
+| `\0`   | NUL            |
 | `\\`   | a backslash    |
 | `\"`   | a double quote |
+| `\xNN` | hex byte (e.g. `\x41` = `A`) |
+| `\uXXXX`, `\u{...}` | Unicode code point |
 
 ```alloyscript
 print("line one\nline two");
@@ -347,7 +359,7 @@ These are available everywhere, with no import needed:
 | Built-in                    | Meaning                                       |
 | --------------------------- | --------------------------------------------- |
 | `print(value)`              | Print the value.                              |
-| `len(value)`                | Length of a string or an array.               |
+| `len(value)`                | Length of a string, array, or record.         |
 | `type(value)`               | The type name of the value.                   |
 | `upper(s)`                  | Upper-case copy of the string.                |
 | `lower(s)`                  | Lower-case copy of the string.                |
@@ -356,9 +368,21 @@ These are available everywhere, with no import needed:
 | `join(parts, sep)`          | Join an array of strings with `sep` between them. |
 | `contains(s, sub)`          | `true` if the string contains the substring.  |
 | `replace(s, old, new)`      | String with `old` replaced by `new`.          |
-| `abs(n)`                    | Absolute value of an integer.                 |
-| `min(a, b)`                 | The smaller of two integers.                  |
-| `max(a, b)`                 | The larger of two integers.                   |
+| `abs(n)`                    | Absolute value (int or float).                |
+| `min(a, b)` / `min(arr)`    | Smaller of two numbers, or smallest element.  |
+| `max(a, b)` / `max(arr)`    | Larger of two numbers, or largest element.    |
+| `format(fmt, ...)`          | Printf-style: `%s %d %f %x`, width, precision. |
+| `map/filter/reduce`         | Functional array transforms (also `sort_by`, `group_by`, `find`, `any`, `all`, `count`). |
+| `sort(arr)`                 | Sorted copy (numbers, strings, nested).       |
+| `push(arr, v)`              | New array with `v` appended (`append` alias). |
+| `merge(a, b)` / `get(r, k)` | Record merge / safe field access.             |
+| `json_parse/json_stringify` | JSON round-trip (records/arrays/scalars).     |
+| `parse_int/parse_float`     | Parse strings to numbers (`int/float/bool` convert values). |
+| `random()/hash(x)`          | Deterministic RNG (`seed_random(n)` reseeds) and stable FNV-1a hash. |
+| `throw(msg)`                | Raise a `try/catch`-able error.               |
+
+The full built-in list (math, strings, encoding, predicates, collections,
+records) is in `crates/alloyscript/SPEC.md` and `docs/cheatsheet.md`.
 
 A quick tour:
 
@@ -509,19 +533,27 @@ read the result or error from the response.
 let x = 5;
 x = x + 1;                       // x must have been let-declared first
 
-// functions (closures, recursion by name)
-let f = fn(a) { a + 1 };
+// functions (closures, recursion by name; defaults, ...rest, arrow bodies)
+let f = fn(a, b = a * 2) => a + b;
 let fib = fn(n) { if (n < 2) { n } else { fib(n - 1) + fib(n - 2) } };
 
-// conditionals (usable as expressions)
-let y = if (x < 2) { x } else { 9 };
+// conditionals (usable as expressions) + ternary + match
+let y = if (x < 2) { x } else if (x < 9) { 8 } else { 9 };
+let t = x > 1 ? "big" : "small";
+let m = match (x) { 1 => "one", n when n > 3 => "big", _ => "other" };
 
 // loops + break/continue (loops only)
-while (i < 5) { i = i + 1; }
-for (c in "abc") { s = s + c; }
+while (i < 5) { i += 1; }
+loop { if (done) { break; } }
+for (c in "abc") { s += c; }
+for (i, v in [10, 20]) { total += i * v; }
 
-// arrays and indexing
+// arrays, records, indexing, destructuring, spread
 [1, 2, 3][0]
+let [head, ...tail] = [1, 2, 3];
+let {field, other: renamed} = {field: 1, other: 2};
+let all = [0, ...tail];
+r.field = 3;               // field assignment (creates the field if absent)
 
 // strings
 "hi ${name}!"                    // interpolation
@@ -538,10 +570,13 @@ photon.log("hi");
 ```
 
 Operator precedence, from loosest to tightest:
-assignment `<` `||` `<` `&&` `<` equality (`==`, `!=`)
-`<` comparison (`<`, `<=`, `>`, `>=`) `<` additive (`+`, `-`)
-`<` multiplicative (`*`, `/`, `%`) `<` prefix (`!`, unary `-`)
-`<` call / index / member (`f(...)`, `a[i]`, `photon.log`).
+assignment (`=`, `+=`, …) `<` ternary (`?:`) `<` pipe (`|>`) `<` `??`
+`<` `||` `<` `&&` `<` `|` `<` `^` `<` `&` `<` equality (`==`, `!=`, deep)
+`<` comparison (`<`, `<=`, `>`, `>=`, `in`) `<` shift (`<<`, `>>`)
+`<` additive (`+`, `-`) `<` multiplicative (`*`, `/`, `%`) `<` ranges
+(`..`, `..=`) `<` power (`**`, right-associative)
+`<` prefix (`!`, `-`, `+`, `~`) / postfix (`++`, `--`)
+`<` call / index / member (`f(...)`, `a[i]`, `r.f`, `r?.f`, `photon.log`).
 
 Run any file from the command line with `alloyscript run file.as`, try
 snippets in the REPL, and use `POST /api/eval` on the Photon daemon when

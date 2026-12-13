@@ -1,19 +1,22 @@
-# AlloyScript v0 Specification (frozen)
+# AlloyScript Specification
 
 AlloyScript is a small, dynamically-typed scripting language with a
-zero-dependency Rust interpreter. This document freezes v0 semantics;
-anything not listed here is an error, not a feature.
+zero-dependency Rust interpreter. This document describes the shipped
+semantics; anything not listed here is an error, not a feature.
 
 ## Values
 
-- Integers (`i64`): `42`, `-7` (prefix minus)
-- Strings: `"text"` with escapes `\n \t \r \\ \"` and `\${` for a literal
+- Integers (`i64`): `42`, `-7` (prefix minus); radix forms `0xRRGGBB`,
+  `0b1010`, `0o777`; underscores allowed as separators (`1_000_000`)
+- Strings: `"text"`, `` `text` ``, or `'text'` (all equivalent), with
+  escapes `\n \t \r \0 \\ \" \xNN \uXXXX \u{...}` and `\${` for a literal
   `${`; unknown escapes yield the escaped character literally.
   Interpolation `"hi ${name}!"` evaluates embedded expressions (brace
   depth tracked). Unterminated strings run to EOF.
-- Booleans: `true`, `false`
-- Floats (`f64`): `1.5`, `2.0`, `1e3`; hex integers `0xRRGGBB` parse as ints.
-  Int/float arithmetic promotes to float; comparisons work across both.
+- Booleans: `true`, `false`; `null` literal (`undefined` accepted as an
+  alias)
+- Floats (`f64`): `1.5`, `2.0`, `1e3`. Int/float arithmetic promotes to
+  float; comparisons and `==` work across both.
 - Records: `{x: 1, y: 2}` — named fields via `.field` or `["field"]`;
   field access on a missing field is an error
 - Arrays: `[1, 2, 3]`, heterogeneous, indexed from 0
@@ -27,12 +30,20 @@ anything not listed here is an error, not a feature.
 - `name = expr;` — assign to an existing binding in this or an enclosing
   scope; assigning an undeclared name is an error
 - `return expr;` — exit the enclosing function/program early
-- `if (cond) { ... } else { ... }` — expression; truthiness: only
-  `false` and `null` are falsy
-- `while (cond) { ... }` — statement
-- `for (name in iterable) { ... }` — statement; iterable is an array
-  (elements) or string (characters); the loop variable is (re)bound per
-  iteration in the current environment
+- `if (cond) { ... } else if (cond) { ... } else { ... }` — expression;
+  truthiness: only `false` and `null` are falsy. `else if` chains nest
+- `cond ? a : b` — ternary expression
+- `while (cond) { ... }` and `loop { ... }` (infinite; exit via `break`)
+  — statements
+- `for (name in iterable) { ... }` and `for (index, name in iterable)` —
+  statements; iterable is an array (elements), string (characters),
+  record (keys, sorted), or integer `n` (values `0..n`); loop variables
+  are (re)bound per iteration in the current environment
+- Destructuring: `let [a, ...rest] = array;`, `let {x, y: z, ...rest} =
+  record;`, and assignment form `[a, b] = arr;` / `{x, y} = rec;`
+  (names must already be declared). Array patterns match strings
+  (per-character) too; record patterns bind missing fields to `null`;
+  literal pattern elements assert deep equality. `_` binds nothing
 - `break;` / `continue;` — loop control; outside a loop (or crossing a
   function boundary) they are errors
 - `try { ... } catch (e) { ... }` — statement; runtime errors in the try
@@ -42,17 +53,39 @@ anything not listed here is an error, not a feature.
   current environment (shared globals, no namespace isolation). Import
   cycles and missing files are errors. Paths resolve against the host
   process working directory
-- Operators by precedence (low→high): assignment, pipe `|>` (below),
-  `||`, `&&`, `== !=`, `< > <= >=`, `+ -`, `* / %`, ranges `..`/`..=`,
-  prefix `! -`, call/index/member. `&&`/`||` short-circuit and return
-  booleans. `+` concatenates strings, `==`/`!=` work on integers,
-  booleans, strings. Division/modulo by zero is an error
+- Operators by precedence (low→high): assignment (below), ternary `?:`,
+  pipe `|>` (below), `??`, `||`, `&&`, `|`, `^`, `&`, `== !=`,
+  `< > <= >=` and `in`, `<< >>`, `+ -`, `* / %`, ranges `..`/`..=`, `**`
+  (right-associative), prefix `! - + ~`, postfix `++ --`, call/index/
+  member (incl. optional `?.`). Word forms `and`/`or`/`not` alias
+  `&&`/`||`/`!`. `&&`/`||` short-circuit and return booleans; `??`
+  returns the left value unless it is `null`. `+` concatenates strings
+  and arrays; `==`/`!=` are deep structural equality for every value
+  type; strings order lexicographically; `x in coll` tests array
+  membership (deep), substring, or record-key presence. Bitwise ops
+  (`& | ^ ~ << >>`) are integer-only (shifts 0..64). `**` keeps ints
+  when the exponent is a non-negative int that fits, else floats.
+  Prefix `-` binds looser than `**` (`-2**2 == -4`) but tighter than
+  ranges (`-1..3` is the range from -1). Division/modulo by zero is
+  an error
+- Assignment targets: identifiers, indexes (`a[i]`, `a.b[i]`), and
+  fields (`r.x`, `r.sub.x`) — intermediate values are cloned, mutated,
+  and written back to the root variable. Compound forms `+= -= *= /=
+  %=` and prefix/postfix `++ --` work on all three target kinds.
+  Assigning through `?.` is an error. Record field assignment may
+  create new fields
+- `match (value) { pattern when guard => expr, ..., _ => expr }` —
+  expression; patterns are literals, names (bind), `_` (ignore), array
+  and record patterns (as in destructuring, incl. `...rest`); arms are
+  tried in order, guards see the arm's bindings; no matching arm is an
+  error ("non-exhaustive match")
 - Pipe: `value |> f(a)` ≡ `f(value, a)`, `value |> f` ≡ `f(value)`;
   chains left-to-right at the lowest precedence above assignment
 - Ranges: `1..4` → `[1, 2, 3]`, `1..=3` → `[1, 2, 3]`, descending works
   too (`4..1` → `[4, 3, 2]`); >100001 elements is an error
-- Comments: `//` to end of line. Semicolons after statements optional
-  where unambiguous.
+- Comments: `//` to end of line, `/* ... */` blocks. Semicolons after
+  statements optional where unambiguous; trailing commas allowed in
+  array/record/call/parameter lists
 
 ## Functions
 
@@ -60,6 +93,17 @@ anything not listed here is an error, not a feature.
 environment by reference; recursion works because the function name is
 bound in that same environment. Wrong arity is an error. Calls of
 non-functions are errors.
+
+- Defaults: `fn(x, y = x * 2)` — parameters with defaults must come
+  last; defaults evaluate at call time in the call frame (earlier
+  parameters are visible)
+- Variadic: `fn(x, ...rest)` binds extra arguments as an array;
+  `fn(...xs)` collects everything
+- Arrow bodies: `fn(x) => x * 2` is a function whose body returns the
+  expression
+- Spread: `[..., 1]` in array literals and `f(...args)` in calls splice
+  array elements (or string characters); spreading anything else is
+  an error
 
 ## Builtins
 
@@ -77,7 +121,48 @@ non-functions are errors.
 - JSON: `json_parse(text)` → value (records/arrays/strings/numbers/
   booleans/null; nesting cap 256), `json_stringify(value)` → text
   (record keys sorted; non-finite floats and non-data values error)
-- Functional: `map(array, fn)`, `filter(array, fn)`, `reduce(array, init, fn)`
+- Functional: `map(array, fn)`, `filter(array, fn)`,
+  `reduce(array, init, fn)`, `sort_by(array, keyfn)` (stable),
+  `group_by(array, fn)` → record of key-display → array,
+  `any/all(array[, fn])`, `find(array, fn)` → item or `null`,
+  `find_index(array, fn)` → index or -1,
+  `count(array, fnOrValue)` (function → predicate count, else
+  deep-equality count)
+- Collections: `push/append(array, v)`, `insert(array, i, v)`,
+  `remove_at(array, i)`, `remove(array, v)` (first deep-equal match),
+  `first/last(array|string)`, `take/drop(array|string, n)`,
+  `chunk(array, size)`, `flatten(array)` (recursive),
+  `unique(array)` (deep-equal dedup, order preserved),
+  `zip(a, b)`, `enumerate(array|string)`, `sum/product(array)`
+  (int-preserving with overflow-to-float), `sort/sorted(array)`,
+  `reverse(string|array)`, `min/max(array)` (single-array form),
+  `len(string|array|record)`
+- Records: `merge(rec, ...)` (shallow, later wins),
+  `get(rec|array, key[, default])`, `pick(rec, keys)`, `omit(rec, keys)`,
+  `entries(rec)` → `[[k, v], ...]`, `from_entries(pairs)`,
+  `invert(rec)` (values become display-form keys)
+- Format/parse/convert: `format(fmt, ...)` / `fmt(...)` printf-style
+  (`%s %d %i %f %x %X %%`, `-`/`0` flags, width, `.precision`),
+  `parse_int(s[, radix])`, `parse_float(s)`, `int(x)`, `float(x)`,
+  `bool(x)` (truthiness)
+- More math: `log(x[, base])`, `exp(x)`, `atan2(y, x)`, `hypot(a, b)`,
+  `clamp(x, lo, hi)`, `sign(x)`
+- Predicates: `is_null/is_bool/is_int/is_float/is_number/is_string/
+  is_array/is_record/is_function(x)`, `is_nan(x)`, `is_finite(x)`,
+  `char(code)` → single-character string
+- Strings extra: `pad_start/pad_end(s, len[, pad])`,
+  `trim_start/trim_end(s)`, `capitalize(s)`, `title_case(s)`,
+  `lines/split_lines(s)`, `words(s)`, `slice(array, start, len)`
+  (string form already listed)
+- Encoding: `hex_encode(s)`, `hex_decode(s)`, `base64_encode(s)`,
+  `base64_decode(s)`, `url_encode(s)`, `url_decode(s)` (`+` = space)
+- Misc: `throw(msg)` / `error(msg)` / `fail(msg)` — raise a catchable
+  runtime error; `hash(value)` — stable FNV-1a (signed 64-bit);
+  `now_ms()` — unix epoch milliseconds
+- Random (deterministic): `seed_random(n)`, `random()` → float in
+  [0, 1), `random_int(n)` / `random_int(lo, hi)` (inclusive),
+  `random_choice(array|string)`. One xorshift64* stream per
+  interpreter: same seed + same calls = same sequence
 - Records/strings: `keys(record)`, `values(record)`, `has(record, key)`,
   `slice(s, start, len)`, `repeat(s, n)`, `reverse(s)`,
   `starts_with(s, sub)`, `ends_with(s, sub)`, `range(n)` → `[0..n)`,
@@ -85,8 +170,9 @@ non-functions are errors.
 
 ## Indexing
 
-`array[int]` and `string[int]` (single-character string). Out-of-bounds
-and wrong-type indexing are errors.
+`array[int]`, `string[int]` (single-character string), and
+`record[string]`. Out-of-bounds and wrong-type indexing are errors.
+`slice` (above) is the clamping alternative for arrays/strings.
 
 ## Resource limits (always enforced)
 
@@ -167,8 +253,9 @@ Scripts are untrusted input: host calls are capability-scoped to the
 list above, concurrency-capped by the daemon, and always subject to
 fuel limits.
 
-## Explicitly out of scope for v0
+## Explicitly out of scope
 
-Floats, objects/records, modules/imports, string interpolation,
-classes, coroutines/async, `break`/`continue`, logical `&&`/`||`
-(use nested `if`), edit-distance sugar of any kind.
+Classes/inheritance, coroutines/async, generics, a package registry
+(module resolution is file paths via `import`), bytecode compilation
+(the tree-walking interpreter is the implementation; per-expression
+error spans are therefore statement-level, see Errors).

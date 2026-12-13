@@ -6,12 +6,18 @@
 //! Photon itself is written in Rust; AlloyScript writes Photon *apps*,
 //! plugins and workflows from day one, and grows toward writing Photon.
 //!
-//! v0 surface: integers, strings (escapes + `${}` interpolation),
-//! booleans, arrays, `let`/assignment, functions with closures and
-//! recursion, `if`/`else`, `while`, `for`, `break`/`continue`, `&&`/`||`,
-//! `import "path.as";`, and a small stdlib (`print`, `len`, `type`,
-//! string/array/math helpers). Tree-walking interpreter, zero
-//! dependencies, fuel + depth limited. See SPEC.md (frozen semantics).
+//! Surface: ints (radix forms), floats, strings (escapes +
+//! `${}` interpolation), booleans, `null`, records, arrays,
+//! `let`/destructuring/assignment (incl. compound/index/member paths
+//! and `++`/`--`), functions with closures, defaults, variadic rest,
+//! arrow bodies and recursion, `if`/`else if`, ternary, `??`, `match`,
+//! `while`/`loop`/`for` (indexed too), `break`/`continue`, `try`/`catch`,
+//! `&&`/`||` (and word forms), bitwise/shift/power operators, deep
+//! equality, `in`, pipe, ranges, spread, `import "path.as";`
+//! (optionally `as name`), and a broad stdlib (JSON, printf formatting,
+//! parsing/conversions, functional + collection/record helpers,
+//! encodings, deterministic random/hash). Tree-walking interpreter,
+//! zero dependencies, fuel + depth + wall-clock limited. See SPEC.md.
 
 pub mod font;
 pub mod format;
@@ -74,6 +80,28 @@ pub enum Token {
     DotDotEq,
     True,
     False,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    PlusPlus,
+    MinusMinus,
+    Question,
+    NullCoalesce,
+    QuestionDot,
+    Caret,
+    Tilde,
+    Amp,
+    Pipe,
+    Shl,
+    Shr,
+    Pow,
+    Ellipsis,
+    FatArrow,
+    Match,
+    Loop,
+    Null,
 }
 
 fn lookup_ident(ident: &str) -> Token {
@@ -93,6 +121,12 @@ fn lookup_ident(ident: &str) -> Token {
         "catch" => Token::Catch,
         "true" => Token::True,
         "false" => Token::False,
+        "null" | "undefined" => Token::Null,
+        "match" => Token::Match,
+        "loop" => Token::Loop,
+        "and" => Token::AndAnd,
+        "or" => Token::OrOr,
+        "not" => Token::Bang,
         _ => Token::Ident(ident.to_string()),
     }
 }
@@ -161,12 +195,35 @@ impl Lexer {
                 if self.peek_char() == '=' {
                     self.read_char();
                     Token::EqEq
+                } else if self.peek_char() == '>' {
+                    self.read_char();
+                    Token::FatArrow
                 } else {
                     Token::Assign
                 }
             }
-            '+' => Token::Plus,
-            '-' => Token::Minus,
+            '+' => {
+                if self.peek_char() == '=' {
+                    self.read_char();
+                    Token::PlusEq
+                } else if self.peek_char() == '+' {
+                    self.read_char();
+                    Token::PlusPlus
+                } else {
+                    Token::Plus
+                }
+            }
+            '-' => {
+                if self.peek_char() == '=' {
+                    self.read_char();
+                    Token::MinusEq
+                } else if self.peek_char() == '-' {
+                    self.read_char();
+                    Token::MinusMinus
+                } else {
+                    Token::Minus
+                }
+            }
             '!' => {
                 if self.peek_char() == '=' {
                     self.read_char();
@@ -175,13 +232,40 @@ impl Lexer {
                     Token::Bang
                 }
             }
-            '*' => Token::Asterisk,
-            '/' => Token::Slash,
-            '%' => Token::Percent,
+            '*' => {
+                if self.peek_char() == '*' {
+                    self.read_char();
+                    Token::Pow
+                } else if self.peek_char() == '=' {
+                    self.read_char();
+                    Token::StarEq
+                } else {
+                    Token::Asterisk
+                }
+            }
+            '/' => {
+                if self.peek_char() == '=' {
+                    self.read_char();
+                    Token::SlashEq
+                } else {
+                    Token::Slash
+                }
+            }
+            '%' => {
+                if self.peek_char() == '=' {
+                    self.read_char();
+                    Token::PercentEq
+                } else {
+                    Token::Percent
+                }
+            }
             '<' => {
                 if self.peek_char() == '=' {
                     self.read_char();
                     Token::LtEq
+                } else if self.peek_char() == '<' {
+                    self.read_char();
+                    Token::Shl
                 } else {
                     Token::Lt
                 }
@@ -190,16 +274,38 @@ impl Lexer {
                 if self.peek_char() == '=' {
                     self.read_char();
                     Token::GtEq
+                } else if self.peek_char() == '>' {
+                    self.read_char();
+                    Token::Shr
                 } else {
                     Token::Gt
+                }
+            }
+            '^' => Token::Caret,
+            '~' => Token::Tilde,
+            '?' => {
+                if self.peek_char() == '?' {
+                    self.read_char();
+                    Token::NullCoalesce
+                } else if self.peek_char() == '.' {
+                    self.read_char();
+                    Token::QuestionDot
+                } else {
+                    Token::Question
                 }
             }
             ',' => Token::Comma,
             ';' => Token::Semicolon,
             '.' => {
-                if self.peek_char() == '.' {
+                if self.peek_char() == '?' {
                     self.read_char();
-                    if self.peek_char() == '=' {
+                    Token::QuestionDot
+                } else if self.peek_char() == '.' {
+                    self.read_char();
+                    if self.peek_char() == '.' {
+                        self.read_char();
+                        Token::Ellipsis
+                    } else if self.peek_char() == '=' {
                         self.read_char();
                         Token::DotDotEq
                     } else {
@@ -221,7 +327,7 @@ impl Lexer {
                     self.read_char();
                     Token::AndAnd
                 } else {
-                    Token::Illegal('&')
+                    Token::Amp
                 }
             }
             '|' => {
@@ -232,10 +338,10 @@ impl Lexer {
                     self.read_char();
                     Token::PipeGt
                 } else {
-                    Token::Illegal('|')
+                    Token::Pipe
                 }
             }
-            '"' => Token::Str(self.read_string()),
+            '"' | '`' | '\'' => Token::Str(self.read_string_delim(self.ch)),
             '\0' => Token::Eof,
             c if is_letter(c) => return lookup_ident(&self.read_identifier()),
             c if c.is_ascii_digit() => return self.read_number_token(),
@@ -250,7 +356,17 @@ impl Lexer {
             while self.ch.is_whitespace() {
                 self.read_char();
             }
-            if self.ch == '/' && self.peek_char() == '/' {
+            if self.ch == '/' && self.peek_char() == '*' {
+                self.read_char(); // '/'
+                self.read_char(); // '*'
+                while self.ch != '\0' && !(self.ch == '*' && self.peek_char() == '/') {
+                    self.read_char();
+                }
+                if self.ch != '\0' {
+                    self.read_char(); // '*'
+                    self.read_char(); // '/'
+                }
+            } else if self.ch == '/' && self.peek_char() == '/' {
                 while self.ch != '\n' && self.ch != '\0' {
                     self.read_char();
                 }
@@ -269,19 +385,27 @@ impl Lexer {
     }
 
     fn read_number_token(&mut self) -> Token {
-        // Hex integers: 0xRRGGBB and friends.
-        if self.ch == '0' && self.peek_char() == 'x' {
-            self.read_char(); // consume 'x' -> ch is first hex digit (or next)
+        // Radix-prefixed integers: 0xRRGGBB, 0b1010, 0o777 (underscores ok).
+        if self.ch == '0' && matches!(self.peek_char(), 'x' | 'b' | 'o') {
+            let radix = match self.peek_char() {
+                'x' => 16,
+                'b' => 2,
+                _ => 8,
+            };
+            self.read_char(); // consume prefix letter -> ch is first digit (or next)
             self.read_char();
             let start = self.pos - 1;
-            while self.ch.is_ascii_hexdigit() {
+            while self.ch == '_' || self.ch.to_digit(radix).is_some() {
                 self.read_char();
             }
-            let text: String = self.input[start..self.pos - 1].iter().collect();
-            return Token::Int(i64::from_str_radix(&text, 16).unwrap_or(0));
+            let text: String = self.input[start..self.pos - 1]
+                .iter()
+                .filter(|c| **c != '_')
+                .collect();
+            return Token::Int(i64::from_str_radix(&text, radix).unwrap_or(0));
         }
         let start = self.pos - 1;
-        while self.ch.is_ascii_digit() {
+        while self.ch.is_ascii_digit() || self.ch == '_' {
             self.read_char();
         }
         // Fractional part only when '.' is followed by a digit, so
@@ -290,7 +414,7 @@ impl Lexer {
         if self.ch == '.' && self.peek_char().is_ascii_digit() {
             is_float = true;
             self.read_char(); // '.'
-            while self.ch.is_ascii_digit() {
+            while self.ch.is_ascii_digit() || self.ch == '_' {
                 self.read_char();
             }
         }
@@ -304,7 +428,7 @@ impl Lexer {
             }
             if self.ch.is_ascii_digit() {
                 is_float = true;
-                while self.ch.is_ascii_digit() {
+                while self.ch.is_ascii_digit() || self.ch == '_' {
                     self.read_char();
                 }
             } else {
@@ -315,7 +439,10 @@ impl Lexer {
                 let _ = (save_pos, save_ch);
             }
         }
-        let text: String = self.input[start..self.pos - 1].iter().collect();
+        let text: String = self.input[start..self.pos - 1]
+            .iter()
+            .filter(|c| **c != '_')
+            .collect();
         if is_float {
             Token::Float(text.parse().unwrap_or(0.0))
         } else {
@@ -323,24 +450,52 @@ impl Lexer {
         }
     }
 
-    fn read_string(&mut self) -> String {
-        // self.ch is the opening quote.
+    fn read_string_delim(&mut self, delim: char) -> String {
+        // self.ch is the opening quote/backtick/apostrophe.
         self.read_char();
         let mut out = String::new();
         loop {
             match self.ch {
-                '"' | '\0' => break,
+                c if c == delim || c == '\0' => break,
                 '\\' => {
                     self.read_char();
                     match self.ch {
                         'n' => out.push('\n'),
                         't' => out.push('\t'),
                         'r' => out.push('\r'),
+                        '0' => out.push('\0'),
                         '\\' => out.push('\\'),
                         '"' => out.push('"'),
                         // Escaped dollar: sentinel so interpolation
                         // parsing can tell it from a real `${`.
                         '$' => out.push('\u{1}'),
+                        'x' => {
+                            let mut v: u32 = 0;
+                            for _ in 0..2 {
+                                self.read_char();
+                                v = v * 16 + self.ch.to_digit(16).unwrap_or(0);
+                            }
+                            out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                        }
+                        'u' => {
+                            let mut v: u32 = 0;
+                            if self.peek_char() == '{' {
+                                self.read_char(); // '{'
+                                loop {
+                                    self.read_char();
+                                    if self.ch == '}' || self.ch == '\0' {
+                                        break;
+                                    }
+                                    v = v * 16 + self.ch.to_digit(16).unwrap_or(0);
+                                }
+                            } else {
+                                for _ in 0..4 {
+                                    self.read_char();
+                                    v = v * 16 + self.ch.to_digit(16).unwrap_or(0);
+                                }
+                            }
+                            out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                        }
                         other => out.push(other),
                     }
                     self.read_char();
@@ -361,6 +516,31 @@ fn is_letter(ch: char) -> bool {
 
 // ───────────────────────────── AST ─────────────────────────────
 
+/// Destructuring/match pattern. `Literal` holds a literal expression
+/// (int/float/string/bool/null, optionally negated); matching evaluates
+/// it and compares by deep equality.
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Name(String),
+    Literal(Box<Expr>),
+    Array {
+        items: Vec<Pattern>,
+        rest: Option<String>,
+    },
+    Record {
+        fields: Vec<(String, Pattern)>,
+        rest: Option<String>,
+    },
+}
+
+/// One arm of a `match` expression.
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(i64),
@@ -368,6 +548,35 @@ pub enum Expr {
     Str(String),
     Record(Vec<(String, Expr)>),
     Bool(bool),
+    Null,
+    Spread(Box<Expr>),
+    Ternary {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        els: Box<Expr>,
+    },
+    CompoundAssign {
+        target: Box<Expr>,
+        op: String,
+        value: Box<Expr>,
+    },
+    MemberAssign {
+        object: Box<Expr>,
+        name: String,
+        value: Box<Expr>,
+    },
+    Postfix {
+        target: Box<Expr>,
+        op: String,
+    },
+    DestructureAssign {
+        pattern: Pattern,
+        value: Box<Expr>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     Ident(String),
     Prefix(String, Box<Expr>),
     Infix(Box<Expr>, String, Box<Expr>),
@@ -378,6 +587,8 @@ pub enum Expr {
     },
     Fn {
         params: Vec<String>,
+        defaults: Vec<Option<Expr>>,
+        variadic: Option<String>,
         body: Vec<Stmt>,
     },
     Call {
@@ -407,6 +618,7 @@ pub enum Expr {
     Member {
         object: Box<Expr>,
         name: String,
+        optional: bool,
     },
 }
 
@@ -415,6 +627,15 @@ pub enum Stmt {
     Let {
         name: String,
         value: Expr,
+        span: (usize, usize),
+    },
+    LetDestructure {
+        pattern: Pattern,
+        value: Expr,
+        span: (usize, usize),
+    },
+    Loop {
+        body: Vec<Stmt>,
         span: (usize, usize),
     },
     Return {
@@ -431,6 +652,7 @@ pub enum Stmt {
         span: (usize, usize),
     },
     For {
+        index_name: Option<String>,
         name: String,
         iterable: Expr,
         body: Vec<Stmt>,
@@ -459,6 +681,8 @@ impl Stmt {
     pub fn span(&self) -> (usize, usize) {
         match self {
             Stmt::Let { span, .. }
+            | Stmt::LetDestructure { span, .. }
+            | Stmt::Loop { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::Expr { span, .. }
             | Stmt::While { span, .. }
@@ -479,33 +703,54 @@ pub struct Program {
 // ───────────────────────────── Parser ─────────────────────────────
 
 #[derive(PartialEq, PartialOrd, Clone, Copy)]
+#[allow(dead_code)]
 enum Prec {
     Lowest,
     Assign,
+    Ternary,
     Pipe,
+    NullCoalesce,
     Or,
     And,
+    BitOr,
+    BitXor,
+    BitAnd,
     Equals,
     LessGreater,
+    Shift,
     Sum,
     Product,
     Range,
+    Power,
     Prefix,
     Call,
 }
 
 fn token_prec(tok: &Token) -> Prec {
     match tok {
-        Token::Assign => Prec::Assign,
+        Token::Assign
+        | Token::PlusEq
+        | Token::MinusEq
+        | Token::StarEq
+        | Token::SlashEq
+        | Token::PercentEq => Prec::Assign,
+        Token::Question => Prec::Ternary,
         Token::PipeGt => Prec::Pipe,
+        Token::NullCoalesce => Prec::NullCoalesce,
         Token::OrOr => Prec::Or,
         Token::AndAnd => Prec::And,
+        Token::Pipe => Prec::BitOr,
+        Token::Caret => Prec::BitXor,
+        Token::Amp => Prec::BitAnd,
         Token::EqEq | Token::NotEq => Prec::Equals,
-        Token::Lt | Token::Gt | Token::LtEq | Token::GtEq => Prec::LessGreater,
+        Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::In => Prec::LessGreater,
+        Token::Shl | Token::Shr => Prec::Shift,
         Token::Plus | Token::Minus => Prec::Sum,
         Token::Asterisk | Token::Slash | Token::Percent => Prec::Product,
         Token::DotDot | Token::DotDotEq => Prec::Range,
-        Token::LParen | Token::LBracket | Token::Dot => Prec::Call,
+        Token::Pow => Prec::Power,
+        Token::LParen | Token::LBracket | Token::Dot | Token::QuestionDot
+        | Token::PlusPlus | Token::MinusMinus => Prec::Call,
         _ => Prec::Lowest,
     }
 }
@@ -567,6 +812,7 @@ impl Parser {
         let span = self.cur_span;
         match self.cur {
             Token::Let => self.parse_let(span),
+            Token::Loop => self.parse_loop(span),
             Token::While => self.parse_while(span),
             Token::For => self.parse_for(span),
             Token::Break => {
@@ -624,13 +870,40 @@ impl Parser {
         Ok(Stmt::While { cond, body, span })
     }
 
+    fn parse_loop(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
+        // cur is `loop`
+        self.expect_peek(&Token::LBrace, "{")?;
+        let body = self.parse_block()?;
+        if self.peek == Token::Semicolon {
+            self.next_token();
+        }
+        Ok(Stmt::Loop { body, span })
+    }
+
     fn parse_for(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         // cur is `for`
         self.expect_peek(&Token::LParen, "(")?;
         self.next_token();
-        let name = match &self.cur {
+        let first = match &self.cur {
             Token::Ident(n) => n.clone(),
             other => return Err(format!("expected identifier after for, got {:?}", other)),
+        };
+        // Indexed form: `for (index, value in iterable)`.
+        let (index_name, name) = if self.peek == Token::Comma {
+            self.next_token(); // cur = ','
+            self.next_token(); // cur = value name
+            let second = match &self.cur {
+                Token::Ident(n) => n.clone(),
+                other => {
+                    return Err(format!(
+                        "expected value identifier after comma in for, got {:?}",
+                        other
+                    ))
+                }
+            };
+            (Some(first), second)
+        } else {
+            (None, first)
         };
         self.expect_peek(&Token::In, "in")?;
         self.next_token();
@@ -642,6 +915,7 @@ impl Parser {
             self.next_token();
         }
         Ok(Stmt::For {
+            index_name,
             name,
             iterable,
             body,
@@ -752,6 +1026,26 @@ impl Parser {
 
     fn parse_let(&mut self, span: (usize, usize)) -> Result<Stmt, String> {
         self.next_token();
+        if matches!(self.cur, Token::LBracket | Token::LBrace) {
+            let pattern = self.parse_pattern()?;
+            if self.peek != Token::Assign {
+                return Err(format!(
+                    "expected = after destructuring pattern, got {:?}",
+                    self.peek
+                ));
+            }
+            self.next_token(); // cur = '='
+            self.next_token(); // cur = value start
+            let value = self.parse_expression(Prec::Lowest)?;
+            if self.peek == Token::Semicolon {
+                self.next_token();
+            }
+            return Ok(Stmt::LetDestructure {
+                pattern,
+                value,
+                span,
+            });
+        }
         let name = match &self.cur {
             Token::Ident(n) => n.clone(),
             other => return Err(format!("expected identifier after let, got {:?}", other)),
@@ -785,10 +1079,26 @@ impl Parser {
             Token::Str(s) => self.parse_string_literal(s.clone()),
             Token::True => Ok(Expr::Bool(true)),
             Token::False => Ok(Expr::Bool(false)),
-            Token::Bang | Token::Minus => {
-                let op = if self.cur == Token::Bang { "!" } else { "-" }.to_string();
+            Token::Null => Ok(Expr::Null),
+            Token::Match => self.parse_match(),
+            Token::Bang | Token::Minus | Token::Plus | Token::Tilde => {
+                let op = match self.cur {
+                    Token::Bang => "!",
+                    Token::Minus => "-",
+                    Token::Plus => "+",
+                    _ => "~",
+                }
+                .to_string();
                 self.next_token();
-                let right = self.parse_expression(Prec::Prefix)?;
+                // Operand binds looser than `**`/calls but tighter than
+                // ranges: `-2**2` is `-(2**2)`, `-1..3` is `(-1)..3`.
+                let right = self.parse_expression(Prec::Range)?;
+                Ok(Expr::Prefix(op, Box::new(right)))
+            }
+            Token::PlusPlus | Token::MinusMinus => {
+                let op = if self.cur == Token::PlusPlus { "++" } else { "--" }.to_string();
+                self.next_token();
+                let right = self.parse_expression(Prec::Range)?;
                 Ok(Expr::Prefix(op, Box::new(right)))
             }
             Token::LParen => {
@@ -807,6 +1117,17 @@ impl Parser {
         }
     }
 
+    /// An array/call element, possibly `...spread`.
+    fn parse_spread_element(&mut self) -> Result<Expr, String> {
+        if self.cur == Token::Ellipsis {
+            self.next_token();
+            let inner = self.parse_expression(Prec::Range)?;
+            Ok(Expr::Spread(Box::new(inner)))
+        } else {
+            self.parse_expression(Prec::Lowest)
+        }
+    }
+
     fn parse_record(&mut self) -> Result<Expr, String> {
         // cur is '{'
         let mut entries: Vec<(String, Expr)> = Vec::new();
@@ -816,8 +1137,14 @@ impl Parser {
         }
         loop {
             self.next_token();
-            let key = match &self.cur {
-                Token::Ident(n) => n.clone(),
+            let (key, ident_key) = match &self.cur {
+                Token::Ident(n) => (n.clone(), true),
+                Token::Str(s) => {
+                    if s.contains("${") {
+                        return Err("interpolated record keys are not supported".to_string());
+                    }
+                    (s.replace('\u{1}', "$"), false)
+                }
                 other => {
                     return Err(format!(
                         "expected field name in record literal, got {:?}",
@@ -825,12 +1152,25 @@ impl Parser {
                     ))
                 }
             };
-            self.expect_peek(&Token::Colon, ":")?;
-            self.next_token();
-            let value = self.parse_expression(Prec::Lowest)?;
+            let value = if self.peek == Token::Colon {
+                self.expect_peek(&Token::Colon, ":")?;
+                self.next_token();
+                self.parse_expression(Prec::Lowest)?
+            } else if ident_key {
+                // Shorthand `{x, y}` ≡ `{x: x, y: y}`.
+                Expr::Ident(key.clone())
+            } else {
+                return Err(format!(
+                    "expected : after record key {:?}, got {:?}",
+                    key, self.peek
+                ));
+            };
             entries.push((key, value));
             if self.peek == Token::Comma {
                 self.next_token();
+                if self.peek == Token::RBrace {
+                    break;
+                }
                 continue;
             }
             break;
@@ -850,11 +1190,14 @@ impl Parser {
             return Ok(Expr::Array(elements));
         }
         self.next_token();
-        elements.push(self.parse_expression(Prec::Lowest)?);
+        elements.push(self.parse_spread_element()?);
         while self.peek == Token::Comma {
             self.next_token();
+            if self.peek == Token::RBracket {
+                break;
+            }
             self.next_token();
-            elements.push(self.parse_expression(Prec::Lowest)?);
+            elements.push(self.parse_spread_element()?);
         }
         if self.peek != Token::RBracket {
             return Err(format!("expected ] in array literal, got {:?}", self.peek));
@@ -894,8 +1237,9 @@ impl Parser {
                 inclusive,
             });
         }
-        if self.peek == Token::Dot {
-            self.next_token(); // cur = '.'
+        if self.peek == Token::Dot || self.peek == Token::QuestionDot {
+            let optional = self.peek == Token::QuestionDot;
+            self.next_token(); // cur = '.' / '?.'
             self.next_token(); // cur = member name
             let name = match &self.cur {
                 Token::Ident(n) => n.clone(),
@@ -904,6 +1248,60 @@ impl Parser {
             return Ok(Expr::Member {
                 object: Box::new(left),
                 name,
+                optional,
+            });
+        }
+        if self.peek == Token::Question {
+            self.next_token(); // cur = '?'
+            self.next_token(); // cur = then-branch start
+            let then = self.parse_expression(Prec::Lowest)?;
+            if self.peek != Token::Colon {
+                return Err(format!("expected : in ternary, got {:?}", self.peek));
+            }
+            self.next_token(); // cur = ':'
+            self.next_token(); // cur = else-branch start
+            let els = self.parse_expression(Prec::Ternary)?;
+            return Ok(Expr::Ternary {
+                cond: Box::new(left),
+                then: Box::new(then),
+                els: Box::new(els),
+            });
+        }
+        if matches!(
+            self.peek,
+            Token::PlusEq | Token::MinusEq | Token::StarEq | Token::SlashEq | Token::PercentEq
+        ) {
+            let op = match self.peek {
+                Token::PlusEq => "+",
+                Token::MinusEq => "-",
+                Token::StarEq => "*",
+                Token::SlashEq => "/",
+                _ => "%",
+            }
+            .to_string();
+            if !matches!(left, Expr::Ident(_) | Expr::Index { .. } | Expr::Member { .. }) {
+                return Err(format!(
+                    "compound assignment target must be a variable, index, or field"
+                ));
+            }
+            self.next_token(); // cur = '+='
+            self.next_token(); // cur = value start
+            let value = self.parse_expression(Prec::Lowest)?;
+            return Ok(Expr::CompoundAssign {
+                target: Box::new(left),
+                op,
+                value: Box::new(value),
+            });
+        }
+        if matches!(self.peek, Token::PlusPlus | Token::MinusMinus) {
+            let op = if self.peek == Token::PlusPlus { "++" } else { "--" }.to_string();
+            if !matches!(left, Expr::Ident(_) | Expr::Index { .. } | Expr::Member { .. }) {
+                return Err("++/-- target must be a variable, index, or field".to_string());
+            }
+            self.next_token(); // cur = '++' / '--'
+            return Ok(Expr::Postfix {
+                target: Box::new(left),
+                op,
             });
         }
         if self.peek == Token::Assign {
@@ -920,7 +1318,31 @@ impl Parser {
                     index,
                     value: Box::new(value),
                 },
-                _ => return Err("assignment target must be an identifier or index".to_string()),
+                Expr::Member {
+                    object,
+                    name,
+                    optional: false,
+                } => Expr::MemberAssign {
+                    object,
+                    name,
+                    value: Box::new(value),
+                },
+                Expr::Member { .. } => {
+                    return Err("cannot assign through ?. (optional member)".to_string())
+                }
+                Expr::Array(_) | Expr::Record(_) => {
+                    let pattern = expr_to_pattern(&left)?;
+                    Expr::DestructureAssign {
+                        pattern,
+                        value: Box::new(value),
+                    }
+                }
+                _ => {
+                    return Err(
+                        "assignment target must be an identifier, index, field, or pattern"
+                            .to_string(),
+                    )
+                }
             });
         }
         if self.peek == Token::LBracket {
@@ -958,13 +1380,27 @@ impl Parser {
             Token::Gt => ">",
             Token::LtEq => "<=",
             Token::GtEq => ">=",
+            Token::Pow => "**",
+            Token::Amp => "&",
+            Token::Pipe => "|",
+            Token::Caret => "^",
+            Token::Shl => "<<",
+            Token::Shr => ">>",
+            Token::In => "in",
+            Token::NullCoalesce => "??",
             other => return Err(format!("unexpected infix token {:?}", other)),
         }
         .to_string();
         let precedence = token_prec(&self.peek);
         self.next_token(); // cur = operator
         self.next_token(); // cur = right start
-        let right = self.parse_expression(precedence)?;
+        // `**` is right-associative: parse its right operand at Product
+        // precedence so a following `**` binds into it.
+        let right = if op == "**" {
+            self.parse_expression(Prec::Product)?
+        } else {
+            self.parse_expression(precedence)?
+        };
         Ok(Expr::Infix(Box::new(left), op, Box::new(right)))
     }
 
@@ -986,11 +1422,24 @@ impl Parser {
         let consequence = self.parse_block()?;
         let alternative = if self.peek == Token::Else {
             self.next_token(); // cur = else
-            if self.peek != Token::LBrace {
-                return Err(format!("expected {{ after else, got {:?}", self.peek));
+            if self.peek == Token::If {
+                // `else if (...) { ... }` sugar: wrap the nested if as
+                // the sole statement of the alternative block.
+                self.next_token(); // cur = if
+                let nested = self.parse_if()?;
+                Some(vec![Stmt::Expr {
+                    value: nested,
+                    span: self.cur_span,
+                }])
+            } else if self.peek == Token::LBrace {
+                self.next_token();
+                Some(self.parse_block()?)
+            } else {
+                return Err(format!(
+                    "expected {{ or if after else, got {:?}",
+                    self.peek
+                ));
             }
-            self.next_token();
-            Some(self.parse_block()?)
         } else {
             None
         };
@@ -1017,39 +1466,291 @@ impl Parser {
             return Err(format!("expected ( after fn, got {:?}", self.peek));
         }
         self.next_token(); // cur = '('
-        let params = self.parse_fn_params()?;
+        let (params, defaults, variadic) = self.parse_fn_params()?;
+        if self.peek == Token::FatArrow {
+            // Single-expression body: `fn(x) => x * 2`.
+            self.next_token(); // cur = '=>'
+            self.next_token(); // cur = body start
+            let expr = self.parse_expression(Prec::Lowest)?;
+            let body = vec![Stmt::Expr {
+                value: expr,
+                span: self.cur_span,
+            }];
+            return Ok(Expr::Fn {
+                params,
+                defaults,
+                variadic,
+                body,
+            });
+        }
         if self.peek != Token::LBrace {
             return Err(format!("expected {{ in fn literal, got {:?}", self.peek));
         }
         self.next_token(); // cur = '{'
         let body = self.parse_block()?;
-        Ok(Expr::Fn { params, body })
+        Ok(Expr::Fn {
+            params,
+            defaults,
+            variadic,
+            body,
+        })
     }
 
-    fn parse_fn_params(&mut self) -> Result<Vec<String>, String> {
-        let mut params = Vec::new();
+    fn parse_fn_params(
+        &mut self,
+    ) -> Result<(Vec<String>, Vec<Option<Expr>>, Option<String>), String> {
+        let mut params: Vec<String> = Vec::new();
+        let mut defaults: Vec<Option<Expr>> = Vec::new();
+        let mut variadic: Option<String> = None;
         if self.peek == Token::RParen {
             self.next_token();
-            return Ok(params);
+            return Ok((params, defaults, variadic));
         }
-        self.next_token();
-        match &self.cur {
-            Token::Ident(n) => params.push(n.clone()),
-            other => return Err(format!("expected parameter name, got {:?}", other)),
-        }
-        while self.peek == Token::Comma {
+        let mut seen_default = false;
+        loop {
             self.next_token();
-            self.next_token();
-            match &self.cur {
-                Token::Ident(n) => params.push(n.clone()),
-                other => return Err(format!("expected parameter name, got {:?}", other)),
+            if self.cur == Token::Ellipsis {
+                self.next_token();
+                match &self.cur {
+                    Token::Ident(n) => variadic = Some(n.clone()),
+                    other => {
+                        return Err(format!(
+                            "expected rest parameter name after ..., got {:?}",
+                            other
+                        ))
+                    }
+                }
+                break;
             }
+            let name = match &self.cur {
+                Token::Ident(n) => n.clone(),
+                other => return Err(format!("expected parameter name, got {:?}", other)),
+            };
+            params.push(name);
+            if self.peek == Token::Assign {
+                seen_default = true;
+                self.next_token(); // cur = '='
+                self.next_token(); // cur = default start
+                let default = self.parse_expression(Prec::Lowest)?;
+                defaults.push(Some(default));
+            } else {
+                if seen_default {
+                    return Err(
+                        "parameters with defaults must come last (before ...rest)".to_string(),
+                    );
+                }
+                defaults.push(None);
+            }
+            if self.peek == Token::Comma {
+                self.next_token();
+                if self.peek == Token::RParen {
+                    break;
+                }
+                continue;
+            }
+            break;
         }
         if self.peek != Token::RParen {
             return Err(format!("expected ) in parameter list, got {:?}", self.peek));
         }
         self.next_token();
-        Ok(params)
+        Ok((params, defaults, variadic))
+    }
+
+    /// Parse a destructuring/match pattern. `cur` is at the pattern's
+    /// first token on entry and at its last token on return.
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        match &self.cur {
+            Token::Ident(n) => Ok(Pattern::Name(n.clone())),
+            Token::Int(v) => Ok(Pattern::Literal(Box::new(Expr::Int(*v)))),
+            Token::Float(v) => Ok(Pattern::Literal(Box::new(Expr::Float(*v)))),
+            Token::Str(s) => Ok(Pattern::Literal(Box::new(self.parse_string_literal(s.clone())?))),
+            Token::True => Ok(Pattern::Literal(Box::new(Expr::Bool(true)))),
+            Token::False => Ok(Pattern::Literal(Box::new(Expr::Bool(false)))),
+            Token::Null => Ok(Pattern::Literal(Box::new(Expr::Null))),
+            Token::Minus => {
+                self.next_token();
+                match &self.cur {
+                    Token::Int(v) => Ok(Pattern::Literal(Box::new(Expr::Int(-*v)))),
+                    Token::Float(v) => Ok(Pattern::Literal(Box::new(Expr::Float(-*v)))),
+                    other => {
+                        return Err(format!(
+                            "expected number after - in pattern, got {:?}",
+                            other
+                        ))
+                    }
+                }
+            }
+            Token::LBracket => {
+                let mut items = Vec::new();
+                let mut rest = None;
+                if self.peek == Token::RBracket {
+                    self.next_token();
+                    return Ok(Pattern::Array { items, rest });
+                }
+                loop {
+                    self.next_token();
+                    if self.cur == Token::Ellipsis {
+                        self.next_token();
+                        match &self.cur {
+                            Token::Ident(n) => rest = Some(n.clone()),
+                            other => {
+                                return Err(format!(
+                                    "expected rest name after ... in pattern, got {:?}",
+                                    other
+                                ))
+                            }
+                        }
+                        if self.peek != Token::RBracket {
+                            return Err(format!(
+                                "expected ] after pattern rest, got {:?}",
+                                self.peek
+                            ));
+                        }
+                        self.next_token();
+                        break;
+                    }
+                    items.push(self.parse_pattern()?);
+                    if self.peek == Token::Comma {
+                        self.next_token();
+                        if self.peek == Token::RBracket {
+                            self.next_token();
+                            break;
+                        }
+                        continue;
+                    }
+                    if self.peek == Token::RBracket {
+                        self.next_token();
+                    }
+                    break;
+                }
+                Ok(Pattern::Array { items, rest })
+            }
+            Token::LBrace => {
+                let mut fields = Vec::new();
+                let mut rest = None;
+                if self.peek == Token::RBrace {
+                    self.next_token();
+                    return Ok(Pattern::Record { fields, rest });
+                }
+                loop {
+                    self.next_token();
+                    if self.cur == Token::Ellipsis {
+                        self.next_token();
+                        match &self.cur {
+                            Token::Ident(n) => rest = Some(n.clone()),
+                            other => {
+                                return Err(format!(
+                                    "expected rest name after ... in pattern, got {:?}",
+                                    other
+                                ))
+                            }
+                        }
+                        if self.peek != Token::RBrace {
+                            return Err(format!(
+                                "expected }} after pattern rest, got {:?}",
+                                self.peek
+                            ));
+                        }
+                        self.next_token();
+                        break;
+                    }
+                    let (key, ident_key) = match &self.cur {
+                        Token::Ident(n) => (n.clone(), true),
+                        Token::Str(s) => (s.replace('\u{1}', "$"), false),
+                        other => {
+                            return Err(format!(
+                                "expected field name in record pattern, got {:?}",
+                                other
+                            ))
+                        }
+                    };
+                    let sub = if self.peek == Token::Colon {
+                        self.next_token(); // cur = ':'
+                        self.next_token(); // cur = sub-pattern start
+                        self.parse_pattern()?
+                    } else if ident_key {
+                        Pattern::Name(key.clone())
+                    } else {
+                        return Err(format!(
+                            "expected : after record pattern key {:?}, got {:?}",
+                            key, self.peek
+                        ));
+                    };
+                    fields.push((key, sub));
+                    if self.peek == Token::Comma {
+                        self.next_token();
+                        if self.peek == Token::RBrace {
+                            self.next_token();
+                            break;
+                        }
+                        continue;
+                    }
+                    if self.peek == Token::RBrace {
+                        self.next_token();
+                    }
+                    break;
+                }
+                Ok(Pattern::Record { fields, rest })
+            }
+            other => Err(format!("expected pattern, got {:?}", other)),
+        }
+    }
+
+    fn parse_match(&mut self) -> Result<Expr, String> {
+        // cur is `match`
+        self.expect_peek(&Token::LParen, "(")?;
+        self.next_token();
+        let scrutinee = self.parse_expression(Prec::Lowest)?;
+        self.expect_peek(&Token::RParen, ")")?;
+        self.expect_peek(&Token::LBrace, "{")?;
+        let mut arms = Vec::new();
+        if self.peek == Token::RBrace {
+            self.next_token();
+            return Ok(Expr::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            });
+        }
+        loop {
+            self.next_token(); // pattern start
+            let pattern = self.parse_pattern()?;
+            let guard = if matches!(&self.peek, Token::Ident(n) if n == "when") {
+                self.next_token(); // cur = `when`
+                self.next_token(); // cur = guard start
+                Some(self.parse_expression(Prec::Lowest)?)
+            } else {
+                None
+            };
+            self.expect_peek(&Token::FatArrow, "=>")?;
+            self.next_token(); // body start
+            let body = self.parse_expression(Prec::Lowest)?;
+            arms.push(MatchArm {
+                pattern,
+                guard,
+                body,
+            });
+            if self.peek == Token::Comma {
+                self.next_token();
+                if self.peek == Token::RBrace {
+                    self.next_token();
+                    break;
+                }
+                continue;
+            }
+            if self.peek == Token::RBrace {
+                self.next_token();
+                break;
+            }
+            return Err(format!(
+                "expected , or }} in match, got {:?}",
+                self.peek
+            ));
+        }
+        Ok(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        })
     }
 
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
@@ -1060,11 +1761,14 @@ impl Parser {
             return Ok(args);
         }
         self.next_token();
-        args.push(self.parse_expression(Prec::Lowest)?);
+        args.push(self.parse_spread_element()?);
         while self.peek == Token::Comma {
             self.next_token();
+            if self.peek == Token::RParen {
+                break;
+            }
             self.next_token();
-            args.push(self.parse_expression(Prec::Lowest)?);
+            args.push(self.parse_spread_element()?);
         }
         if self.peek != Token::RParen {
             return Err(format!("expected ) in call args, got {:?}", self.peek));
@@ -1075,6 +1779,253 @@ impl Parser {
 }
 
 // ───────────────────────────── Interpreter ─────────────────────────────
+
+/// One step of an assignment-target path (`a.b[0].c`).
+#[derive(Debug, Clone)]
+enum TargetStep {
+    Index(Box<Expr>),
+    Field(String),
+}
+
+/// Flatten an assignment target to (root variable, steps). The root
+/// must be a plain identifier; intermediate values are read from the
+/// cloned root value and written back wholesale (values are cloned
+/// on read throughout the interpreter, so this preserves aliasing
+/// semantics exactly like index assignment always did).
+fn flatten_target(expr: &Expr) -> Result<(String, Vec<TargetStep>), String> {
+    match expr {
+        Expr::Ident(n) => Ok((n.clone(), Vec::new())),
+        Expr::Index { left, index } => {
+            let (root, mut steps) = flatten_target(left)?;
+            steps.push(TargetStep::Index(index.clone()));
+            Ok((root, steps))
+        }
+        Expr::Member {
+            object,
+            name,
+            optional: false,
+        } => {
+            let (root, mut steps) = flatten_target(object)?;
+            steps.push(TargetStep::Field(name.clone()));
+            Ok((root, steps))
+        }
+        _ => Err("assignment target must be a variable, index, or field".to_string()),
+    }
+}
+
+fn get_in_path(root: &Object, steps: &[Object]) -> Result<Object, String> {
+    let mut current = root.clone();
+    for step in steps {
+        current = match (&current, step) {
+            (Object::Array(items), Object::Int(i)) => {
+                if *i < 0 || *i as usize >= items.len() {
+                    return Err(format!(
+                        "index out of bounds: {} (array len {})",
+                        i,
+                        items.len()
+                    ));
+                }
+                items[*i as usize].clone()
+            }
+            (Object::Record(entries), Object::Str(key)) => entries
+                .get(key)
+                .cloned()
+                .ok_or_else(|| format!("record has no field '{}'", key))?,
+            (Object::Str(s), Object::Int(i)) => {
+                let chars: Vec<char> = s.chars().collect();
+                if *i < 0 || *i as usize >= chars.len() {
+                    return Err(format!(
+                        "index out of bounds: {} (string len {})",
+                        i,
+                        chars.len()
+                    ));
+                }
+                Object::Str(chars[*i as usize].to_string())
+            }
+            _ => {
+                return Err(format!(
+                    "cannot index {} with {}",
+                    type_name(&current),
+                    type_name(step)
+                ))
+            }
+        };
+    }
+    Ok(current)
+}
+
+fn set_in_path(current: &mut Object, steps: &[Object], value: Object) -> Result<(), String> {
+    if steps.is_empty() {
+        *current = value;
+        return Ok(());
+    }
+    match (&steps[0], current) {
+        (Object::Str(key), Object::Record(entries)) => {
+            if steps.len() == 1 {
+                entries.insert(key.clone(), value);
+                Ok(())
+            } else {
+                let slot = entries.entry(key.clone()).or_insert(Object::Null);
+                set_in_path(slot, &steps[1..], value)
+            }
+        }
+        (Object::Int(i), Object::Array(items)) => {
+            if *i < 0 || *i as usize >= items.len() {
+                return Err(format!(
+                    "index assignment out of bounds: {} (len {})",
+                    i,
+                    items.len()
+                ));
+            }
+            if steps.len() == 1 {
+                items[*i as usize] = value;
+                Ok(())
+            } else {
+                set_in_path(&mut items[*i as usize], &steps[1..], value)
+            }
+        }
+        (step, other) => Err(format!(
+            "cannot assign {} into {}",
+            type_name(step),
+            type_name(other)
+        )),
+    }
+}
+
+/// Append spread elements (array items or string chars) to a list.
+fn append_spread(out: &mut Vec<Object>, value: Object) -> Result<(), String> {
+    match value {
+        Object::Array(items) => {
+            out.extend(items);
+            Ok(())
+        }
+        Object::Str(s) => {
+            out.extend(s.chars().map(|c| Object::Str(c.to_string())));
+            Ok(())
+        }
+        other => Err(format!(
+            "spread expects ARRAY or STRING, got {}",
+            type_name(&other)
+        )),
+    }
+}
+
+/// Structural equality across all value types (int/float cross-compare).
+fn values_equal(a: &Object, b: &Object) -> bool {
+    match (a, b) {
+        (Object::Int(x), Object::Int(y)) => x == y,
+        (Object::Int(x), Object::Float(y)) => (*x as f64) == *y,
+        (Object::Float(x), Object::Int(y)) => *x == (*y as f64),
+        (Object::Float(x), Object::Float(y)) => x == y,
+        (Object::Bool(x), Object::Bool(y)) => x == y,
+        (Object::Str(x), Object::Str(y)) => x == y,
+        (Object::Null, Object::Null) => true,
+        (Object::Array(x), Object::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| values_equal(p, q))
+        }
+        (Object::Record(x), Object::Record(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| match y.get(k) {
+                    Some(other) => values_equal(v, other),
+                    None => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Total ordering for comparable values (used by sort/min/max).
+/// Numbers cross-compare; strings/bools lex; arrays element-wise;
+/// records by sorted keys then values. Anything else is an error —
+/// callers (sort) fall back to display-form comparison.
+fn compare_values(a: &Object, b: &Object) -> Result<std::cmp::Ordering, String> {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Object::Int(_), Object::Int(_))
+        | (Object::Int(_), Object::Float(_))
+        | (Object::Float(_), Object::Int(_))
+        | (Object::Float(_), Object::Float(_)) => {
+            let (x, y) = (to_f64(a)?, to_f64(b)?);
+            Ok(x.partial_cmp(&y).unwrap_or(Ordering::Equal))
+        }
+        (Object::Str(x), Object::Str(y)) => Ok(x.cmp(y)),
+        (Object::Bool(x), Object::Bool(y)) => Ok(x.cmp(y)),
+        (Object::Null, Object::Null) => Ok(Ordering::Equal),
+        (Object::Array(x), Object::Array(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                let ord = compare_values(p, q)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(x.len().cmp(&y.len()))
+        }
+        (Object::Record(x), Object::Record(y)) => {
+            let kx: Vec<&String> = x.keys().collect();
+            let ky: Vec<&String> = y.keys().collect();
+            let ord = kx.cmp(&ky);
+            if ord != Ordering::Equal {
+                return Ok(ord);
+            }
+            for k in kx {
+                let inner = compare_values(&x[k], &y[k])?;
+                if inner != Ordering::Equal {
+                    return Ok(inner);
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        _ => Err(format!(
+            "cannot compare {} with {}",
+            type_name(a),
+            type_name(b)
+        )),
+    }
+}
+
+/// Convert an assignment-target expression tree into a Pattern
+/// (used by `[a, b] = arr;` / `{x} = rec;` destructuring assignment).
+fn expr_to_pattern(expr: &Expr) -> Result<Pattern, String> {
+    match expr {
+        Expr::Ident(n) => Ok(Pattern::Name(n.clone())),
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null => Ok(Pattern::Literal(Box::new(expr.clone()))),
+        Expr::Prefix(op, inner) if op == "-" => match &**inner {
+            Expr::Int(_) | Expr::Float(_) => Ok(Pattern::Literal(Box::new(expr.clone()))),
+            _ => Err("invalid destructuring target".to_string()),
+        },
+        Expr::Array(elements) => {
+            let mut items = Vec::new();
+            let mut rest = None;
+            for (i, el) in elements.iter().enumerate() {
+                match el {
+                    Expr::Spread(inner) => {
+                        if i != elements.len() - 1 {
+                            return Err("pattern rest ... must come last".to_string());
+                        }
+                        match &**inner {
+                            Expr::Ident(n) => rest = Some(n.clone()),
+                            _ => return Err("pattern rest must be a name".to_string()),
+                        }
+                    }
+                    other => items.push(expr_to_pattern(other)?),
+                }
+            }
+            Ok(Pattern::Array { items, rest })
+        }
+        Expr::Record(entries) => {
+            let mut fields = Vec::new();
+            for (key, value) in entries {
+                fields.push((key.clone(), expr_to_pattern(value)?));
+            }
+            Ok(Pattern::Record { fields, rest: None })
+        }
+        _ => Err("invalid destructuring target".to_string()),
+    }
+}
 
 #[derive(Clone)]
 pub struct CanvasData {
@@ -1115,6 +2066,8 @@ pub enum Object {
     Return(Box<Object>),
     Function {
         params: Vec<String>,
+        defaults: Vec<Option<Expr>>,
+        variadic: Option<String>,
         body: Vec<Stmt>,
         env: Env,
     },
@@ -1684,6 +2637,10 @@ pub struct Interpreter {
     timeout: Option<std::time::Duration>,
     deadline: Option<std::time::Instant>,
     host: Option<HostFn>,
+    /// Deterministic xorshift64* state for `random*` builtins: same
+    /// seed + same calls = same sequence, every run (reproducible art,
+    /// tests, games). Reseed with `seed_random(n)`.
+    rng_state: u64,
 }
 
 /// Host capability callback: handles `photon.*` calls the core language
@@ -1713,6 +2670,7 @@ impl Interpreter {
             timeout: None,
             deadline: None,
             host: None,
+            rng_state: 0x243F6A8885A308D3,
         }
     }
 
@@ -1746,6 +2704,16 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+
+    /// xorshift64*; state must never be 0 (seed_random guards that).
+    fn next_random_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
     }
 
     fn annotate_span(&self, stmt: &Stmt, err: String) -> String {
@@ -1797,6 +2765,26 @@ impl Interpreter {
                 let val = self.eval_expr(value, env)?;
                 env.set(name, val.clone());
                 Ok(val)
+            }
+            Stmt::LetDestructure {
+                pattern, value, ..
+            } => {
+                let val = self.eval_expr(value, env)?;
+                if !self.match_pattern(pattern, &val, env)? {
+                    return Err("destructuring pattern does not match value".to_string());
+                }
+                Ok(val)
+            }
+            Stmt::Loop { body, .. } => {
+                loop {
+                    self.spend()?;
+                    match self.eval_block(body, env)? {
+                        Object::Return(value) => return Ok(Object::Return(value)),
+                        Object::Break => break,
+                        _ => {}
+                    }
+                }
+                Ok(Object::Null)
             }
             Stmt::Return { value: expr, .. } => {
                 Ok(Object::Return(Box::new(self.eval_expr(expr, env)?)))
@@ -1863,26 +2851,40 @@ impl Interpreter {
                 Ok(Object::Null)
             }
             Stmt::For {
+                index_name,
                 name,
                 iterable,
                 body,
                 ..
             } => {
-                let items = match self.eval_expr(iterable, env)? {
+                let items: Vec<Object> = match self.eval_expr(iterable, env)? {
                     Object::Array(items) => items,
                     Object::Str(s) => s
                         .chars()
                         .map(|c| Object::Str(c.to_string()))
                         .collect::<Vec<Object>>(),
+                    Object::Record(entries) => entries
+                        .keys()
+                        .map(|k| Object::Str(k.clone()))
+                        .collect(),
+                    Object::Int(n) => {
+                        if n < 0 || n > 100_001 {
+                            return Err("for over INTEGER expects 0 <= n <= 100001".to_string());
+                        }
+                        (0..n).map(Object::Int).collect()
+                    }
                     other => {
                         return Err(format!(
-                            "for expects ARRAY or STRING, got {}",
+                            "for expects ARRAY, STRING, RECORD, or INTEGER, got {}",
                             type_name(&other)
                         ))
                     }
                 };
-                for item in items {
+                for (position, item) in items.into_iter().enumerate() {
                     self.spend()?;
+                    if let Some(index_name) = index_name {
+                        env.set(index_name, Object::Int(position as i64));
+                    }
                     env.set(name, item);
                     match self.eval_block(body, env)? {
                         ret @ Object::Return(_) => return Ok(ret),
@@ -1910,6 +2912,8 @@ impl Interpreter {
             }
             Expr::Str(s) => Ok(Object::Str(s.clone())),
             Expr::Bool(v) => Ok(Object::Bool(*v)),
+            Expr::Null => Ok(Object::Null),
+            Expr::Spread(_) => Err("spread ... is only valid in array literals and call arguments".to_string()),
             Expr::Ident(name) => match env.get(name) {
                 Some(v) => Ok(v),
                 None => match name.as_str() {
@@ -1926,6 +2930,21 @@ impl Interpreter {
                     | "json_stringify" | "map" | "filter" | "reduce" | "keys"
                     | "values" | "has" | "slice" | "repeat" | "reverse"
                     | "starts_with" | "ends_with" | "pi" | "tau" | "range"
+                    | "throw" | "error" | "fail" | "format" | "fmt" | "parse_int"
+                    | "parse_float" | "int" | "float" | "bool" | "log" | "exp"
+                    | "atan2" | "hypot" | "clamp" | "sign" | "is_nan" | "is_finite"
+                    | "is_null" | "is_bool" | "is_int" | "is_float" | "is_number"
+                    | "is_string" | "is_array" | "is_record" | "is_function" | "char"
+                    | "pad_start" | "pad_end" | "trim_start" | "trim_end"
+                    | "capitalize" | "title_case" | "lines" | "split_lines" | "words"
+                    | "hex_encode" | "hex_decode" | "base64_encode" | "base64_decode"
+                    | "url_encode" | "url_decode" | "now_ms" | "hash" | "seed_random"
+                    | "random" | "random_int" | "random_choice" | "push" | "append"
+                    | "insert" | "remove_at" | "remove" | "first" | "last" | "take"
+                    | "drop" | "chunk" | "flatten" | "unique" | "zip" | "enumerate"
+                    | "sum" | "product" | "sort" | "sorted" | "merge" | "get" | "pick"
+                    | "omit" | "entries" | "from_entries" | "invert" | "sort_by"
+                    | "group_by" | "any" | "all" | "find" | "find_index" | "count"
                     | "draw_text"
                     | "gradient_rect" | "gradient_circle_fill" | "mesh_material"
                     | "mesh_assign" | "mesh_skin" => {
@@ -1936,6 +2955,16 @@ impl Interpreter {
                 },
             },
             Expr::Prefix(op, right) => {
+                if op == "++" || op == "--" {
+                    let (root, steps) = flatten_target(right)?;
+                    let (current, step_values) = self.resolve_target(&root, &steps, env)?;
+                    let existing = get_in_path(&current, &step_values)?;
+                    let infix_op = if op == "++" { "+" } else { "-" };
+                    let updated =
+                        self.eval_infix(infix_op, existing, Object::Int(1))?;
+                    self.commit_target(&root, current, &step_values, updated.clone(), env)?;
+                    return Ok(updated);
+                }
                 let right = self.eval_expr(right, env)?;
                 self.eval_prefix(op, right)
             }
@@ -1956,6 +2985,36 @@ impl Interpreter {
                         }
                         let right = self.eval_expr(right, env)?;
                         Ok(Object::Bool(is_truthy(&right)))
+                    }
+                    "??" => {
+                        let left = self.eval_expr(left, env)?;
+                        if matches!(left, Object::Null) {
+                            self.eval_expr(right, env)
+                        } else {
+                            Ok(left)
+                        }
+                    }
+                    "in" => {
+                        let left = self.eval_expr(left, env)?;
+                        let right = self.eval_expr(right, env)?;
+                        let found = match (&left, &right) {
+                            (_, Object::Array(items)) => {
+                                items.iter().any(|item| values_equal(&left, item))
+                            }
+                            (Object::Str(needle), Object::Str(haystack)) => {
+                                haystack.contains(needle.as_str())
+                            }
+                            (Object::Str(key), Object::Record(entries)) => {
+                                entries.contains_key(key)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "in expects ARRAY, STRING, or RECORD on the right, got {}",
+                                    type_name(&right)
+                                ))
+                            }
+                        };
+                        Ok(Object::Bool(found))
                     }
                     _ => {
                         let left = self.eval_expr(left, env)?;
@@ -1978,15 +3037,34 @@ impl Interpreter {
                     Ok(Object::Null)
                 }
             }
-            Expr::Fn { params, body } => Ok(Object::Function {
+            Expr::Fn {
+                params,
+                defaults,
+                variadic,
+                body,
+            } => Ok(Object::Function {
                 params: params.clone(),
+                defaults: defaults.clone(),
+                variadic: variadic.clone(),
                 body: body.clone(),
                 env: env.clone(),
             }),
+            Expr::Ternary { cond, then, els } => {
+                let condition = self.eval_expr(cond, env)?;
+                if is_truthy(&condition) {
+                    self.eval_expr(then, env)
+                } else {
+                    self.eval_expr(els, env)
+                }
+            }
             Expr::Array(elements) => {
                 let mut values = Vec::with_capacity(elements.len());
                 for el in elements {
-                    values.push(self.eval_expr(el, env)?);
+                    if let Expr::Spread(inner) = el {
+                        append_spread(&mut values, self.eval_expr(inner, env)?)?;
+                    } else {
+                        values.push(self.eval_expr(el, env)?);
+                    }
                 }
                 Ok(Object::Array(values))
             }
@@ -2053,41 +3131,78 @@ impl Interpreter {
                 index,
                 value,
             } => {
-                let name = match &**target {
-                    Expr::Ident(n) => n.clone(),
-                    _ => return Err("index assignment target must be a variable".to_string()),
-                };
-                let mut items = match env.get(&name) {
-                    Some(Object::Array(items)) => items,
-                    Some(_) => return Err("index assignment expects an ARRAY variable".to_string()),
-                    None => return Err(format!("identifier not found: {}", name)),
-                };
-                let idx = match self.eval_expr(index, env)? {
-                    Object::Int(i) => i,
-                    other => {
-                        return Err(format!(
-                            "index assignment expects INTEGER index, got {}",
-                            type_name(&other)
-                        ))
-                    }
-                };
-                if idx < 0 || idx as usize >= items.len() {
-                    return Err(format!(
-                        "index assignment out of bounds: {} (len {})",
-                        idx,
-                        items.len()
-                    ));
-                }
+                let (root, mut steps) = flatten_target(target)?;
+                steps.push(TargetStep::Index(index.clone()));
+                let (current, step_values) = self.resolve_target(&root, &steps, env)?;
+                let _ = current;
                 let val = self.eval_expr(value, env)?;
-                items[idx as usize] = val.clone();
-                if env.assign(&name, Object::Array(items)) {
-                    Ok(val)
-                } else {
-                    Err(format!("assignment to undeclared identifier: {}", name))
-                }
+                self.commit_target(&root, current, &step_values, val.clone(), env)?;
+                Ok(val)
             }
-            Expr::Member { object, name } => {
+            Expr::MemberAssign {
+                object,
+                name,
+                value,
+            } => {
+                let (root, mut steps) = flatten_target(object)?;
+                steps.push(TargetStep::Field(name.clone()));
+                let (current, step_values) = self.resolve_target(&root, &steps, env)?;
+                let val = self.eval_expr(value, env)?;
+                self.commit_target(&root, current, &step_values, val.clone(), env)?;
+                Ok(val)
+            }
+            Expr::CompoundAssign { target, op, value } => {
+                let (root, steps) = flatten_target(target)?;
+                let (current, step_values) = self.resolve_target(&root, &steps, env)?;
+                let existing = get_in_path(&current, &step_values)?;
+                let rhs = self.eval_expr(value, env)?;
+                let updated = self.eval_infix(op, existing, rhs)?;
+                self.commit_target(&root, current, &step_values, updated.clone(), env)?;
+                Ok(updated)
+            }
+            Expr::Postfix { target, op } => {
+                let (root, steps) = flatten_target(target)?;
+                let (current, step_values) = self.resolve_target(&root, &steps, env)?;
+                let existing = get_in_path(&current, &step_values)?;
+                let infix_op = if op == "++" { "+" } else { "-" };
+                let updated = self.eval_infix(infix_op, existing.clone(), Object::Int(1))?;
+                self.commit_target(&root, current, &step_values, updated, env)?;
+                Ok(existing)
+            }
+            Expr::DestructureAssign { pattern, value } => {
+                let val = self.eval_expr(value, env)?;
+                if !self.match_pattern(pattern, &val, env)? {
+                    return Err("destructuring pattern does not match value".to_string());
+                }
+                Ok(val)
+            }
+            Expr::Match { scrutinee, arms } => {
+                let value = self.eval_expr(scrutinee, env)?;
+                for arm in arms {
+                    let arm_env = Env::enclosed(env.clone());
+                    if self.match_pattern(&arm.pattern, &value, &arm_env)? {
+                        let guard_ok = match &arm.guard {
+                            Some(guard) => {
+                                is_truthy(&self.eval_expr(guard, &arm_env)?)
+                            }
+                            None => true,
+                        };
+                        if guard_ok {
+                            return self.eval_expr(&arm.body, &arm_env);
+                        }
+                    }
+                }
+                Err("non-exhaustive match: no arm matched (add a `_` arm)".to_string())
+            }
+            Expr::Member {
+                object,
+                name,
+                optional,
+            } => {
                 let obj = self.eval_expr(object, env)?;
+                if *optional && matches!(obj, Object::Null) {
+                    return Ok(Object::Null);
+                }
                 match obj {
                     Object::Namespace(ns) => Ok(Object::Builtin(format!("{}.{}", ns, name))),
                     // Nested namespaces: photon.sessions.create — the
@@ -2128,7 +3243,11 @@ impl Interpreter {
                 let func = self.eval_expr(function, env)?;
                 let mut evaluated = Vec::with_capacity(args.len());
                 for arg in args {
-                    evaluated.push(self.eval_expr(arg, env)?);
+                    if let Expr::Spread(inner) = arg {
+                        append_spread(&mut evaluated, self.eval_expr(inner, env)?)?;
+                    } else {
+                        evaluated.push(self.eval_expr(arg, env)?);
+                    }
                 }
                 let result = self.apply_function(func, evaluated, env);
                 // Innermost named frame annotates the error once:
@@ -2140,6 +3259,126 @@ impl Interpreter {
                         format!("in {}(): {}", frame_name, e)
                     }
                 })
+            }
+        }
+    }
+
+    /// Evaluate a flattened assignment path: fetch the root value and
+    /// evaluate any index expressions (once, in order).
+    fn resolve_target(
+        &mut self,
+        root: &str,
+        steps: &[TargetStep],
+        env: &Env,
+    ) -> Result<(Object, Vec<Object>), String> {
+        let current = env
+            .get(root)
+            .ok_or_else(|| format!("identifier not found: {}", root))?;
+        let mut values = Vec::with_capacity(steps.len());
+        for step in steps {
+            values.push(match step {
+                TargetStep::Index(expr) => self.eval_expr(expr, env)?,
+                TargetStep::Field(name) => Object::Str(name.clone()),
+            });
+        }
+        Ok((current, values))
+    }
+
+    /// Write `value` into a clone of the root value along `steps` and
+    /// assign the result back to the root binding.
+    fn commit_target(
+        &self,
+        root: &str,
+        current: Object,
+        steps: &[Object],
+        value: Object,
+        env: &Env,
+    ) -> Result<(), String> {
+        let mut updated = current;
+        set_in_path(&mut updated, steps, value)?;
+        if env.assign(root, updated) {
+            Ok(())
+        } else {
+            Err(format!(
+                "assignment to undeclared identifier: {} (declare it with let first)",
+                root
+            ))
+        }
+    }
+
+    /// Try to match `value` against `pattern`, binding names in `env`.
+    /// Returns false on mismatch (bindings made so far are kept; match
+    /// arms use a child env so partial bindings never leak).
+    fn match_pattern(
+        &mut self,
+        pattern: &Pattern,
+        value: &Object,
+        env: &Env,
+    ) -> Result<bool, String> {
+        match pattern {
+            Pattern::Name(name) if name == "_" => Ok(true),
+            Pattern::Name(name) => {
+                env.set(name, value.clone());
+                Ok(true)
+            }
+            Pattern::Literal(expr) => {
+                let literal = self.eval_expr(expr, env)?;
+                Ok(values_equal(&literal, value))
+            }
+            Pattern::Array { items, rest } => {
+                let arr: Vec<Object> = match value {
+                    Object::Array(items) => items.clone(),
+                    Object::Str(s) => {
+                        s.chars().map(|c| Object::Str(c.to_string())).collect()
+                    }
+                    _ => return Ok(false),
+                };
+                match rest {
+                    None => {
+                        if arr.len() != items.len() {
+                            return Ok(false);
+                        }
+                    }
+                    Some(_) => {
+                        if arr.len() < items.len() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                for (i, item_pattern) in items.iter().enumerate() {
+                    if !self.match_pattern(item_pattern, &arr[i], env)? {
+                        return Ok(false);
+                    }
+                }
+                if let Some(rest_name) = rest {
+                    env.set(
+                        rest_name,
+                        Object::Array(arr[items.len()..].to_vec()),
+                    );
+                }
+                Ok(true)
+            }
+            Pattern::Record { fields, rest } => {
+                let entries = match value {
+                    Object::Record(entries) => entries,
+                    _ => return Ok(false),
+                };
+                for (key, sub_pattern) in fields {
+                    let field_value = entries.get(key).cloned().unwrap_or(Object::Null);
+                    if !self.match_pattern(sub_pattern, &field_value, env)? {
+                        return Ok(false);
+                    }
+                }
+                if let Some(rest_name) = rest {
+                    let taken: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                    let remaining: std::collections::BTreeMap<String, Object> = entries
+                        .iter()
+                        .filter(|(k, _)| !taken.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    env.set(rest_name, Object::Record(remaining));
+                }
+                Ok(true)
             }
         }
     }
@@ -2192,11 +3431,26 @@ impl Interpreter {
                 Object::Float(v) => Ok(Object::Float(-v)),
                 other => Err(format!("unknown operator: -{}", type_name(&other))),
             },
+            "+" => match right {
+                Object::Int(_) | Object::Float(_) => Ok(right),
+                other => Err(format!("unknown operator: +{}", type_name(&other))),
+            },
+            "~" => match right {
+                Object::Int(v) => Ok(Object::Int(!v)),
+                other => Err(format!("unknown operator: ~{}", type_name(&other))),
+            },
             _ => Err(format!("unknown operator: {}", op)),
         }
     }
 
     fn eval_infix(&mut self, op: &str, left: Object, right: Object) -> Result<Object, String> {
+        // Deep equality for every value type (arrays/records included).
+        if op == "==" {
+            return Ok(Object::Bool(values_equal(&left, &right)));
+        }
+        if op == "!=" {
+            return Ok(Object::Bool(!values_equal(&left, &right)));
+        }
         match (left.clone(), right.clone()) {
             (Object::Int(l), Object::Int(r)) => self.eval_int_infix(op, l, r),
             (Object::Float(l), Object::Float(r)) => self.eval_float_infix(op, l, r),
@@ -2212,8 +3466,10 @@ impl Interpreter {
             },
             (Object::Str(l), Object::Str(r)) => match op {
                 "+" => Ok(Object::Str(format!("{}{}", l, r))),
-                "==" => Ok(Object::Bool(l == r)),
-                "!=" => Ok(Object::Bool(l != r)),
+                "<" => Ok(Object::Bool(l < r)),
+                ">" => Ok(Object::Bool(l > r)),
+                "<=" => Ok(Object::Bool(l <= r)),
+                ">=" => Ok(Object::Bool(l >= r)),
                 _ => Err(format!("unknown operator: STRING {} STRING", op)),
             },
             (Object::Bool(l), Object::Bool(r)) => match op {
@@ -2235,6 +3491,7 @@ impl Interpreter {
             "+" => Object::Float(l + r),
             "-" => Object::Float(l - r),
             "*" => Object::Float(l * r),
+            "**" => Object::Float(l.powf(r)),
             "/" => {
                 if r == 0.0 {
                     return Err("division by zero".to_string());
@@ -2262,6 +3519,28 @@ impl Interpreter {
             "+" => Object::Int(l + r),
             "-" => Object::Int(l - r),
             "*" => Object::Int(l * r),
+            "**" => match r {
+                0.. => match l.checked_pow(r as u32) {
+                    Some(v) => Object::Int(v),
+                    None => Object::Float((l as f64).powf(r as f64)),
+                },
+                _ => Object::Float((l as f64).powf(r as f64)),
+            },
+            "&" => Object::Int(l & r),
+            "|" => Object::Int(l | r),
+            "^" => Object::Int(l ^ r),
+            "<<" => {
+                if !(0..64).contains(&r) {
+                    return Err("shift amount out of range (0..64)".to_string());
+                }
+                Object::Int(l.wrapping_shl(r as u32))
+            }
+            ">>" => {
+                if !(0..64).contains(&r) {
+                    return Err("shift amount out of range (0..64)".to_string());
+                }
+                Object::Int(l.wrapping_shr(r as u32))
+            }
             "/" => {
                 if r == 0 {
                     return Err("division by zero".to_string());
@@ -2291,11 +3570,37 @@ impl Interpreter {
         env: &Env,
     ) -> Result<Object, String> {
         match func {
-            Object::Function { params, body, env } => {
-                if args.len() != params.len() {
+            Object::Function {
+                params,
+                defaults,
+                variadic,
+                body,
+                env,
+            } => {
+                let required = defaults.iter().filter(|d| d.is_none()).count();
+                let has_defaults = defaults.iter().any(|d| d.is_some());
+                let arity_ok = if variadic.is_some() {
+                    args.len() >= required
+                } else if has_defaults {
+                    args.len() >= required && args.len() <= params.len()
+                } else {
+                    args.len() == params.len()
+                };
+                if !arity_ok {
+                    let expected = if variadic.is_some() {
+                        if required == params.len() {
+                            format!("at least {}", params.len())
+                        } else {
+                            format!("at least {}", required)
+                        }
+                    } else if has_defaults {
+                        format!("{}..={}", required, params.len())
+                    } else {
+                        format!("{}", params.len())
+                    };
                     return Err(format!(
                         "wrong number of arguments: expected {}, got {}",
-                        params.len(),
+                        expected,
                         args.len()
                     ));
                 }
@@ -2306,8 +3611,22 @@ impl Interpreter {
                     ));
                 }
                 let extended = Env::enclosed(env);
-                for (param, arg) in params.iter().zip(args) {
-                    extended.set(param, arg);
+                let mut rest_args: Vec<Object> = Vec::new();
+                for (i, param) in params.iter().enumerate() {
+                    if i < args.len() {
+                        extended.set(param, args[i].clone());
+                    } else if let Some(Some(default)) = defaults.get(i) {
+                        // Defaults evaluate in the call frame, so they
+                        // may reference earlier parameters.
+                        let value = self.eval_expr(default, &extended)?;
+                        extended.set(param, value);
+                    }
+                }
+                if variadic.is_some() && args.len() > params.len() {
+                    rest_args = args[params.len()..].to_vec();
+                }
+                if let Some(rest_name) = &variadic {
+                    extended.set(rest_name, Object::Array(rest_args));
                 }
                 self.depth += 1;
                 let evaluated = self.eval_block(&body, &extended);
@@ -2321,7 +3640,27 @@ impl Interpreter {
                     other => other,
                 })
             }
-            Object::Builtin(name) if name == "map" || name == "filter" || name == "reduce" => {
+            Object::Builtin(name)
+                if matches!(
+                    name.as_str(),
+                    "map" | "filter" | "reduce" | "sort_by" | "group_by" | "any" | "all"
+                        | "find" | "find_index" | "count"
+                ) =>
+            {
+                // Arity first (never index args blindly).
+                let arity_ok = match name.as_str() {
+                    "reduce" => args.len() == 3,
+                    "any" | "all" => args.len() == 1 || args.len() == 2,
+                    _ => args.len() == 2,
+                };
+                if !arity_ok {
+                    return Err(match name.as_str() {
+                        "reduce" => "reduce expects (array, init, fn)".to_string(),
+                        "any" => "any expects (array[, fn])".to_string(),
+                        "all" => "all expects (array[, fn])".to_string(),
+                        other => format!("{} expects (array, fn)", other),
+                    });
+                }
                 let items = match &args[0] {
                     Object::Array(items) => items.clone(),
                     other => {
@@ -2332,30 +3671,128 @@ impl Interpreter {
                         ))
                     }
                 };
-                if name == "reduce" {
-                    if args.len() != 3 {
-                        return Err("reduce expects (array, init, fn)".to_string());
-                    }
-                    let mut acc = args[1].clone();
-                    for item in items {
-                        acc = self.apply_function(args[2].clone(), vec![acc, item], env)?;
-                    }
-                    Ok(acc)
-                } else {
-                    if args.len() != 2 {
-                        return Err(format!("{} expects (array, fn)", name));
-                    }
-                    let mut out = Vec::new();
-                    for item in items {
-                        let kept = item.clone();
-                        let mapped = self.apply_function(args[1].clone(), vec![item], env)?;
-                        if name == "map" {
-                            out.push(mapped);
-                        } else if is_truthy(&mapped) {
-                            out.push(kept);
+                match name.as_str() {
+                    "reduce" => {
+                        let mut acc = args[1].clone();
+                        for item in items {
+                            acc = self.apply_function(args[2].clone(), vec![acc, item], env)?;
                         }
+                        Ok(acc)
                     }
-                    Ok(Object::Array(out))
+                    "map" | "filter" => {
+                        let mut out = Vec::new();
+                        for item in items {
+                            let kept = item.clone();
+                            let mapped =
+                                self.apply_function(args[1].clone(), vec![item], env)?;
+                            if name == "map" {
+                                out.push(mapped);
+                            } else if is_truthy(&mapped) {
+                                out.push(kept);
+                            }
+                        }
+                        Ok(Object::Array(out))
+                    }
+                    "any" | "all" => {
+                        let want_any = name == "any";
+                        for item in items {
+                            let hit = if args.len() == 2 {
+                                is_truthy(
+                                    &self.apply_function(
+                                        args[1].clone(),
+                                        vec![item],
+                                        env,
+                                    )?,
+                                )
+                            } else {
+                                is_truthy(&item)
+                            };
+                            if want_any && hit {
+                                return Ok(Object::Bool(true));
+                            }
+                            if !want_any && !hit {
+                                return Ok(Object::Bool(false));
+                            }
+                        }
+                        Ok(Object::Bool(!want_any))
+                    }
+                    "find" | "find_index" => {
+                        for (i, item) in items.iter().enumerate() {
+                            let hit = self.apply_function(
+                                args[1].clone(),
+                                vec![item.clone()],
+                                env,
+                            )?;
+                            if is_truthy(&hit) {
+                                return Ok(if name == "find" {
+                                    item.clone()
+                                } else {
+                                    Object::Int(i as i64)
+                                });
+                            }
+                        }
+                        Ok(if name == "find" {
+                            Object::Null
+                        } else {
+                            Object::Int(-1)
+                        })
+                    }
+                    "count" => {
+                        let mut total = 0i64;
+                        for item in items {
+                            let hit = match &args[1] {
+                                Object::Function { .. } | Object::Builtin(_) => {
+                                    let r = self.apply_function(
+                                        args[1].clone(),
+                                        vec![item.clone()],
+                                        env,
+                                    )?;
+                                    is_truthy(&r)
+                                }
+                                needle => values_equal(needle, &item),
+                            };
+                            if hit {
+                                total += 1;
+                            }
+                        }
+                        Ok(Object::Int(total))
+                    }
+                    "sort_by" => {
+                        let mut keyed: Vec<(Object, Object)> = Vec::with_capacity(items.len());
+                        for item in items {
+                            let key = self.apply_function(
+                                args[1].clone(),
+                                vec![item.clone()],
+                                env,
+                            )?;
+                            keyed.push((key, item));
+                        }
+                        keyed.sort_by(|a, b| {
+                            compare_values(&a.0, &b.0)
+                                .unwrap_or_else(|_| a.0.to_string().cmp(&b.0.to_string()))
+                        });
+                        Ok(Object::Array(keyed.into_iter().map(|(_, v)| v).collect()))
+                    }
+                    _ => {
+                        // group_by
+                        let mut groups: std::collections::BTreeMap<String, Object> =
+                            std::collections::BTreeMap::new();
+                        for item in items {
+                            let key = self.apply_function(
+                                args[1].clone(),
+                                vec![item.clone()],
+                                env,
+                            )?;
+                            let key_text = key.to_string();
+                            match groups.entry(key_text).or_insert_with(|| {
+                                Object::Array(Vec::new())
+                            }) {
+                                Object::Array(bucket) => bucket.push(item),
+                                _ => unreachable!(),
+                            }
+                        }
+                        Ok(Object::Record(groups))
+                    }
                 }
             }
             Object::Builtin(name) if name == "locals" => {
@@ -2405,12 +3842,10 @@ impl Interpreter {
                 Ok(Object::Null)
             }
             "assert" => match args.as_slice() {
-                [Object::Bool(true), ..] => Ok(Object::Null),
-                [Object::Bool(false), Object::Str(msg)] => {
-                    Err(format!("assertion failed: {}", msg))
-                }
-                [Object::Bool(false), ..] => Err("assertion failed".to_string()),
-                _ => Err("assert expects (BOOLEAN[, STRING])".to_string()),
+                [value, ..] if is_truthy(value) => Ok(Object::Null),
+                [_, Object::Str(msg)] => Err(format!("assertion failed: {}", msg)),
+                [_] => Err("assertion failed".to_string()),
+                _ => Err("assert expects (value[, STRING])".to_string()),
             },
             "json_parse" => match args.as_slice() {
                 [Object::Str(s)] => parse_json(s),
@@ -2448,7 +3883,15 @@ impl Interpreter {
                     let end = (start + *len as usize).min(chars.len());
                     Ok(Object::Str(chars[start..end].iter().collect()))
                 }
-                _ => Err("slice expects (STRING, INTEGER, INTEGER)".to_string()),
+                [Object::Array(items), Object::Int(start), Object::Int(len)] => {
+                    if *start < 0 || *len < 0 {
+                        return Err("slice start/length must be >= 0".to_string());
+                    }
+                    let start = (*start as usize).min(items.len());
+                    let end = (start + *len as usize).min(items.len());
+                    Ok(Object::Array(items[start..end].to_vec()))
+                }
+                _ => Err("slice expects (STRING|ARRAY, INTEGER, INTEGER)".to_string()),
             },
             "repeat" => match args.as_slice() {
                 [Object::Str(s), Object::Int(n)] => {
@@ -2461,7 +3904,10 @@ impl Interpreter {
             },
             "reverse" => match args.as_slice() {
                 [Object::Str(s)] => Ok(Object::Str(s.chars().rev().collect())),
-                _ => Err("reverse expects a STRING argument".to_string()),
+                [Object::Array(items)] => {
+                    Ok(Object::Array(items.iter().rev().cloned().collect()))
+                }
+                _ => Err("reverse expects a STRING or ARRAY argument".to_string()),
             },
             "starts_with" => match args.as_slice() {
                 [Object::Str(s), Object::Str(prefix)] => Ok(Object::Bool(s.starts_with(prefix.as_str()))),
@@ -3337,28 +4783,718 @@ impl Interpreter {
             },
             "min" => match args.as_slice() {
                 [Object::Int(a), Object::Int(b)] => Ok(Object::Int((*a).min(*b))),
+                [Object::Array(items)] => {
+                    if items.is_empty() {
+                        return Err("min of empty array".to_string());
+                    }
+                    let mut best = items[0].clone();
+                    for item in items.iter().skip(1) {
+                        if compare_values(item, &best)? == std::cmp::Ordering::Less {
+                            best = item.clone();
+                        }
+                    }
+                    Ok(best)
+                }
                 _ => {
                     if args.len() == 2 {
                         Ok(Object::Float(to_f64(&args[0])?.min(to_f64(&args[1])?)))
                     } else {
-                        Err("min expects (NUMBER, NUMBER)".to_string())
+                        Err("min expects (NUMBER, NUMBER) or (ARRAY)".to_string())
                     }
                 }
             },
             "max" => match args.as_slice() {
                 [Object::Int(a), Object::Int(b)] => Ok(Object::Int((*a).max(*b))),
+                [Object::Array(items)] => {
+                    if items.is_empty() {
+                        return Err("max of empty array".to_string());
+                    }
+                    let mut best = items[0].clone();
+                    for item in items.iter().skip(1) {
+                        if compare_values(item, &best)? == std::cmp::Ordering::Greater {
+                            best = item.clone();
+                        }
+                    }
+                    Ok(best)
+                }
                 _ => {
                     if args.len() == 2 {
                         Ok(Object::Float(to_f64(&args[0])?.max(to_f64(&args[1])?)))
                     } else {
-                        Err("max expects (NUMBER, NUMBER)".to_string())
+                        Err("max expects (NUMBER, NUMBER) or (ARRAY)".to_string())
                     }
                 }
+            },
+            "throw" | "error" | "fail" => match args.as_slice() {
+                [value] => Err(value.to_string()),
+                [] => Err("error".to_string()),
+                _ => Err(format!("{} expects a single argument", name)),
+            },
+            "format" | "fmt" => {
+                if args.is_empty() {
+                    return Err("format expects (format_string, ...)".to_string());
+                }
+                let fmt_text = match &args[0] {
+                    Object::Str(s) => s.clone(),
+                    other => return Err(format!("format template must be STRING, got {}", type_name(other))),
+                };
+                format_printf(&fmt_text, &args[1..]).map(Object::Str)
+            }
+            "parse_int" => match args.as_slice() {
+                [Object::Str(s)] => parse_int_text(s, 10),
+                [Object::Str(s), Object::Int(radix)] => {
+                    if !(2..=36).contains(radix) {
+                        return Err(format!("parse_int radix out of range: {}", radix));
+                    }
+                    parse_int_text(s, *radix as u32)
+                }
+                [Object::Int(v)] => Ok(Object::Int(*v)),
+                [Object::Float(v)] => Ok(Object::Int(*v as i64)),
+                _ => Err("parse_int expects (STRING[, radix])".to_string()),
+            },
+            "parse_float" => match args.as_slice() {
+                [Object::Str(s)] => s
+                    .trim()
+                    .parse::<f64>()
+                    .map(Object::Float)
+                    .map_err(|_| format!("parse_float: cannot parse {:?}", s)),
+                [Object::Int(v)] => Ok(Object::Float(*v as f64)),
+                [Object::Float(v)] => Ok(Object::Float(*v)),
+                _ => Err("parse_float expects a STRING argument".to_string()),
+            },
+            "int" => match args.as_slice() {
+                [Object::Int(v)] => Ok(Object::Int(*v)),
+                [Object::Float(v)] => Ok(Object::Int(*v as i64)),
+                [Object::Bool(v)] => Ok(Object::Int(if *v { 1 } else { 0 })),
+                [Object::Str(s)] => parse_int_text(s, 10),
+                _ => Err("int expects a single NUMBER, BOOLEAN, or STRING argument".to_string()),
+            },
+            "float" => match args.as_slice() {
+                [Object::Int(v)] => Ok(Object::Float(*v as f64)),
+                [Object::Float(v)] => Ok(Object::Float(*v)),
+                [Object::Bool(v)] => Ok(Object::Float(if *v { 1.0 } else { 0.0 })),
+                [Object::Str(s)] => s
+                    .trim()
+                    .parse::<f64>()
+                    .map(Object::Float)
+                    .map_err(|_| format!("float: cannot parse {:?}", s)),
+                _ => Err("float expects a single NUMBER, BOOLEAN, or STRING argument".to_string()),
+            },
+            "bool" => match args.as_slice() {
+                [value] => Ok(Object::Bool(is_truthy(value))),
+                _ => Err("bool expects a single argument".to_string()),
+            },
+            "log" => match args.as_slice() {
+                [v] => {
+                    let x = to_f64(v)?;
+                    if x <= 0.0 {
+                        return Err("log of non-positive number".to_string());
+                    }
+                    Ok(Object::Float(x.ln()))
+                }
+                [v, base] => {
+                    let (x, b) = (to_f64(v)?, to_f64(base)?);
+                    if x <= 0.0 || b <= 0.0 || b == 1.0 {
+                        return Err("log: value must be > 0 and base > 0, != 1".to_string());
+                    }
+                    Ok(Object::Float(x.log(b)))
+                }
+                _ => Err("log expects (NUMBER[, NUMBER])".to_string()),
+            },
+            "exp" => match args.as_slice() {
+                [v] => {
+                    let r = to_f64(v)?.exp();
+                    if !r.is_finite() {
+                        return Err("exp overflow".to_string());
+                    }
+                    Ok(Object::Float(r))
+                }
+                _ => Err("exp expects a single NUMBER argument".to_string()),
+            },
+            "atan2" => match args.as_slice() {
+                [y, x] => Ok(Object::Float(to_f64(y)?.atan2(to_f64(x)?))),
+                _ => Err("atan2 expects (NUMBER, NUMBER)".to_string()),
+            },
+            "hypot" => match args.as_slice() {
+                [a, b] => Ok(Object::Float(to_f64(a)?.hypot(to_f64(b)?))),
+                _ => Err("hypot expects (NUMBER, NUMBER)".to_string()),
+            },
+            "clamp" => match args.as_slice() {
+                [Object::Int(v), Object::Int(lo), Object::Int(hi)] => {
+                    Ok(Object::Int((*v).clamp(*lo, *hi)))
+                }
+                [v, lo, hi] => {
+                    let (x, a, b) = (to_f64(v)?, to_f64(lo)?, to_f64(hi)?);
+                    Ok(Object::Float(x.clamp(a, b)))
+                }
+                _ => Err("clamp expects (NUMBER, NUMBER, NUMBER)".to_string()),
+            },
+            "sign" => match args.as_slice() {
+                [Object::Int(v)] => Ok(Object::Int(v.signum())),
+                [Object::Float(v)] => Ok(Object::Float(v.signum())),
+                _ => Err("sign expects a single NUMBER argument".to_string()),
+            },
+            "is_nan" => match args.as_slice() {
+                [Object::Float(v)] => Ok(Object::Bool(v.is_nan())),
+                [Object::Int(_)] => Ok(Object::Bool(false)),
+                _ => Err("is_nan expects a NUMBER argument".to_string()),
+            },
+            "is_finite" => match args.as_slice() {
+                [Object::Float(v)] => Ok(Object::Bool(v.is_finite())),
+                [Object::Int(_)] => Ok(Object::Bool(true)),
+                _ => Err("is_finite expects a NUMBER argument".to_string()),
+            },
+            "is_null" | "is_bool" | "is_int" | "is_float" | "is_number" | "is_string"
+            | "is_array" | "is_record" | "is_function" => match args.as_slice() {
+                [value] => Ok(Object::Bool(match name {
+                    "is_null" => matches!(value, Object::Null),
+                    "is_bool" => matches!(value, Object::Bool(_)),
+                    "is_int" => matches!(value, Object::Int(_)),
+                    "is_float" => matches!(value, Object::Float(_)),
+                    "is_number" => matches!(value, Object::Int(_) | Object::Float(_)),
+                    "is_string" => matches!(value, Object::Str(_)),
+                    "is_array" => matches!(value, Object::Array(_)),
+                    "is_record" => matches!(value, Object::Record(_)),
+                    _ => matches!(value, Object::Function { .. } | Object::Builtin(_)),
+                })),
+                _ => Err(format!("{} expects a single argument", name)),
+            },
+            "char" => match args.as_slice() {
+                [Object::Int(code)] => char::from_u32(*code as u32)
+                    .map(|c| Object::Str(c.to_string()))
+                    .ok_or_else(|| format!("char: invalid code point {}", code)),
+                _ => Err("char expects an INTEGER code point".to_string()),
+            },
+            "pad_start" | "pad_end" => match args.as_slice() {
+                [Object::Str(s), Object::Int(len)] => {
+                    Ok(Object::Str(pad_text(s, *len, " ", name == "pad_start")?))
+                }
+                [Object::Str(s), Object::Int(len), Object::Str(pad)] => {
+                    Ok(Object::Str(pad_text(s, *len, pad, name == "pad_start")?))
+                }
+                _ => Err(format!("{} expects (STRING, INTEGER[, STRING])", name)),
+            },
+            "trim_start" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Str(s.trim_start().to_string())),
+                _ => Err("trim_start expects a single STRING argument".to_string()),
+            },
+            "trim_end" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Str(s.trim_end().to_string())),
+                _ => Err("trim_end expects a single STRING argument".to_string()),
+            },
+            "capitalize" => match args.as_slice() {
+                [Object::Str(s)] => {
+                    let mut chars = s.chars();
+                    let out = match chars.next() {
+                        Some(first) => {
+                            first.to_uppercase().collect::<String>()
+                                + &chars.as_str().to_string()
+                        }
+                        None => String::new(),
+                    };
+                    Ok(Object::Str(out))
+                }
+                _ => Err("capitalize expects a single STRING argument".to_string()),
+            },
+            "title_case" => match args.as_slice() {
+                [Object::Str(s)] => {
+                    let words: Vec<String> = s
+                        .split_whitespace()
+                        .map(|word| {
+                            let lower = word.to_lowercase();
+                            let mut cs = lower.chars();
+                            match cs.next() {
+                                Some(first) => {
+                                    first.to_uppercase().collect::<String>()
+                                        + cs.as_str()
+                                }
+                                None => String::new(),
+                            }
+                        })
+                        .collect();
+                    Ok(Object::Str(words.join(" ")))
+                }
+                _ => Err("title_case expects a single STRING argument".to_string()),
+            },
+            "lines" | "split_lines" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Array(
+                    s.lines().map(|l| Object::Str(l.to_string())).collect(),
+                )),
+                _ => Err(format!("{} expects a single STRING argument", name)),
+            },
+            "words" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Array(
+                    s.split_whitespace()
+                        .map(|w| Object::Str(w.to_string()))
+                        .collect(),
+                )),
+                _ => Err("words expects a single STRING argument".to_string()),
+            },
+            "hex_encode" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Str(
+                    s.bytes().map(|b| format!("{:02x}", b)).collect(),
+                )),
+                _ => Err("hex_encode expects a single STRING argument".to_string()),
+            },
+            "hex_decode" => match args.as_slice() {
+                [Object::Str(s)] => {
+                    let bytes = hex_decode_text(s)?;
+                    String::from_utf8(bytes)
+                        .map(Object::Str)
+                        .map_err(|e| format!("hex_decode: invalid UTF-8: {}", e))
+                }
+                _ => Err("hex_decode expects a single STRING argument".to_string()),
+            },
+            "base64_encode" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Str(base64_encode(s.as_bytes()))),
+                _ => Err("base64_encode expects a single STRING argument".to_string()),
+            },
+            "base64_decode" => match args.as_slice() {
+                [Object::Str(s)] => {
+                    let bytes = base64_decode(s)?;
+                    String::from_utf8(bytes)
+                        .map(Object::Str)
+                        .map_err(|e| format!("base64_decode: invalid UTF-8: {}", e))
+                }
+                _ => Err("base64_decode expects a single STRING argument".to_string()),
+            },
+            "url_encode" => match args.as_slice() {
+                [Object::Str(s)] => Ok(Object::Str(url_encode(s))),
+                _ => Err("url_encode expects a single STRING argument".to_string()),
+            },
+            "url_decode" => match args.as_slice() {
+                [Object::Str(s)] => url_decode(s).map(Object::Str),
+                _ => Err("url_decode expects a single STRING argument".to_string()),
+            },
+            "now_ms" => match args.as_slice() {
+                [] => {
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    Ok(Object::Int(ms))
+                }
+                _ => Err("now_ms() takes no arguments".to_string()),
+            },
+            "hash" => match args.as_slice() {
+                [value] => Ok(Object::Int(hash_value(value) as i64)),
+                _ => Err("hash expects a single argument".to_string()),
+            },
+            "seed_random" => match args.as_slice() {
+                [Object::Int(seed)] => {
+                    let mut state = (*seed as u64).wrapping_add(0x9E3779B97F4A7C15);
+                    if state == 0 {
+                        state = 0x243F6A8885A308D3;
+                    }
+                    self.rng_state = state;
+                    Ok(Object::Null)
+                }
+                _ => Err("seed_random expects an INTEGER seed".to_string()),
+            },
+            "random" => match args.as_slice() {
+                [] => {
+                    let v = (self.next_random_u64() >> 11) as f64 / (1u64 << 53) as f64;
+                    Ok(Object::Float(v))
+                }
+                _ => Err("random() takes no arguments (use random_int/random_choice)".to_string()),
+            },
+            "random_int" => match args.as_slice() {
+                [Object::Int(n)] => {
+                    if *n <= 0 {
+                        return Err("random_int(n) expects n > 0".to_string());
+                    }
+                    Ok(Object::Int(
+                        (self.next_random_u64() % (*n as u64)) as i64,
+                    ))
+                }
+                [Object::Int(lo), Object::Int(hi)] => {
+                    if hi < lo {
+                        return Err("random_int(lo, hi) expects lo <= hi".to_string());
+                    }
+                    let span = (*hi as i128 - *lo as i128 + 1) as u64;
+                    Ok(Object::Int(
+                        *lo + (self.next_random_u64() % span) as i64,
+                    ))
+                }
+                _ => Err("random_int expects (INTEGER) or (INTEGER, INTEGER)".to_string()),
+            },
+            "random_choice" => match args.as_slice() {
+                [Object::Array(items)] => {
+                    if items.is_empty() {
+                        return Err("random_choice of empty array".to_string());
+                    }
+                    let idx = (self.next_random_u64() % items.len() as u64) as usize;
+                    Ok(items[idx].clone())
+                }
+                [Object::Str(s)] => {
+                    let chars: Vec<char> = s.chars().collect();
+                    if chars.is_empty() {
+                        return Err("random_choice of empty string".to_string());
+                    }
+                    let idx = (self.next_random_u64() % chars.len() as u64) as usize;
+                    Ok(Object::Str(chars[idx].to_string()))
+                }
+                _ => Err("random_choice expects an ARRAY or STRING argument".to_string()),
+            },
+            "push" | "append" => match args.as_slice() {
+                [Object::Array(items), value] => {
+                    let mut out = items.clone();
+                    out.push(value.clone());
+                    Ok(Object::Array(out))
+                }
+                _ => Err(format!("{} expects (ARRAY, value)", name)),
+            },
+            "insert" => match args.as_slice() {
+                [Object::Array(items), Object::Int(i), value] => {
+                    if *i < 0 || *i as usize > items.len() {
+                        return Err(format!(
+                            "insert index out of range: {} (len {})",
+                            i,
+                            items.len()
+                        ));
+                    }
+                    let mut out = items.clone();
+                    out.insert(*i as usize, value.clone());
+                    Ok(Object::Array(out))
+                }
+                _ => Err("insert expects (ARRAY, INTEGER, value)".to_string()),
+            },
+            "remove_at" => match args.as_slice() {
+                [Object::Array(items), Object::Int(i)] => {
+                    if *i < 0 || *i as usize >= items.len() {
+                        return Err(format!(
+                            "remove_at index out of bounds: {} (len {})",
+                            i,
+                            items.len()
+                        ));
+                    }
+                    let mut out = items.clone();
+                    out.remove(*i as usize);
+                    Ok(Object::Array(out))
+                }
+                _ => Err("remove_at expects (ARRAY, INTEGER)".to_string()),
+            },
+            "remove" => match args.as_slice() {
+                [Object::Array(items), needle] => {
+                    let mut out = items.clone();
+                    match out.iter().position(|item| values_equal(item, needle)) {
+                        Some(idx) => {
+                            out.remove(idx);
+                            Ok(Object::Array(out))
+                        }
+                        None => Err("remove: value not found in array".to_string()),
+                    }
+                }
+                _ => Err("remove expects (ARRAY, value)".to_string()),
+            },
+            "first" | "last" => match args.as_slice() {
+                [Object::Array(items)] => {
+                    let picked = if name == "first" {
+                        items.first()
+                    } else {
+                        items.last()
+                    };
+                    Ok(picked.cloned().unwrap_or(Object::Null))
+                }
+                [Object::Str(s)] => {
+                    let picked = if name == "first" {
+                        s.chars().next()
+                    } else {
+                        s.chars().last()
+                    };
+                    Ok(picked
+                        .map(|c| Object::Str(c.to_string()))
+                        .unwrap_or(Object::Null))
+                }
+                _ => Err(format!("{} expects an ARRAY or STRING argument", name)),
+            },
+            "take" | "drop" => match args.as_slice() {
+                [value, Object::Int(n)] => {
+                    let items = array_or_chars(value)?;
+                    let n = (*n).max(0) as usize;
+                    let slice: Vec<Object> = if name == "take" {
+                        items.iter().take(n).cloned().collect()
+                    } else {
+                        items.iter().skip(n).cloned().collect()
+                    };
+                    match value {
+                        Object::Str(_) => Ok(Object::Str(
+                            slice.iter().map(|v| v.to_string()).collect(),
+                        )),
+                        _ => Ok(Object::Array(slice)),
+                    }
+                }
+                _ => Err(format!("{} expects (ARRAY|STRING, INTEGER)", name)),
+            },
+            "chunk" => match args.as_slice() {
+                [Object::Array(items), Object::Int(size)] => {
+                    if *size <= 0 {
+                        return Err("chunk size must be > 0".to_string());
+                    }
+                    Ok(Object::Array(
+                        items
+                            .chunks(*size as usize)
+                            .map(|c| Object::Array(c.to_vec()))
+                            .collect(),
+                    ))
+                }
+                _ => Err("chunk expects (ARRAY, INTEGER)".to_string()),
+            },
+            "flatten" => match args.as_slice() {
+                [Object::Array(items)] => {
+                    fn flatten_into(items: &[Object], out: &mut Vec<Object>) {
+                        for item in items {
+                            match item {
+                                Object::Array(inner) => flatten_into(inner, out),
+                                other => out.push(other.clone()),
+                            }
+                        }
+                    }
+                    let mut out = Vec::new();
+                    flatten_into(items, &mut out);
+                    Ok(Object::Array(out))
+                }
+                _ => Err("flatten expects an ARRAY argument".to_string()),
+            },
+            "unique" => match args.as_slice() {
+                [Object::Array(items)] => {
+                    let mut out: Vec<Object> = Vec::new();
+                    for item in items {
+                        if !out.iter().any(|kept| values_equal(kept, item)) {
+                            out.push(item.clone());
+                        }
+                    }
+                    Ok(Object::Array(out))
+                }
+                _ => Err("unique expects an ARRAY argument".to_string()),
+            },
+            "zip" => match args.as_slice() {
+                [Object::Array(a), Object::Array(b)] => Ok(Object::Array(
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(x, y)| Object::Array(vec![x.clone(), y.clone()]))
+                        .collect(),
+                )),
+                _ => Err("zip expects (ARRAY, ARRAY)".to_string()),
+            },
+            "enumerate" => match args.as_slice() {
+                [value] => {
+                    let items = array_or_chars(value)?;
+                    Ok(Object::Array(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                Object::Array(vec![Object::Int(i as i64), v])
+                            })
+                            .collect(),
+                    ))
+                }
+                _ => Err("enumerate expects an ARRAY or STRING argument".to_string()),
+            },
+            "sum" | "product" => match args.as_slice() {
+                [Object::Array(items)] => {
+                    let identity_int: i64 = if name == "sum" { 0 } else { 1 };
+                    let mut int_acc = identity_int;
+                    let mut float_acc = identity_int as f64;
+                    let mut all_int = true;
+                    let mut overflow = false;
+                    for item in items {
+                        match item {
+                            Object::Int(v) => {
+                                float_acc = if name == "sum" {
+                                    float_acc + *v as f64
+                                } else {
+                                    float_acc * *v as f64
+                                };
+                                match if name == "sum" {
+                                    int_acc.checked_add(*v)
+                                } else {
+                                    int_acc.checked_mul(*v)
+                                } {
+                                    Some(next) => int_acc = next,
+                                    None => overflow = true,
+                                }
+                            }
+                            Object::Float(v) => {
+                                all_int = false;
+                                float_acc = if name == "sum" {
+                                    float_acc + *v
+                                } else {
+                                    float_acc * *v
+                                };
+                            }
+                            other => {
+                                return Err(format!(
+                                    "{} expects NUMBER elements, got {}",
+                                    name,
+                                    type_name(other)
+                                ))
+                            }
+                        }
+                    }
+                    if all_int && !overflow {
+                        Ok(Object::Int(int_acc))
+                    } else {
+                        Ok(Object::Float(float_acc))
+                    }
+                }
+                _ => Err(format!("{} expects an ARRAY argument", name)),
+            },
+            "sort" | "sorted" => match args.as_slice() {
+                [Object::Array(items)] => {
+                    let mut out = items.clone();
+                    out.sort_by(|a, b| {
+                        compare_values(a, b)
+                            .unwrap_or_else(|_| a.to_string().cmp(&b.to_string()))
+                    });
+                    Ok(Object::Array(out))
+                }
+                _ => Err(format!("{} expects an ARRAY argument", name)),
+            },
+            "merge" => {
+                let mut merged: std::collections::BTreeMap<String, Object> =
+                    std::collections::BTreeMap::new();
+                for arg in &args {
+                    match arg {
+                        Object::Record(entries) => {
+                            for (k, v) in entries {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "merge expects RECORD arguments, got {}",
+                                type_name(other)
+                            ))
+                        }
+                    }
+                }
+                Ok(Object::Record(merged))
+            }
+            "get" => match args.as_slice() {
+                [Object::Record(entries), Object::Str(key)] => {
+                    Ok(entries.get(key).cloned().unwrap_or(Object::Null))
+                }
+                [Object::Record(entries), Object::Str(key), default] => {
+                    Ok(entries.get(key).cloned().unwrap_or_else(|| default.clone()))
+                }
+                [Object::Array(items), Object::Int(i)] => {
+                    Ok(if *i < 0 || *i as usize >= items.len() {
+                        Object::Null
+                    } else {
+                        items[*i as usize].clone()
+                    })
+                }
+                [Object::Array(items), Object::Int(i), default] => {
+                    Ok(if *i < 0 || *i as usize >= items.len() {
+                        default.clone()
+                    } else {
+                        items[*i as usize].clone()
+                    })
+                }
+                _ => Err("get expects (RECORD|ARRAY, STRING|INTEGER[, default])".to_string()),
+            },
+            "pick" => match args.as_slice() {
+                [Object::Record(entries), Object::Array(keys)] => {
+                    let mut picked = std::collections::BTreeMap::new();
+                    for key in keys {
+                        match key {
+                            Object::Str(k) => {
+                                if let Some(v) = entries.get(k) {
+                                    picked.insert(k.clone(), v.clone());
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "pick keys must be STRING, got {}",
+                                    type_name(other)
+                                ))
+                            }
+                        }
+                    }
+                    Ok(Object::Record(picked))
+                }
+                _ => Err("pick expects (RECORD, ARRAY of STRING keys)".to_string()),
+            },
+            "omit" => match args.as_slice() {
+                [Object::Record(entries), Object::Array(keys)] => {
+                    let drop_keys: Vec<String> = keys
+                        .iter()
+                        .map(|k| match k {
+                            Object::Str(s) => Ok(s.clone()),
+                            other => Err(format!(
+                                "omit keys must be STRING, got {}",
+                                type_name(other)
+                            )),
+                        })
+                        .collect::<Result<Vec<String>, String>>()?;
+                    Ok(Object::Record(
+                        entries
+                            .iter()
+                            .filter(|(k, _)| !drop_keys.contains(k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ))
+                }
+                _ => Err("omit expects (RECORD, ARRAY of STRING keys)".to_string()),
+            },
+            "entries" => match args.as_slice() {
+                [Object::Record(entries)] => Ok(Object::Array(
+                    entries
+                        .iter()
+                        .map(|(k, v)| {
+                            Object::Array(vec![Object::Str(k.clone()), v.clone()])
+                        })
+                        .collect(),
+                )),
+                _ => Err("entries expects a RECORD argument".to_string()),
+            },
+            "from_entries" => match args.as_slice() {
+                [Object::Array(pairs)] => {
+                    let mut record = std::collections::BTreeMap::new();
+                    for pair in pairs {
+                        match pair {
+                            Object::Array(parts) if parts.len() == 2 => {
+                                match &parts[0] {
+                                    Object::Str(k) => {
+                                        record.insert(k.clone(), parts[1].clone());
+                                    }
+                                    other => {
+                                        return Err(format!(
+                                            "from_entries keys must be STRING, got {}",
+                                            type_name(other)
+                                        ))
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "from_entries expects [key, value] pairs, got {}",
+                                    type_name(other)
+                                ))
+                            }
+                        }
+                    }
+                    Ok(Object::Record(record))
+                }
+                _ => Err("from_entries expects an ARRAY argument".to_string()),
+            },
+            "invert" => match args.as_slice() {
+                [Object::Record(entries)] => {
+                    let mut inverted = std::collections::BTreeMap::new();
+                    for (key, value) in entries {
+                        inverted.insert(value.to_string(), Object::Str(key.clone()));
+                    }
+                    Ok(Object::Record(inverted))
+                }
+                _ => Err("invert expects a RECORD argument".to_string()),
             },
             "len" => match args.as_slice() {
                 [Object::Str(s)] => Ok(Object::Int(s.chars().count() as i64)),
                 [Object::Array(items)] => Ok(Object::Int(items.len() as i64)),
-                _ => Err("len expects a single STRING or ARRAY argument".to_string()),
+                [Object::Record(entries)] => Ok(Object::Int(entries.len() as i64)),
+                _ => Err("len expects a single STRING, ARRAY, or RECORD argument".to_string()),
             },
             "type" => match args.as_slice() {
                 [value] => Ok(Object::Str(type_name(value).to_string())),
@@ -3367,6 +5503,353 @@ impl Interpreter {
             _ => Err(format!("unknown builtin: {}", name)),
         }
     }
+}
+
+fn parse_int_text(text: &str, radix: u32) -> Result<Object, String> {
+    if !(2..=36).contains(&radix) {
+        return Err(format!("parse_int radix out of range: {}", radix));
+    }
+    let trimmed = text.trim();
+    let (negative, digits) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let magnitude = u64::from_str_radix(digits, radix)
+        .map_err(|_| format!("parse_int: cannot parse {:?} (radix {})", text, radix))?;
+    let value = if negative {
+        if magnitude == (i64::MAX as u64) + 1 {
+            return Ok(Object::Int(i64::MIN));
+        }
+        if magnitude > i64::MAX as u64 {
+            return Err(format!("parse_int: cannot parse {:?} (radix {})", text, radix));
+        }
+        Object::Int(-(magnitude as i64))
+    } else {
+        if magnitude > i64::MAX as u64 {
+            return Err(format!("parse_int: cannot parse {:?} (radix {})", text, radix));
+        }
+        Object::Int(magnitude as i64)
+    };
+    Ok(value)
+}
+
+fn pad_text(s: &str, target_len: i64, pad: &str, at_start: bool) -> Result<String, String> {
+    if target_len < 0 {
+        return Err("pad length must be >= 0".to_string());
+    }
+    let count = s.chars().count();
+    let target = target_len as usize;
+    if count >= target {
+        return Ok(s.to_string());
+    }
+    if pad.is_empty() {
+        return Err("pad string must not be empty".to_string());
+    }
+    let needed = target - count;
+    let pad_chars: Vec<char> = pad.chars().collect();
+    let padding: String = (0..needed)
+        .map(|i| pad_chars[i % pad_chars.len()])
+        .collect();
+    Ok(if at_start {
+        format!("{}{}", padding, s)
+    } else {
+        format!("{}{}", s, padding)
+    })
+}
+
+fn array_or_chars(value: &Object) -> Result<Vec<Object>, String> {
+    match value {
+        Object::Array(items) => Ok(items.clone()),
+        Object::Str(s) => Ok(s.chars().map(|c| Object::Str(c.to_string())).collect()),
+        other => Err(format!(
+            "expected ARRAY or STRING, got {}",
+            type_name(other)
+        )),
+    }
+}
+
+fn hex_decode_text(text: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if digits.len() % 2 != 0 {
+        return Err("hex_decode: odd number of hex digits".to_string());
+    }
+    let mut out = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.chunks(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("hex_decode: invalid digit {:?}", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("hex_decode: invalid digit {:?}", pair[1] as char))?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Ok(out)
+}
+
+const B64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut values: Vec<u8> = Vec::new();
+    let mut padding = 0usize;
+    for &b in &clean {
+        if b == b'=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 {
+            return Err("base64_decode: data after padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("base64_decode: invalid character {:?}", b as char)),
+        };
+        values.push(v);
+    }
+    if padding > 2 || (values.len() + padding) % 4 != 0 {
+        return Err("base64_decode: invalid length/padding".to_string());
+    }
+    let mut out = Vec::new();
+    for chunk in values.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, &v) in chunk.iter().enumerate() {
+            n |= (v as u32) << (18 - 6 * i);
+        }
+        if chunk.len() == 4 {
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+            out.push(n as u8);
+        } else if chunk.len() == 3 {
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+        } else if chunk.len() == 2 {
+            out.push((n >> 16) as u8);
+        } else {
+            return Err("base64_decode: invalid length".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for &b in text.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn url_decode(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("url_decode: truncated % escape".to_string());
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => out.push((h * 16 + l) as u8),
+                    _ => return Err("url_decode: invalid % escape".to_string()),
+                }
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("url_decode: invalid UTF-8: {}", e))
+}
+
+/// FNV-1a 64 over a canonical byte form (raw bytes for strings,
+/// JSON for data values, display form otherwise). Stable across runs.
+fn hash_value(value: &Object) -> u64 {
+    let canonical: Vec<u8> = match value {
+        Object::Str(s) => s.as_bytes().to_vec(),
+        Object::Int(_) | Object::Float(_) | Object::Bool(_)
+        | Object::Array(_) | Object::Record(_) | Object::Null => {
+            stringify_json(value)
+                .unwrap_or_else(|_| value.to_string())
+                .into_bytes()
+        }
+        other => other.to_string().into_bytes(),
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Minimal printf: `%s %d %i %f %x %X %%` with optional `-`/`0` flags,
+/// width, and `.precision` (decimals for %f, min digits for %d, max
+/// chars for %s). Extra/missing arguments are errors.
+fn format_printf(template: &str, args: &[Object]) -> Result<String, String> {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    let mut arg_index = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < chars.len() && chars[i] == '%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut left_align = false;
+        let mut zero_pad = false;
+        while i < chars.len() && (chars[i] == '-' || chars[i] == '0') {
+            if chars[i] == '-' {
+                left_align = true;
+            } else {
+                zero_pad = true;
+            }
+            i += 1;
+        }
+        let mut width = 0usize;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            width = width * 10 + chars[i].to_digit(10).unwrap() as usize;
+            i += 1;
+        }
+        let mut precision: Option<usize> = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            let mut p = 0usize;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                p = p * 10 + chars[i].to_digit(10).unwrap() as usize;
+                i += 1;
+            }
+            precision = Some(p);
+        }
+        if i >= chars.len() {
+            return Err("format: dangling % at end of template".to_string());
+        }
+        let spec = chars[i];
+        i += 1;
+        if !matches!(spec, 's' | 'd' | 'i' | 'f' | 'x' | 'X') {
+            return Err(format!("format: unsupported conversion %{}", spec));
+        }
+        if arg_index >= args.len() {
+            return Err(format!(
+                "format: not enough arguments for %{}",
+                spec
+            ));
+        }
+        let arg = &args[arg_index];
+        arg_index += 1;
+        let numeric = spec != 's';
+        let mut core = match spec {
+            's' => {
+                let text = arg.to_string();
+                match precision {
+                    Some(p) => text.chars().take(p).collect::<String>(),
+                    None => text,
+                }
+            }
+            'd' | 'i' => {
+                let v = to_i64_round(arg)
+                    .map_err(|e| format!("format %{}: {}", spec, e))?;
+                let sign = if v < 0 { "-" } else { "" };
+                let mut digits = v.unsigned_abs().to_string();
+                if let Some(p) = precision {
+                    if digits.len() < p {
+                        digits = format!("{}{}", "0".repeat(p - digits.len()), digits);
+                    }
+                }
+                format!("{}{}", sign, digits)
+            }
+            'x' | 'X' => {
+                let v = to_i64_round(arg)
+                    .map_err(|e| format!("format %{}: {}", spec, e))?;
+                if v < 0 {
+                    return Err(format!("format %{}: negative value", spec));
+                }
+                let mut digits = format!("{:x}", v);
+                if spec == 'X' {
+                    digits = digits.to_uppercase();
+                }
+                if let Some(p) = precision {
+                    if digits.len() < p {
+                        digits = format!("{}{}", "0".repeat(p - digits.len()), digits);
+                    }
+                }
+                digits
+            }
+            _ => {
+                let v = to_f64(arg).map_err(|e| format!("format %f: {}", e))?;
+                format!("{:.*}", precision.unwrap_or(6), v)
+            }
+        };
+        if core.chars().count() < width {
+            let missing = width - core.chars().count();
+            if left_align {
+                core.push_str(&" ".repeat(missing));
+            } else if zero_pad && numeric {
+                // Zeros go after a leading sign.
+                if let Some(rest) = core.strip_prefix('-') {
+                    core = format!("-{}{}", "0".repeat(missing), rest);
+                } else {
+                    core = format!("{}{}", "0".repeat(missing), core);
+                }
+            } else {
+                core = format!("{}{}", " ".repeat(missing), core);
+            }
+        }
+        out.push_str(&core);
+    }
+    if arg_index != args.len() {
+        return Err(format!(
+            "format: {} unused argument(s)",
+            args.len() - arg_index
+        ));
+    }
+    Ok(out)
 }
 
 fn is_truthy(obj: &Object) -> bool {
