@@ -127,6 +127,75 @@
     } catch (e) { /* events are best-effort in the spike */ }
   }
 
+  function dispatchLocal(channel, value) {
+    var set = listeners.get(channel);
+    if (!set) {
+      window.__photonTrace.push("no-listener:" + channel);
+      return;
+    }
+    window.__photonTrace.push("dispatch:" + channel + " listeners=" + set.size);
+    for (var handler of Array.from(set)) {
+      try { handler({}, value); } catch (e) {
+        window.__photonBridgeErrors.push("dispatch " + channel + ": " + ((e && e.message) || e));
+      }
+    }
+  }
+
+  function afterInvoke(channel, args, value) {
+    // Send visibility: the write landed in the DB; nudge the
+    // conversation store to invalidate + refetch instead of
+    // showing stale state until reload.
+    if (channel === "agent:send-message" && value && value.threadSequence) {
+      var payload = (args[0] && args[0].payload) || {};
+      dispatchLocal("agent:event", {
+        serverId: "local",
+        event: {
+          type: "conversation-invalidated",
+          agentId: payload.agentId || "",
+          revision: value.threadSequence,
+        },
+      });
+      // Fetch the freshest page and push it as a conversation-page
+      // event — the renderer's designed apply path for new messages.
+      invoke("agent:read-conversation-page", {
+        serverId: "local",
+        payload: { agentId: payload.agentId || "", limit: 50 },
+      }).then(function (page) {
+        window.__photonTrace.push("page-fetch:" + (page ? page.messages.length : "null-page"));
+        if (page && Array.isArray(page.messages)) {
+          dispatchLocal("agent:event", {
+            serverId: "local",
+            event: { type: "conversation-page", page: page },
+          });
+        }
+        // Self-healing visibility fallback: if the renderer has not
+        // painted the new message shortly after, reload the page so
+        // the conversation refetches from the DB (photo-finish v1
+        // until the synthetic page-apply path is fully understood).
+        var sentText = payload.text || "";
+        setTimeout(function () {
+          if (sentText && document.body && !document.body.innerText.includes(sentText.indexOf("\n") >= 0 ? sentText.split("\n")[0].slice(0, 40) : sentText.slice(0, 40))) {
+            window.__photonTrace.push("send-visibility-reload");
+            window.location.reload();
+          }
+        }, 1800);
+      }).catch(function (e) {
+        window.__photonBridgeErrors.push("page-fetch: " + ((e && e.message) || e));
+      });
+    }
+    // Browser panel: keep display-state listeners fresh after tab
+    // mutations, and open a real browser tab for the page (the
+    // Electron BrowserView surface has no Photon equivalent yet).
+    if (channel === "browser:open" || channel === "browser:navigate" || channel === "browser:close" || channel === "browser:activate") {
+      invoke("browser:get-display-state").then(function (state) {
+        dispatchLocal("browser:display-state-event", state);
+      }).catch(function () {});
+      if (channel === "browser:open" && value && value.url) {
+        try { window.open(value.url, "_blank", "noopener"); } catch (e) { /* popup blocked */ }
+      }
+    }
+  }
+
   function invoke(channel) {
     if (window.__photonTrace.length < 500) window.__photonTrace.push("invoke:" + channel);
     var args = Array.prototype.slice.call(arguments, 1);
@@ -149,7 +218,9 @@
           window.__photonMissingChannels.push(channel);
           throw new Error(parsed.error);
         }
-        return parsed ? parsed.value : null;
+        var value = parsed ? parsed.value : null;
+        try { afterInvoke(channel, args, value); } catch (e) { /* synth is best-effort */ }
+        return value;
       })
       .catch(function (err) {
         window.__photonBridgeErrors.push(channel + ": " + err.message);
