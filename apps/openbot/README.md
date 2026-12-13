@@ -78,12 +78,17 @@ next step behind the same API.
 
 ## Limitations (honest, tracked)
 
-- **Write-back not yet implemented.** DB analysis proved direct-SQL
-  writes are coherent only with OpenBot stopped (event-sourced
-  dispatch: receipt + events + projections atomically), or via
-  OpenBot's own Team API (loopback :38313, keypair/session auth —
-  replication spike pending). Sending messages from the port is the
-  next gate; until then the port is a faithful read mirror.
+- **Write-back not yet implemented.** Two paths were reconnoitered:
+  (a) OpenBot's Team API (loopback :38313) — protocol negotiation is
+  trivial (version headers), but no usable credential exists on disk
+  (0 persisted sessions; automation-server token files absent and
+  agents not opted into automation), so a Photon-owned member would
+  need a one-time owner invite; (b) stopped-app direct dispatch
+  replication (receipt + events + projections in one transaction,
+  single-writer gate refuses while Electron runs) — exact write-set
+  spec extracted from main-process code, implementation in progress.
+  Until one lands, the port is a faithful read mirror and send
+  attempts surface a visible error (never a fake success).
 - Live agent events: presence + full-status events stream on DB
   changes; granular turn/message delta translation
   (`conversation.snapshot-updated` etc.) is partial — views refresh
