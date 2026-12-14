@@ -48,6 +48,12 @@
   var lastSendSynthAt = Object.create(null);
   var lastDispatchedPageRevision = Object.create(null);
   var SEND_SYNTH_IN_FLIGHT_MS = 3000;
+  // SSE page-fetch coalescing (per agentId): at most one
+  // read-conversation-page fetch in flight; invalidations arriving
+  // mid-fetch stash the latest event as pending and replay it once
+  // on settle, instead of spawning a fetch per DB-seq advance.
+  var ssePageInFlight = Object.create(null);
+  var ssePagePending = Object.create(null);
 
   window.__photonMissingChannels = [];
   window.__photonBridgeErrors = [];
@@ -241,6 +247,12 @@
   // The refetch goes through invoke("agent:read-conversation-page"),
   // whose afterInvoke has no dispatch branch, and page dispatch
   // uses dispatchLocal (no SSE re-entry) — no loop is possible.
+  // Daemon status events (agent:event {type:"status",...}) that
+  // follow each invalidated are deliberate no-ops here: the SSE
+  // loop forwards them generically (renderer status consumers see
+  // them), and this handler returns unless the event is
+  // conversation-invalidated. Status carries no page content;
+  // refetch-on-invalidated is the paint.
   function handleSseInvalidated(value) {
     try {
       var event = value && value.event;
@@ -256,6 +268,30 @@
         window.__photonTrace.push("sse-invalidated-skip-send-inflight:" + agentId);
         return;
       }
+      if (ssePageInFlight[agentId]) {
+        ssePagePending[agentId] = {
+          serverId: serverId,
+          revision: isRevision(event.revision) ? event.revision : null,
+        };
+        window.__photonTrace.push("sse-page-coalesce:" + agentId);
+        return;
+      }
+      ssePageInFlight[agentId] = true;
+      var settleSsePage = function () {
+        delete ssePageInFlight[agentId];
+        var pendingSse = ssePagePending[agentId];
+        if (pendingSse) {
+          delete ssePagePending[agentId];
+          handleSseInvalidated({
+            serverId: pendingSse.serverId,
+            event: {
+              type: "conversation-invalidated",
+              agentId: agentId,
+              revision: pendingSse.revision,
+            },
+          });
+        }
+      };
       invoke("agent:read-conversation-page", {
         serverId: serverId,
         payload: { agentId: agentId, limit: 50 },
@@ -263,18 +299,22 @@
         var normalized = normalizeConversationPage(page);
         if (!normalized) {
           window.__photonTrace.push("sse-page-fetch-invalid");
+          settleSsePage();
           return;
         }
         var lastRev = lastDispatchedPageRevision[normalized.agentId];
         if (typeof lastRev === "number" && normalized.revision <= lastRev) {
           window.__photonTrace.push("sse-page-skip-stale:" + normalized.agentId + ":" + normalized.revision);
+          settleSsePage();
           return;
         }
         if (!dispatchConversationPage(serverId, normalized)) {
           window.__photonTrace.push("sse-page-dispatch-dropped");
         }
+        settleSsePage();
       }).catch(function (e) {
         window.__photonBridgeErrors.push("sse-page-fetch: " + ((e && e.message) || e));
+        settleSsePage();
       });
     } catch (e) {
       window.__photonTrace.push("sse-invalidated-error: " + ((e && e.message) || e));
