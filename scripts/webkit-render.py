@@ -123,6 +123,37 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
             _time.sleep(0.03)
         return out
 
+    def _eval(script):
+        out = {}
+        done = {"v": False}
+
+        def _cb(_v, res, _d=None):
+            try:
+                val = _view.evaluate_javascript_finish(res)
+                txt = val.to_string()
+                try:
+                    out["result"] = json.loads(txt)
+                except Exception:
+                    out["result"] = txt
+                out["ok"] = True
+            except Exception as e:
+                out["ok"] = False
+                out["error"] = str(e)
+            done["v"] = True
+
+        _view.evaluate_javascript(script, -1, None, None, None, _cb, None)
+        ctx = GLib.MainContext.default()
+        start = _time.time()
+        while not done["v"] and _time.time() - start < 15:
+            while ctx.pending():
+                ctx.iteration(False)
+            ctx.iteration(True)
+            _time.sleep(0.03)
+        if not done["v"]:
+            return {"ok": False, "error": "eval timeout"}
+        out["url"] = _view.get_uri()
+        return out
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -147,7 +178,11 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
                 r["url"] = _view.get_uri()
                 print(json.dumps(r), flush=True)
             elif op == "eval":
-                r = {"ok": False, "error": "eval not supported in serve mode"}
+                script = cmd.get("script") or ""
+                if not script:
+                    r = {"ok": False, "error": "eval: empty script"}
+                else:
+                    r = _eval(script)
                 print(json.dumps(r), flush=True)
             else:
                 print(json.dumps({"ok": False, "error": f"unknown op {op}"}), flush=True)

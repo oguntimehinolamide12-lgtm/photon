@@ -1041,7 +1041,7 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: bridge connected\n\n"
     );
     let _ = stream.flush();
-    let presence_line = "data: {\"channel\":\"servers:presence\",\"value\":{\"serverId\":\"local\",\"snapshot\":{\"serverId\":\"local\",\"members\":[{\"id\":\"local-user\",\"username\":\"you\",\"email\":null,\"role\":\"owner\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"disabled\":false,\"online\":true,\"typingAgentId\":null}],\"updatedAt\":\"2026-12-13T00:00:00.000Z\"}}}\n\n";
+    let presence_line = "data: {\"channel\":\"servers:presence\",\"value\":{\"serverId\":\"local\",\"snapshot\":{\"serverId\":\"local\",\"members\":[{\"id\":\"local-user\",\"username\":\"you\",\"name\":null,\"email\":null,\"role\":\"owner\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"disabled\":false,\"online\":true,\"typingAgentId\":null}],\"updatedAt\":\"2026-12-13T00:00:00.000Z\"}}}\n\n";
     let status_line = "data: {\"channel\":\"agent:event\",\"value\":{\"serverId\":\"local\",\"event\":{\"type\":\"status\",\"status\":{\"phase\":\"ready\",\"cliVersion\":null,\"message\":null,\"auth\":{\"kind\":\"photon\"},\"capabilities\":{\"chat\":\"ready\",\"browser\":\"ready\",\"computerUse\":\"unavailable\"},\"providers\":[],\"fullAccess\":true}}}}\n\n";
     if app == "openbot" {
         // Presence snapshot (shape per preload
@@ -1106,9 +1106,11 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
                 }
                 if !*inner.running.lock().unwrap() && !term_exited.contains(&agent_id) {
                     term_exited.insert(agent_id.clone());
+                    let exit_code = lock_poison(&inner.exit_code).unwrap_or(-1);
                     let line = format!(
-                        "data: {{\"channel\":\"terminal:exit\",\"value\":{{\"agentId\":{},\"exitCode\":0}}}}\n\n",
-                        serde_json::json!(agent_id).to_string()
+                        "data: {{\"channel\":\"terminal:exit\",\"value\":{{\"agentId\":{},\"exitCode\":{}}}}}\n\n",
+                        serde_json::json!(agent_id).to_string(),
+                        exit_code
                     );
                     if stream.write_all(line.as_bytes()).is_err() {
                         return;
@@ -2233,7 +2235,9 @@ fn make_host(
         // powerful stays privileged-only (see sys.exec/fs gates).
         if !privileged
             && app_name.as_deref() != Some("openbot")
-            && name.starts_with("photon.terminal.")
+            && (name.starts_with("photon.terminal.")
+                || name == "photon.openbot.read_instructions"
+                || name == "photon.openbot.write_instructions")
         {
             return Err(
                 "photon.terminal.* requires a privileged context or the openbot app bridge"
@@ -2328,9 +2332,16 @@ fn make_host(
             }
             "photon.fs.read" => match args.as_slice() {
                 [O::Str(path)] => {
-                    if !privileged && !path_under_openbot_config(path) {
+                    // Read-only widening (Phase 1): workspace/shared
+                    // previews live under the OpenBot home tree, same
+                    // confinement fs.list already allows. Writes stay
+                    // config-dir-only below.
+                    if !privileged
+                        && !canonical_path_under(path, &openbot_config_dir())
+                        && !canonical_path_under(path, &openbot_home_dir())
+                    {
                         return Err(format!(
-                            "photon.fs.read denied outside OpenBot config dir in unprivileged context: {}",
+                            "photon.fs.read denied outside OpenBot config/home dirs in unprivileged context: {}",
                             path
                         ));
                     }
@@ -2342,7 +2353,10 @@ fn make_host(
             },
             "photon.fs.write" => match args.as_slice() {
                 [O::Str(path), O::Str(content)] => {
-                    if !privileged && !path_under_openbot_config(path) {
+                    if !privileged
+                        && !(path_under_openbot_config(path)
+                            && canonical_path_under(path, &openbot_config_dir()))
+                    {
                         return Err(format!(
                             "photon.fs.write denied outside OpenBot config dir in unprivileged context: {}",
                             path
@@ -2562,6 +2576,10 @@ fn make_host(
                 }
                 _ => Err("photon.browser.live_stop()".to_string()),
             },
+            "photon.browser.live_input" => match args.as_slice() {
+                [O::Str(input_json)] => browser_live_input(&ctx, input_json),
+                _ => Err("photon.browser.live_input(inputJson)".to_string()),
+            },
             "photon.browser.capture_preview" => match args.as_slice() {
                 [O::Str(id)] => browser_capture_preview(&ctx, id),
                 _ => Err("photon.browser.capture_preview(tabId)".to_string()),
@@ -2592,6 +2610,35 @@ fn make_host(
             "photon.terminal.snapshot" => match args.as_slice() {
                 [O::Str(agent_id)] => Ok(terminal_snapshot(&ctx, agent_id)),
                 _ => Err("photon.terminal.snapshot(agentId)".to_string()),
+            },
+            "photon.fs.list" => match args.as_slice() {
+                [O::Str(path)] => {
+                    if !privileged && !path_under_openbot_home(path) {
+                        return Err(format!(
+                            "photon.fs.list denied outside OpenBot home in unprivileged context: {}",
+                            path
+                        ));
+                    }
+                    fs_list(path, privileged)
+                }
+                _ => Err("photon.fs.list(path)".to_string()),
+            },
+            "photon.fs.read_bytes" => match args.as_slice() {
+                [O::Str(path)] => fs_read_bytes(path, None, privileged),
+                [O::Str(path), O::Int(max)] => {
+                    fs_read_bytes(path, Some(*max), privileged)
+                }
+                _ => Err("photon.fs.read_bytes(path[, maxBytes])".to_string()),
+            },
+            "photon.openbot.read_instructions" => match args.as_slice() {
+                [O::Str(agent_id)] => openbot_read_instructions(agent_id),
+                _ => Err("photon.openbot.read_instructions(agentId)".to_string()),
+            },
+            "photon.openbot.write_instructions" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(text)] => {
+                    openbot_write_instructions(agent_id, text)
+                }
+                _ => Err("photon.openbot.write_instructions(agentId, text)".to_string()),
             },
             "photon.openbot.paths" => match args.as_slice() {
                 [] => Ok(openbot_paths_record()),
@@ -4503,7 +4550,12 @@ fn terminal_open(
 }
 
 fn terminal_close(ctx: &Arc<Ctx>, agent_id: &str) -> bool {
-    let inner = ctx.terminals.lock().unwrap().remove(agent_id);
+    // Keep a tombstone entry (running=false) instead of removing:
+    // the SSE loop only iterates map entries, so removal would
+    // swallow the terminal:exit event for user-closed panes.
+    // Reopen replaces the entry; exited panes already persist
+    // in the map the same way.
+    let inner = ctx.terminals.lock().unwrap().get(agent_id).cloned();
     match inner {
         Some(inner) => {
             if let Some(mut child) = lock_poison(&inner.child).take() {
@@ -5338,6 +5390,434 @@ fn render_session_shot(
     let width = resp.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
     let height = resp.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
     Ok((bytes, width, height))
+}
+
+/// Forward one live-view input event (renderer BrowserLiveView
+/// `sendLiveViewInput` payload, JSON-encoded by main.as) to the
+/// persistent WebKit render session as a JS eval at fractional
+/// coordinates. Input has NO tabId (renderer relies on the host's
+/// live tab), so the tab comes from ctx.browser_live — the same
+/// source the SSE frame loop uses (main.rs SSE live block).
+/// Types handled: pointer{down,up,move,wheel}, key{down,up,char},
+/// paste, cut. "ack" is a deliberate no-op BEFORE any session work
+/// (renderer acks every frame; eval-ing it would serialize a
+/// round-trip per frame against render_session_shot).
+/// "copy"/"dialog" are Err: copy needs a reply queue back to the
+/// renderer (live-view-event "copied" variant, no producer today)
+/// and dialog needs WebKit dialog-signal handling in the helper —
+/// neither exists; failing loudly beats faking it.
+/// `modifiers` (bitmask int) and per-frame `sequence` are ignored:
+/// the ALT/CONTROL/META/SHIFT bit values are renderer-internal and
+/// synthetic Mouse/KeyboardEvents here carry no modifier state.
+fn browser_live_input(ctx: &Arc<Ctx>, input_json: &str) -> Result<alloyscript::Object, String> {
+    let input: Value = serde_json::from_str(input_json)
+        .map_err(|e| format!("live input: bad json: {}", e))?;
+    if input.get("type").and_then(|v| v.as_str()) == Some("ack") {
+        return Ok(alloyscript::Object::Bool(true));
+    }
+    let script = browser_live_input_script(&input)?;
+    let Some(script) = script else {
+        return Ok(alloyscript::Object::Bool(true));
+    };
+    let tab_id = ctx
+        .browser_live
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "live input: no live tab (start-live-view first)".to_string())?;
+    let tab_url = {
+        let tabs = ctx.browser_tabs.lock().unwrap();
+        tabs.iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.url.clone())
+            .ok_or_else(|| "live input: live tab not found".to_string())?
+    };
+    if tab_url == "about:blank" {
+        return Err("live input: live tab is about:blank".to_string());
+    }
+    let url = browser_guard_url(&tab_url)?;
+    // Same spawn/load dance as render_session_shot (lock is held
+    // across load+eval so a concurrent shot cannot interleave a
+    // second request line into the session protocol).
+    let mut guard = ctx.render_session.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(render_session_spawn()?);
+    }
+    let session = guard.as_mut().expect("session just spawned");
+    if session.loaded_url != url {
+        let resp = render_session_exchange(session, &json!({"op": "load", "url": url}))?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            if let Some(mut old) = guard.take() {
+                let _ = old.child.kill();
+            }
+            return Err(format!(
+                "live input load failed: {}",
+                resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+            ));
+        }
+        session.loaded_url = url.to_string();
+    }
+    let resp = render_session_exchange(session, &json!({"op": "eval", "script": script}))?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill();
+        }
+        return Err(format!(
+            "live input eval failed: {}",
+            resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+        ));
+    }
+    // A click may have navigated the WebKit view; adopt its URI so
+    // the next shot does not reload the stale tab URL over it.
+    if let Some(u) = resp.get("url").and_then(|v| v.as_str()) {
+        if !u.is_empty() {
+            session.loaded_url = u.to_string();
+        }
+    }
+    Ok(alloyscript::Object::Bool(true))
+}
+
+fn live_input_num(input: &Value, key: &str) -> Result<f64, String> {
+    let v = input
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("live input: {} must be a finite number", key))?;
+    Ok(v)
+}
+
+fn live_input_str(input: &Value, key: &str, max_chars: usize) -> Result<String, String> {
+    let s = input
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("live input: {} must be a string", key))?;
+    if s.chars().count() > max_chars {
+        return Err(format!("live input: {} too long", key));
+    }
+    Ok(s.to_string())
+}
+
+/// Build the eval script for one input, or None for a no-op.
+/// All interpolated strings pass through serde_json::to_string
+/// (valid JS string literal) or are validated enums/numbers —
+/// renderer text is never string-interpolated raw.
+fn browser_live_input_script(input: &Value) -> Result<Option<String>, String> {
+    let ty = input
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "live input: type must be a string".to_string())?;
+    match ty {
+        "ack" => Ok(None),
+        "pointer" => {
+            let action = live_input_str(input, "action", 8)?;
+            if !matches!(action.as_str(), "down" | "up" | "move" | "wheel") {
+                return Err(format!("live input: bad pointer action {}", action));
+            }
+            let button = match input.get("button").and_then(|v| v.as_str()) {
+                Some("middle") => 1,
+                Some("right") => 2,
+                _ => 0,
+            };
+            // Renderer sends fractional 0..1 coords (frame-relative).
+            let x = live_input_num(input, "x")?.clamp(0.0, 1.0);
+            let y = live_input_num(input, "y")?.clamp(0.0, 1.0);
+            let dx = if action == "wheel" {
+                live_input_num(input, "deltaX")?.clamp(-100_000.0, 100_000.0)
+            } else {
+                0.0
+            };
+            let dy = if action == "wheel" {
+                live_input_num(input, "deltaY")?.clamp(-100_000.0, 100_000.0)
+            } else {
+                0.0
+            };
+            let tmpl = r#"(()=>{const x=__X__*window.innerWidth,y=__Y__*window.innerHeight;const t=document.elementFromPoint(x,y)||document.body||document.documentElement;const c={bubbles:true,cancelable:true,clientX:x,clientY:y,screenX:x,screenY:y,view:window};const a="__ACTION__";const b=__BUTTON__;if(a==="wheel"){const e=new WheelEvent("wheel",{...c,deltaX:__DX__,deltaY:__DY__});if(!t.dispatchEvent(e))window.scrollBy(__DX__,__DY__);return true;}t.dispatchEvent(new MouseEvent(a==="down"?"mousedown":a==="up"?"mouseup":"mousemove",{...c,button:b,buttons:a==="down"?(b+1):0}));if(a==="down"){try{if(t.focus)t.focus();}catch(_){}}if(a==="up"){try{t.dispatchEvent(new MouseEvent("click",{...c,button:b,buttons:0}));}catch(_){}}return true;})()"#;
+            Ok(Some(
+                tmpl.replace("__X__", &x.to_string())
+                    .replace("__Y__", &y.to_string())
+                    .replace("__ACTION__", &action)
+                    .replace("__BUTTON__", &button.to_string())
+                    .replace("__DX__", &dx.to_string())
+                    .replace("__DY__", &dy.to_string()),
+            ))
+        }
+        "key" | "paste" | "cut" => {
+            // char/paste/cut insert into the focused editable.
+            // Synthetic KeyboardEvent alone does NOT produce text
+            // insertion in WebKit (untrusted), hence setRangeText /
+            // execCommand below. down/up only dispatch the event
+            // (default actions like form submit on Enter will NOT
+            // fire — documented limitation, not faked).
+            let action = if ty == "key" {
+                let a = live_input_str(input, "action", 8)?;
+                if !matches!(a.as_str(), "down" | "up" | "char") {
+                    return Err(format!("live input: bad key action {}", a));
+                }
+                a
+            } else {
+                ty.to_string()
+            };
+            let key_s = if ty == "key" {
+                live_input_str(input, "key", 64)?
+            } else {
+                String::new()
+            };
+            let code_s = if ty == "key" {
+                input
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+            } else {
+                String::new()
+            };
+            let text_s = if action == "char" {
+                // Renderer char sends text=key; fall back to key.
+                match input.get("text").and_then(|v| v.as_str()) {
+                    Some(t) => {
+                        if t.chars().count() > 128 {
+                            return Err("live input: char text too long".to_string());
+                        }
+                        t.to_string()
+                    }
+                    None => key_s.clone(),
+                }
+            } else if action == "paste" || action == "cut" {
+                live_input_str(input, "text", 100_000)?
+            } else {
+                String::new()
+            };
+            let tmpl = r#"(()=>{const a=document.activeElement||document.body;const km={key:__KEY__,code:__CODE__,bubbles:true,cancelable:true,view:window};const act="__ACTION__";const text=__TEXT__;const ins=()=>{const el=a;try{if(el&&(el.tagName==="INPUT"||el.tagName==="TEXTAREA")&&typeof el.setRangeText==="function"){const s=typeof el.selectionStart==="number"?el.selectionStart:el.value.length;const e=typeof el.selectionEnd==="number"?el.selectionEnd:s;if(el.focus)el.focus();el.setRangeText(text,s,e,"end");el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return true;}if(el&&el.isContentEditable){return !!document.execCommand("insertText",false,text);}}catch(_){}return false;};if(act==="char"||act==="paste"||act==="cut"){a.dispatchEvent(new KeyboardEvent("keydown",km));const r=ins();a.dispatchEvent(new KeyboardEvent("keyup",km));return r;}a.dispatchEvent(new KeyboardEvent(act==="up"?"keyup":"keydown",km));return true;})()"#;
+            Ok(Some(
+                tmpl.replace("__KEY__", &serde_json::to_string(&key_s).map_err(|e| e.to_string())?)
+                    .replace("__CODE__", &serde_json::to_string(&code_s).map_err(|e| e.to_string())?)
+                    .replace("__ACTION__", &action)
+                    .replace("__TEXT__", &serde_json::to_string(&text_s).map_err(|e| e.to_string())?),
+            ))
+        }
+        "copy" | "dialog" => Err(format!(
+            "live input: {} not forwarded (needs SSE reply queue / WebKit dialog handling)",
+            ty
+        )),
+        other => Err(format!("live input: unknown type {}", other)),
+    }
+}
+
+fn path_under_openbot_home(path: &str) -> bool {
+    if path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let home = openbot_home_dir();
+    std::path::Path::new(path).starts_with(&home)
+}
+
+/// True when `path` (canonicalized, resolving symlinks; parent-dir
+/// canonicalization when the final component does not exist yet)
+/// lands under the canonicalized `root`. Lexical `..`/prefix checks
+/// alone are symlink-escapable — this is the post-resolution check
+/// (security review F4/F8).
+fn canonical_path_under(path: &str, root: &str) -> bool {
+    let root_canon = match std::fs::canonicalize(root) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let p = std::path::Path::new(path);
+    let target_canon = match std::fs::canonicalize(p) {
+        Ok(c) => c,
+        Err(_) => {
+            let (Some(parent), Some(file_name)) = (p.parent(), p.file_name()) else {
+                return false;
+            };
+            match std::fs::canonicalize(parent) {
+                Ok(pc) => pc.join(file_name),
+                Err(_) => return false,
+            }
+        }
+    };
+    target_canon.starts_with(&root_canon)
+}
+
+fn fs_list(path: &str, privileged: bool) -> Result<alloyscript::Object, String> {
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("list {}: {}", path, e))?;
+    if !privileged && !canon.starts_with(std::fs::canonicalize(openbot_home_dir()).map_err(|e| format!("list {}: {}", path, e))?) {
+        return Err(format!(
+            "photon.fs.list denied outside OpenBot home in unprivileged context: {}",
+            path
+        ));
+    }
+    let mut entries: Vec<alloyscript::Object> = Vec::new();
+    let mut names: Vec<(String, bool, String, i64, i64)> = Vec::new();
+    let rd = std::fs::read_dir(&canon).map_err(|e| format!("list {}: {}", path, e))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let p = entry.path().to_string_lossy().into_owned();
+        let (size, modified_at) = match entry.metadata() {
+            Ok(m) => {
+                let sz = m.len() as i64;
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                (sz, mt)
+            }
+            Err(_) => (0, 0),
+        };
+        names.push((name, is_dir, p, size, modified_at));
+    }
+    names.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (name, is_dir, p, size, modified_at) in names.into_iter().take(500) {
+        let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+        rec.insert("name".into(), alloyscript::Object::Str(name));
+        rec.insert("path".into(), alloyscript::Object::Str(p));
+        rec.insert("isDirectory".into(), alloyscript::Object::Bool(is_dir));
+        rec.insert("size".into(), alloyscript::Object::Int(size));
+        rec.insert("modifiedAt".into(), alloyscript::Object::Int(modified_at));
+        entries.push(alloyscript::Object::Record(rec));
+    }
+    Ok(alloyscript::Object::Array(entries))
+}
+
+/// Binary read for file previews: returns {base64, size, truncated}.
+/// AlloyScript has no bytes type, so bytes travel as base64 inside a
+/// {__u8b64: "..."} record that photon-bridge.js revives to a real
+/// Uint8Array on the response path (renderer guards require it).
+fn fs_read_bytes(
+    path: &str,
+    max_bytes: Option<i64>,
+    privileged: bool,
+) -> Result<alloyscript::Object, String> {
+    if !privileged
+        && !canonical_path_under(path, &openbot_config_dir())
+        && !canonical_path_under(path, &openbot_home_dir())
+    {
+        return Err(format!(
+            "photon.fs.read_bytes denied outside OpenBot config/home dirs in unprivileged context: {}",
+            path
+        ));
+    }
+    const HARD_CAP: i64 = 16_777_216;
+    let cap = max_bytes
+        .unwrap_or(5_000_000)
+        .clamp(0, HARD_CAP) as usize;
+    let data = std::fs::read(path).map_err(|e| format!("read {}: {}", path, e))?;
+    let total = data.len();
+    let truncated = total > cap;
+    let slice = if truncated { &data[..cap] } else { &data[..] };
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert(
+        "base64".into(),
+        alloyscript::Object::Str(base64_encode_bytes(slice)),
+    );
+    rec.insert("size".into(), alloyscript::Object::Int(total as i64));
+    rec.insert("truncated".into(), alloyscript::Object::Bool(truncated));
+    Ok(alloyscript::Object::Record(rec))
+}
+
+/// Agent workspace from the DB, canonicalized and confined to the
+/// OpenBot home tree. `workspacePath` is DB data — never trusted
+/// verbatim (security review F2: a spoofed row must not turn
+/// instructions read/write into an arbitrary-file primitive).
+fn openbot_workspace_for_agent(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let agent_json: String = conn
+        .query_row(
+            "SELECT agent_json FROM projection_agents WHERE agent_id = ?1",
+            rusqlite::params![agent_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| format!("agent not found: {}", agent_id))?;
+    let obj: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+    let raw = obj
+        .get("workspacePath")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("agent {} has no workspacePath", agent_id))?;
+    let home_canon = std::fs::canonicalize(openbot_home_dir())
+        .map_err(|e| format!("openbot home: {}", e))?;
+    let ws_canon = std::fs::canonicalize(raw)
+        .map_err(|e| format!("workspace {}: {}", raw, e))?;
+    if !ws_canon.starts_with(&home_canon) {
+        return Err(format!(
+            "workspace {} denied outside OpenBot home: {}",
+            agent_id, raw
+        ));
+    }
+    Ok(ws_canon)
+}
+
+fn instructions_record(exists: bool, text: &str) -> alloyscript::Object {
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert(
+        "fileName".into(),
+        alloyscript::Object::Str("AGENTS.md".to_string()),
+    );
+    rec.insert("exists".into(), alloyscript::Object::Bool(exists));
+    rec.insert(
+        "text".into(),
+        alloyscript::Object::Str(text.chars().take(100_000).collect()),
+    );
+    alloyscript::Object::Record(rec)
+}
+
+fn openbot_read_instructions(agent_id: &str) -> Result<alloyscript::Object, String> {
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    let workspace = match openbot_workspace_for_agent(&conn, agent_id) {
+        Ok(w) => w,
+        Err(e) => {
+            // Missing workspace dir reads as "no instructions file";
+            // confinement/agent errors stay visible.
+            if e.contains("workspace ") && e.contains(": ") && !e.contains("denied") {
+                return Ok(instructions_record(false, ""));
+            }
+            return Err(e);
+        }
+    };
+    let file = workspace.join("AGENTS.md");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => Ok(instructions_record(true, &text)),
+        Err(_) => Ok(instructions_record(false, "")),
+    }
+}
+
+fn openbot_write_instructions(
+    agent_id: &str,
+    text: &str,
+) -> Result<alloyscript::Object, String> {
+    openbot_write_gate()?;
+    // Read path truncates at 100k chars in instructions_record —
+    // reject oversize writes instead of silently losing the tail
+    // on round-trip (security review F5/F7).
+    if text.chars().count() > 100_000 {
+        return Err("instructions text exceeds 100000 characters".to_string());
+    }
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    let workspace = openbot_workspace_for_agent(&conn, agent_id)?;
+    let file = workspace.join("AGENTS.md");
+    // Atomic replace (temp + rename in the same directory): a plain
+    // truncate-then-write can leave a torn AGENTS.md if interrupted.
+    let tmp = workspace.join(format!(".AGENTS.md.photon-tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {}", file.display(), e));
+    }
+    Ok(instructions_record(true, text))
 }
 
 fn max_working() -> usize {
