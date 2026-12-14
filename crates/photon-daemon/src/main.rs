@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use photon_core::{SessionState, SessionStore as CoreSessionStore};
 use photon_store::Store;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -284,6 +284,23 @@ struct BrowserTab {
     owner_agent: Option<String>,
 }
 
+/// Append-only SSE replay ring shared by conversation deltas and
+/// browser live-view notices (dialog/copied). One lock protects the
+/// deque AND the monotonic counter: seq allocation and push_back
+/// must be atomic, or two producers (turn engine thread +
+/// browser_live_input HTTP threads) could interleave allocation
+/// and insertion and a per-connection cursor would see a gap that
+/// is only filled later. Entries are stored as ready-to-send JSON
+/// objects ({"channel":...,"value":...}, no "data: " prefix, no
+/// trailing blank line); the SSE loop adds the framing.
+/// `next_seq` starts at 1; the first allocated seq is 1.
+const TURN_DELTA_RING_CAP: usize = 2048;
+
+struct TurnDeltaRing {
+    next_seq: u64,
+    entries: VecDeque<(u64, String)>,
+}
+
 struct Ctx {
     store: Arc<Store>,
     handles: Handles,
@@ -297,6 +314,11 @@ struct Ctx {
     terminals: Mutex<HashMap<String, Arc<TerminalInner>>>,
     render_session: Mutex<Option<RenderSession>>,
     browser_live: Mutex<Option<String>>,
+    computer_highlight: Arc<Mutex<Option<Value>>>,
+    team_lock: Mutex<()>,
+    team_typing: Mutex<HashMap<String, Option<String>>>,
+    team_join_attempts: Mutex<HashMap<String, std::collections::VecDeque<i64>>>,
+    turn_deltas: Arc<Mutex<TurnDeltaRing>>,
 }
 
 struct RenderSession {
@@ -622,10 +644,27 @@ fn serve() {
         terminals: Mutex::new(HashMap::new()),
         render_session: Mutex::new(None),
         browser_live: Mutex::new(None),
+        computer_highlight: Arc::new(Mutex::new(None)),
+        team_lock: Mutex::new(()),
+        team_typing: Mutex::new(HashMap::new()),
+        team_join_attempts: Mutex::new(HashMap::new()),
+        turn_deltas: Arc::new(Mutex::new(TurnDeltaRing {
+            next_seq: 1,
+            entries: VecDeque::new(),
+        })),
     });
     spawn_scheduler(Arc::clone(&ctx));
     spawn_openbot_turn_engine(Arc::clone(&ctx));
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind photon daemon");
+    let bind_host = if team_lan_enabled() { "0.0.0.0" } else { "127.0.0.1" };
+    if team_lan_enabled() {
+        eprintln!(
+            "warning: PHOTON_TEAM_HOST=0.0.0.0 — daemon listening on ALL interfaces. \
+             Only /api/team/v1/* and /apps/teamapp are reachable via non-loopback Host \
+             (see handle()); the master token still guards every other route. \
+             Use only on a trusted LAN, never the public internet."
+        );
+    }
+    let listener = TcpListener::bind((bind_host, port)).expect("bind photon daemon");
     println!(
         "{} {} (protocol v{}) listening on http://127.0.0.1:{} (token in data dir daemon.json)",
         photon_core::FRAMEWORK_NAME,
@@ -747,6 +786,9 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 .map(|(name, _)| name)
                 .unwrap_or(&h);
             matches!(bare, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+                || (team_lan_enabled()
+                    && (path.starts_with("/api/team/v1/")
+                        || path.starts_with("/apps/teamapp")))
         }
         None => false,
     };
@@ -796,6 +838,10 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
         return;
     }
 
+    if method == "GET" && path == "/api/team/v1/events" {
+        handle_team_sse(stream, &query, &headers, &ctx);
+        return;
+    }
     if method == "GET" && normalize(&path).ends_with("/events/stream") {
         if path.contains("/api/apps/") {
             handle_bridge_sse(&mut stream, &path, &query, &ctx);
@@ -813,6 +859,9 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
         return;
     }
 
+    if let Ok(peer) = stream.peer_addr() {
+        headers.insert("x-photon-peer-addr".to_string(), peer.ip().to_string());
+    }
     let (status, content_type, payload) = route(&method, &path, &query, &body_text, &headers, &ctx);
     let header = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1023,6 +1072,106 @@ fn handle_openbot_attachment(
 /// App-specific event production is intentionally minimal here: the
 /// openbot app polls its DB sequence; other apps get heartbeats and
 /// can extend via their own endpoints later.
+/// Push one SSE JSON object onto the ring; returns its seq.
+/// Threading: std Mutex via lock_poison, same discipline as the other
+/// Ctx fields (terminal buffers, browser_tabs). Callers: the single
+/// turn-engine thread (conversation-delta), browser_live_input HTTP
+/// threads (dialog/copied notices), SSE loop never pushes.
+fn turn_delta_push(ctx: &Arc<Ctx>, channel: &str, value: Value) -> u64 {
+    let json_line = json!({"channel": channel, "value": value}).to_string();
+    let mut ring = lock_poison(&ctx.turn_deltas);
+    let seq = ring.next_seq;
+    ring.next_seq += 1;
+    ring.entries.push_back((seq, json_line));
+    while ring.entries.len() > TURN_DELTA_RING_CAP {
+        ring.entries.pop_front();
+    }
+    seq
+}
+
+/// Next seq to be allocated (== live-tail cursor for a new SSE
+/// connection: replay nothing, see R7).
+fn turn_delta_next_seq(ctx: &Arc<Ctx>) -> u64 {
+    lock_poison(&ctx.turn_deltas).next_seq
+}
+
+/// Clone the batch at/after `cursor` (ring order is seq-ascending:
+/// push_back monotonic + pop_front eviction). If the cursor was
+/// evicted (ring wrapped past it), skip silently to the front seq;
+/// conversation resync then comes from the DB-invalidated path and
+/// browser notices are simply lost (documented tradeoff). Does NOT
+/// advance `cursor` — the SSE caller advances it per successfully
+/// written entry, so a failed write mid-batch cannot lose entries.
+fn turn_delta_drain(ctx: &Arc<Ctx>, cursor: &mut u64) -> Vec<(u64, String)> {
+    let mut ring = lock_poison(&ctx.turn_deltas);
+    if let Some((front, _)) = ring.entries.front() {
+        if *cursor < *front {
+            *cursor = *front;
+        }
+    }
+    ring.entries
+        .iter()
+        .filter(|(seq, _)| seq >= cursor)
+        .cloned()
+        .collect()
+}
+
+/// Suffix of `full` not yet sent, iff `full` still extends `sent`.
+/// accumulate_turn_text only appends or replaces with a cumulative
+/// snapshot that starts with the old buffer, so a non-prefix rewrite
+/// means the provider revised earlier text; streaming appends cannot
+/// represent that, so suppress (the DB snapshot + invalidated refetch
+/// resyncs the renderer exactly as it does today) and leave `sent`
+/// untouched so later pure appends to the revised text also stay
+/// suppressed rather than double-appending.
+fn turn_delta_suffix<'a>(full: &'a str, sent: &str) -> Option<&'a str> {
+    let suffix = full.strip_prefix(sent)?;
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(suffix)
+    }
+}
+
+/// Emit one conversation-delta for the text grown since the last emit.
+/// revision MUST be a freshly committed DB event seq (see call sites):
+/// the web-client reducer drops `event.revision <= value.revision`, so
+/// emitting per-provider-chunk with a stale/pre-tx revision would lose
+/// every chunk except the first per DB flush. createdAt is the
+/// assistant message's created_at (started_at), matching upstream
+/// DeltaBuffer#send semantics (message createdAt, used by the reducer
+/// only when it must create the local message bubble).
+fn emit_conversation_delta(
+    ctx: &Arc<Ctx>,
+    claim: &TurnClaim,
+    assistant_id: &str,
+    started_at: &str,
+    full_text: &str,
+    last_sent: &mut String,
+    revision: i64,
+) {
+    let Some(delta) = turn_delta_suffix(full_text, last_sent) else {
+        return;
+    };
+    let _ = turn_delta_push(
+        ctx,
+        "agent:event",
+        json!({
+            "serverId": "local",
+            "event": {
+                "type": "conversation-delta",
+                "agentId": claim.agent_id,
+                "threadId": claim.thread_id,
+                "turnId": claim.turn_id,
+                "messageId": assistant_id,
+                "delta": delta,
+                "createdAt": started_at,
+                "revision": revision,
+            },
+        }),
+    );
+    *last_sent = full_text.to_string();
+}
 fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<Ctx>) {
     let seg: Vec<&str> = path.split('/').collect();
     let app = seg.get(3).copied().unwrap_or("");
@@ -1067,6 +1216,12 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
     });
     let mut last_seq: i64 = -1;
     let mut live_frame_seq: u64 = 0;
+    let mut last_computer_highlight: Option<Value> = None;
+    // turn_deltas ring cursor: start at the live tail. Replaying
+    // history to a fresh connection would re-append conversation
+    // text and re-show stale dialog/copied notices; the presence +
+    // DB-invalidated refetch on connect resyncs conversation state.
+    let mut delta_cursor: u64 = turn_delta_next_seq(ctx);
     let mut term_offsets: HashMap<String, usize> = HashMap::new();
     let mut term_exited: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
@@ -1118,6 +1273,20 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
                     }
                 }
             }
+            // turn_deltas ring: conversation-deltas plus dialog /
+            // copied live-view notices, drained per connection.
+            let batch = turn_delta_drain(ctx, &mut delta_cursor);
+            let drained_any = !batch.is_empty();
+            for (seq, json_line) in batch {
+                let line = format!("data: {}\n\n", json_line);
+                if stream.write_all(line.as_bytes()).is_err() {
+                    return;
+                }
+                delta_cursor = seq + 1;
+            }
+            if drained_any {
+                let _ = stream.flush();
+            }
             // Live browser view frames for the active tab (the
             // Chromium-era BrowserView surface, now WebKit-rendered
             // and streamed as frame events into the same panel).
@@ -1138,6 +1307,26 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
                             width,
                             height,
                             base64_encode_bytes(&bytes)
+                        );
+                        if stream.write_all(line.as_bytes()).is_err() {
+                            return;
+                        }
+                        let _ = stream.flush();
+                    }
+                }
+            }
+            // Computer-use highlight placement (set by
+            // photon.computer.click/type in the daemon; consumed by the
+            // preload's computerUse.highlightPlacement event). Emit
+            // only when changed since this stream last sent it.
+            {
+                let current = ctx.computer_highlight.lock().unwrap().clone();
+                if current != last_computer_highlight {
+                    last_computer_highlight = current.clone();
+                    if let Some(placement) = current {
+                        let line = format!(
+                            "data: {{\"channel\":\"computer-use:highlight-placement\",\"value\":{}}}\n\n",
+                            placement.to_string()
                         );
                         if stream.write_all(line.as_bytes()).is_err() {
                             return;
@@ -1352,6 +1541,12 @@ fn route(
     if !path.starts_with("/api/") {
         return (404, "text/plain", "not found".to_string());
     }
+    // PHOTON-native Team API: own member-token auth inside route_team;
+    // must precede the master/scoped gate (member tokens are neither).
+    if path.starts_with("/api/team/v1/") {
+        return route_team(method, &path, query, body, headers, ctx);
+    }
+
     // Master token: full API. Scoped app tokens (injected into hosted
     // app HTML in place of the master token): only that app's own
     // run/attachment endpoints — never /api/eval or generic host APIs,
@@ -2239,10 +2434,32 @@ fn make_host(
             && (name.starts_with("photon.terminal.")
                 || name == "photon.openbot.read_instructions"
                 || name == "photon.openbot.write_instructions"
-                || name == "photon.openbot.db_write")
+                || name == "photon.openbot.workflow_start"
+                || name == "photon.openbot.db_write"
+                || name == "photon.openbot.instance_export"
+                || name == "photon.openbot.channel_save"
+                || name == "photon.openbot.channel_mark_read"
+                || name == "photon.openbot.channel_delete_message"
+                || name == "photon.openbot.channel_delete"
+                || name == "photon.openbot.send_to_task")
         {
             return Err(
                 "photon.terminal.* requires a privileged context or the openbot app bridge"
+                    .to_string(),
+            );
+        }
+        // Computer use is at least as powerful as a shell: it drives the
+        // user's real desktop. Same gate shape as photon.terminal.*
+        // above — privileged (master token / trusted app) or the scoped
+        // openbot app bridge only. (See I2 report §security: this is the
+        // task-directed gate; the F-report's privileged-only + per-agent
+        // recommendation is NOT implemented by this snippet alone.)
+        if !privileged
+            && app_name.as_deref() != Some("openbot")
+            && name.starts_with("photon.computer.")
+        {
+            return Err(
+                "photon.computer.* requires a privileged context or the openbot app bridge"
                     .to_string(),
             );
         }
@@ -2467,6 +2684,43 @@ fn make_host(
                 [O::Str(sql), O::Array(params)] => openbot_db_write(sql, params),
                 _ => Err("photon.openbot.db_write(sql, paramsArray)".to_string()),
             },
+            "photon.openbot.channel_save" => match args.as_slice() {
+                [O::Str(channel_json), O::Str(operation_id)] => {
+                    openbot_channel_save(channel_json, operation_id)
+                }
+                _ => Err("photon.openbot.channel_save(channelJson, operationId)".to_string()),
+            },
+            "photon.openbot.channel_mark_read" => match args.as_slice() {
+                [O::Str(channel_id), O::Int(through), O::Str(operation_id)] => {
+                    openbot_channel_mark_read(channel_id, *through, operation_id)
+                }
+                _ => Err(
+                    "photon.openbot.channel_mark_read(channelId, throughSequence, operationId)"
+                        .to_string(),
+                ),
+            },
+            "photon.openbot.channel_delete_message" => match args.as_slice() {
+                [O::Str(channel_id), O::Str(message_id)] => {
+                    openbot_channel_delete_message(channel_id, message_id)
+                }
+                _ => Err("photon.openbot.channel_delete_message(channelId, messageId)".to_string()),
+            },
+            "photon.openbot.channel_delete" => match args.as_slice() {
+                [O::Str(channel_id)] => openbot_channel_delete(channel_id),
+                _ => Err("photon.openbot.channel_delete(channelId)".to_string()),
+            },
+            "photon.openbot.send_to_task" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(task_id), O::Str(text), O::Null] => {
+                    openbot_send_to_task(agent_id, task_id, text, None)
+                }
+                [O::Str(agent_id), O::Str(task_id), O::Str(text), O::Str(client)] => {
+                    openbot_send_to_task(agent_id, task_id, text, Some(client))
+                }
+                _ => Err(
+                    "photon.openbot.send_to_task(agentId, taskId, text, clientMessageId|null)"
+                        .to_string(),
+                ),
+            },
             "photon.browser.search" => match args.as_slice() {
                 [O::Str(query)] => browser_search(query, &ctx),
                 _ => Err("photon.browser.search(query)".to_string()),
@@ -2539,6 +2793,16 @@ fn make_host(
                 }
                 [O::Str(agent_id), O::Str(text), O::Null] => openbot_send(agent_id, text, None),
                 _ => Err("photon.openbot.send(agentId, text[, clientMessageId])".to_string()),
+            },
+            "photon.openbot.workflow_start" => match args.as_slice() {
+                [O::Str(workflow_id)] => openbot_workflow_start(&ctx, workflow_id, None),
+                [O::Str(workflow_id), O::Str(request_id)] => {
+                    openbot_workflow_start(&ctx, workflow_id, Some(request_id))
+                }
+                [O::Str(workflow_id), O::Null] => openbot_workflow_start(&ctx, workflow_id, None),
+                _ => Err(
+                    "photon.openbot.workflow_start(workflowId[, requestId])".to_string(),
+                ),
             },
             "photon.browser.tab_open" => match args.as_slice() {
                 [O::Str(url)] => browser_tab_open(&ctx, url, None, None),
@@ -2635,6 +2899,25 @@ fn make_host(
                 [O::Str(agent_id)] => Ok(terminal_snapshot(&ctx, agent_id)),
                 _ => Err("photon.terminal.snapshot(agentId)".to_string()),
             },
+            // Photon-native X11 computer use (foreground-only v1).
+            // probe() is read-only; screenshot/list_windows are reads of
+            // the real desktop; click/type/key inject XTEST input at the
+            // current pointer/focus. All behind the gate in PATCH 3.
+            "photon.computer.probe" => match args.as_slice() {
+                [] => Ok(computer_probe_record()),
+                _ => Err("photon.computer.probe() takes no arguments".to_string()),
+            },
+            "photon.computer.screenshot" => match args.as_slice() {
+                [] => computer_screenshot(),
+                _ => Err("photon.computer.screenshot() takes no arguments".to_string()),
+            },
+            "photon.computer.list_windows" => match args.as_slice() {
+                [] => computer_list_windows(),
+                _ => Err("photon.computer.list_windows() takes no arguments".to_string()),
+            },
+            "photon.computer.click" => computer_click(&ctx, &args),
+            "photon.computer.type" => computer_type(&ctx, &args),
+            "photon.computer.key" => computer_key(&args),
             "photon.fs.list" => match args.as_slice() {
                 [O::Str(path)] => {
                     if !privileged && !path_under_openbot_home(path) {
@@ -2667,6 +2950,18 @@ fn make_host(
             "photon.openbot.paths" => match args.as_slice() {
                 [] => Ok(openbot_paths_record()),
                 _ => Err("photon.openbot.paths() takes no arguments".to_string()),
+            },
+            "photon.openbot.instance_export" => match args.as_slice() {
+                [O::Str(req_json)] => {
+                    if !privileged && app_name.as_deref() != Some("openbot") {
+                        return Err(
+                            "photon.openbot.instance_export requires a privileged context or the openbot app bridge"
+                                .to_string(),
+                        );
+                    }
+                    openbot_instance_export(req_json)
+                }
+                _ => Err("photon.openbot.instance_export(requestJson)".to_string()),
             },
             "photon.neon.payload" => Ok(match &payload {
                 Some(text) => O::Str(text.clone()),
@@ -3596,6 +3891,584 @@ fn browser_render(url: &str, screenshot: bool) -> Result<alloyscript::Object, St
     Ok(alloyscript::Object::Record(rec))
 }
 
+// ─────────────────────── Computer use (X11, Photon-native) ───────────────────────
+// Foreground-only v1: xdotool acts on the CURRENT pointer/focus (XTEST),
+// gnome-screenshot captures the real DISPLAY. No background/window-targeted
+// synthetic events, no Wayland path — probe() reports false there and every
+// action fails closed with an honest Err. See I2 report.
+
+static COMPUTER_SHOT_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+fn computer_cmd_group(cmd: &mut std::process::Command) {
+    // Own process group (pgid == pid) so kill_process_group(pid) SIGTERMs
+    // the group on timeout, mirroring photon-agent's setsid children.
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn computer_cmd_group(_cmd: &mut std::process::Command) {}
+
+/// Run a subprocess with piped stdout/stderr and a hard timeout.
+/// The child runs in a waiter thread (wait_with_output needs ownership);
+/// on timeout the main thread SIGTERMs the child's process group via
+/// photon_agent::kill_process_group (already imported at file top) and
+/// returns Err — the waiter thread then exits when the child dies and
+/// its send fails harmlessly on the dropped receiver.
+fn computer_run_bounded(
+    program: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    computer_cmd_group(&mut cmd);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {}", program, e))?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("wait {}: {}", program, e)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            kill_process_group(pid);
+            Err(format!(
+                "{} timed out after {:?} (sent SIGTERM to its process group)",
+                program, timeout
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "{} waiter thread exited without a result",
+            program
+        )),
+    }
+}
+
+fn computer_output_text(
+    label: &str,
+    output: &std::process::Output,
+) -> Result<(String, String), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok((stdout, stderr))
+    } else {
+        Err(format!(
+            "{} exited with {}: {}",
+            label,
+            output.status,
+            stderr.trim().chars().take(300).collect::<String>()
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn computer_is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file() && m.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn computer_is_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+/// In-process PATH search (no shell, no `which`): true iff `name` resolves
+/// to an executable file in some PATH entry.
+fn computer_find_on_path(name: &str) -> bool {
+    let path_var = match std::env::var_os("PATH") {
+        Some(v) => v,
+        None => return false,
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if computer_is_executable(&dir.join(name)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn computer_probe_parts() -> (bool, bool, bool) {
+    let display = std::env::var("DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    (
+        display,
+        computer_find_on_path("xdotool"),
+        computer_find_on_path("gnome-screenshot"),
+    )
+}
+
+fn computer_probe_record() -> alloyscript::Object {
+    let (display, xdotool, screenshot) = computer_probe_parts();
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("display".into(), alloyscript::Object::Bool(display));
+    rec.insert("xdotool".into(), alloyscript::Object::Bool(xdotool));
+    rec.insert("screenshot".into(), alloyscript::Object::Bool(screenshot));
+    alloyscript::Object::Record(rec)
+}
+
+fn computer_require_xdotool() -> Result<(), String> {
+    let (display, xdotool, _) = computer_probe_parts();
+    if !display {
+        return Err(
+            "photon.computer: DISPLAY is not set (an X11 session is required)"
+                .to_string(),
+        );
+    }
+    if !xdotool {
+        return Err("photon.computer: xdotool not found on PATH".to_string());
+    }
+    Ok(())
+}
+
+fn computer_require_screenshot() -> Result<(), String> {
+    let (display, _, screenshot) = computer_probe_parts();
+    if !display {
+        return Err(
+            "photon.computer: DISPLAY is not set (an X11 session is required)"
+                .to_string(),
+        );
+    }
+    if !screenshot {
+        return Err(
+            "photon.computer: gnome-screenshot not found on PATH".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// PNG dimensions from the IHDR chunk only (no image-decode dependency).
+fn computer_png_dims(bytes: &[u8]) -> Result<(i64, i64), String> {
+    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 24 || bytes[0..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return Err("screenshot is not a PNG (bad signature or IHDR)".to_string());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as i64;
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as i64;
+    if width <= 0 || height <= 0 {
+        return Err("screenshot PNG has non-positive dimensions".to_string());
+    }
+    Ok((width, height))
+}
+
+/// Full-desktop screenshot via `gnome-screenshot -f <tmp>` (15s timeout-
+/// kill). Temp file lives in std::env::temp_dir under a pid+counter+nanos
+/// name, pre-created 0600 on unix so a snooper cannot read it mid-flight,
+/// and is deleted after the bytes are read in. Returns
+/// {base64, width, height}.
+fn computer_screenshot() -> Result<alloyscript::Object, String> {
+    computer_require_screenshot()?;
+    let counter = COMPUTER_SHOT_COUNTER
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "photon-computer-shot-{}-{}-{}.png",
+        std::process::id(),
+        counter,
+        nanos
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create screenshot temp file {}: {}", tmp.display(), e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(&tmp)
+            .map_err(|e| format!("create screenshot temp file {}: {}", tmp.display(), e))?;
+    }
+    let run = computer_run_bounded(
+        "gnome-screenshot",
+        &["-f".to_string(), tmp.to_string_lossy().into_owned()],
+        std::time::Duration::from_secs(15),
+    );
+    let bytes_res = std::fs::read(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let output = run?;
+    if !output.status.success() {
+        return Err(format!(
+            "gnome-screenshot exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ));
+    }
+    let bytes = bytes_res.map_err(|e| format!("read screenshot {}: {}", tmp.display(), e))?;
+    if bytes.len() > 16_777_216 {
+        return Err("screenshot too large (16 MiB cap)".to_string());
+    }
+    let (width, height) = computer_png_dims(&bytes)?;
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert(
+        "base64".into(),
+        alloyscript::Object::Str(base64_encode_bytes(&bytes)),
+    );
+    rec.insert("width".into(), alloyscript::Object::Int(width));
+    rec.insert("height".into(), alloyscript::Object::Int(height));
+    Ok(alloyscript::Object::Record(rec))
+}
+
+/// Parse `xdotool getwindowgeometry --shell` output:
+/// WINDOW=.. / X=.. / Y=.. / WIDTH=.. / HEIGHT=.. / SCREEN=..
+fn computer_parse_geometry(shell: &str) -> Option<(String, i64, i64, i64, i64)> {
+    let mut window: Option<String> = None;
+    let mut x: Option<i64> = None;
+    let mut y: Option<i64> = None;
+    let mut width: Option<i64> = None;
+    let mut height: Option<i64> = None;
+    for line in shell.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "WINDOW" => window = Some(value.trim().to_string()),
+            "X" => x = value.trim().parse().ok(),
+            "Y" => y = value.trim().parse().ok(),
+            "WIDTH" => width = value.trim().parse().ok(),
+            "HEIGHT" => height = value.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    Some((window?, x?, y?, width?, height?))
+}
+
+/// All windows: ids from `xdotool search --all --name .` (the `.` pattern
+/// is REQUIRED on xdotool 3.20160805 — bare `search --all getwindowname %@`
+/// exits 1 with "Defaulting to search window name, class, and classname";
+/// proven live 2026-12-14), then per-id `getwindowname` +
+/// `getwindowgeometry --shell`. Cap 100. A window that vanishes between
+/// the search and its geometry call is skipped (close race), not fatal.
+/// Returns [{id:String, title, x, y, width, height}].
+fn computer_list_windows() -> Result<alloyscript::Object, String> {
+    computer_require_xdotool()?;
+    let output = computer_run_bounded(
+        "xdotool",
+        &[
+            "search".to_string(),
+            "--all".to_string(),
+            "--name".to_string(),
+            ".".to_string(),
+        ],
+        std::time::Duration::from_secs(5),
+    )?;
+    let (stdout, _) = computer_output_text("xdotool search", &output)?;
+    let mut out: Vec<alloyscript::Object> = Vec::new();
+    for id in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if out.len() >= 100 {
+            break;
+        }
+        if id.parse::<u64>().is_err() {
+            continue;
+        }
+        let geo_run = match computer_run_bounded(
+            "xdotool",
+            &[
+                "getwindowgeometry".to_string(),
+                "--shell".to_string(),
+                id.to_string(),
+            ],
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        let geo_text = match computer_output_text("xdotool getwindowgeometry", &geo_run) {
+            Ok((s, _)) => s,
+            Err(_) => continue,
+        };
+        let Some((window, x, y, width, height)) = computer_parse_geometry(&geo_text) else {
+            continue;
+        };
+        if window != id {
+            continue;
+        }
+        let title = match computer_run_bounded(
+            "xdotool",
+            &["getwindowname".to_string(), id.to_string()],
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(o) => match computer_output_text("xdotool getwindowname", &o) {
+                Ok((s, _)) => s
+                    .trim_end_matches(|c| c == '\r' || c == '\n')
+                    .to_string(),
+                Err(_) => String::new(),
+            },
+            Err(_) => String::new(),
+        };
+        let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+        rec.insert("id".into(), alloyscript::Object::Str(id.to_string()));
+        rec.insert("title".into(), alloyscript::Object::Str(title));
+        rec.insert("x".into(), alloyscript::Object::Int(x));
+        rec.insert("y".into(), alloyscript::Object::Int(y));
+        rec.insert("width".into(), alloyscript::Object::Int(width));
+        rec.insert("height".into(), alloyscript::Object::Int(height));
+        out.push(alloyscript::Object::Record(rec));
+    }
+    Ok(alloyscript::Object::Array(out))
+}
+
+/// (title, x, y, width, height) of the currently focused window, if
+/// xdotool can prove it. Used only to place the highlight frame.
+fn computer_active_window() -> Option<(String, i64, i64, i64, i64)> {
+    computer_require_xdotool().ok()?;
+    let geo_run = computer_run_bounded(
+        "xdotool",
+        &[
+            "getactivewindow".to_string(),
+            "getwindowgeometry".to_string(),
+            "--shell".to_string(),
+            "%@".to_string(),
+        ],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()?;
+    let (geo_text, _) = computer_output_text("xdotool getactivewindow geometry", &geo_run).ok()?;
+    let (_, x, y, width, height) = computer_parse_geometry(&geo_text)?;
+    let title = computer_run_bounded(
+        "xdotool",
+        &[
+            "getactivewindow".to_string(),
+            "getwindowname".to_string(),
+            "%@".to_string(),
+        ],
+        std::time::Duration::from_secs(5),
+    )
+    .ok()
+    .and_then(|o| computer_output_text("xdotool getactivewindow name", &o).ok())
+    .map(|(s, _)| {
+        s.trim_end_matches(|c| c == '\r' || c == '\n')
+            .to_string()
+    })
+    .unwrap_or_default();
+    Some((title, x, y, width, height))
+}
+
+fn computer_set_highlight(ctx: &Arc<Ctx>, placement: Value) {
+    *ctx.computer_highlight.lock().unwrap() = Some(placement);
+}
+
+/// After a successful click: frame the focused window (cursor = click
+/// point), or a 24px box at the click point if no window rect is provable.
+/// Shape is exactly decodeComputerUseHighlightPlacement's fields.
+fn computer_highlight_for_click(ctx: &Arc<Ctx>, x: i64, y: i64) {
+    let placement = match computer_active_window() {
+        Some((title, wx, wy, ww, wh)) => json!({
+            "x": wx, "y": wy, "width": ww, "height": wh,
+            "cornerRadius": 12, "windowTitle": title,
+            "cursor": {"x": x, "y": y}, "covered": []
+        }),
+        None => json!({
+            "x": (x - 12).max(0), "y": (y - 12).max(0),
+            "width": 24, "height": 24,
+            "cornerRadius": 12, "windowTitle": "",
+            "cursor": {"x": x, "y": y}, "covered": []
+        }),
+    };
+    computer_set_highlight(ctx, placement);
+}
+
+/// After a successful type: frame the focused window, cursor null (the
+/// guard allows null; typing has no pointer point). Emits nothing if no
+/// window rect is provable — never fabricates a rect.
+fn computer_highlight_for_type(ctx: &Arc<Ctx>) {
+    if let Some((title, wx, wy, ww, wh)) = computer_active_window() {
+        computer_set_highlight(
+            ctx,
+            json!({
+                "x": wx, "y": wy, "width": ww, "height": wh,
+                "cornerRadius": 12, "windowTitle": title,
+                "cursor": null, "covered": []
+            }),
+        );
+    }
+}
+
+fn computer_coord(value: &alloyscript::Object, label: &str) -> Result<i64, String> {
+    match value {
+        alloyscript::Object::Int(n) => {
+            if (0..=16384).contains(n) {
+                Ok(*n)
+            } else {
+                Err(format!("{} out of range 0..16384: {}", label, n))
+            }
+        }
+        alloyscript::Object::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 && *f >= 0.0 && *f <= 16384.0 {
+                Ok(*f as i64)
+            } else {
+                Err(format!(
+                    "{} must be a finite integer in 0..16384: {}",
+                    label, f
+                ))
+            }
+        }
+        _ => Err(format!("{} must be an integer in 0..16384", label)),
+    }
+}
+
+/// Foreground click: `xdotool mousemove --sync X Y click BUTTON` acts on
+/// the current pointer/screen (no --window: window-targeted synthetic
+/// clicks are deliberately not offered in v1).
+fn computer_click(
+    ctx: &Arc<Ctx>,
+    args: &[alloyscript::Object],
+) -> Result<alloyscript::Object, String> {
+    let (x, y, button) = match args {
+        [a, b] => (computer_coord(a, "x")?, computer_coord(b, "y")?, 1),
+        [a, b, c] => {
+            let button = computer_coord(c, "button")?;
+            if ![1, 2, 3].contains(&button) {
+                return Err(format!("button must be 1, 2, or 3: {}", button));
+            }
+            (computer_coord(a, "x")?, computer_coord(b, "y")?, button)
+        }
+        _ => return Err("photon.computer.click(x, y[, button])".to_string()),
+    };
+    computer_require_xdotool()?;
+    let output = computer_run_bounded(
+        "xdotool",
+        &[
+            "mousemove".to_string(),
+            "--sync".to_string(),
+            x.to_string(),
+            y.to_string(),
+            "click".to_string(),
+            button.to_string(),
+        ],
+        std::time::Duration::from_secs(5),
+    )?;
+    computer_output_text("xdotool mousemove/click", &output)?;
+    eprintln!(
+        "photon.computer.click x={} y={} button={} (foreground X11, current pointer/focus)",
+        x, y, button
+    );
+    computer_highlight_for_click(ctx, x, y);
+    Ok(alloyscript::Object::Bool(true))
+}
+
+/// Foreground typing: `xdotool type --clearmodifiers TEXT` into the
+/// focused window. Text is NEVER logged (it may be a password); only its
+/// length is. Timeout scales with xdotool's 12ms/char default delay.
+fn computer_type(
+    ctx: &Arc<Ctx>,
+    args: &[alloyscript::Object],
+) -> Result<alloyscript::Object, String> {
+    let text = match args {
+        [alloyscript::Object::Str(s)] => s.clone(),
+        _ => return Err("photon.computer.type(text)".to_string()),
+    };
+    let chars = text.chars().count();
+    if chars > 10000 {
+        return Err(format!(
+            "photon.computer.type: text too long ({} chars, max 10000)",
+            chars
+        ));
+    }
+    if text.starts_with('-') {
+        return Err(
+            "photon.computer.type: text starting with '-' is rejected in v1 \
+             (xdotool option-parsing guard)"
+                .to_string(),
+        );
+    }
+    computer_require_xdotool()?;
+    if chars == 0 {
+        return Ok(alloyscript::Object::Bool(true));
+    }
+    let timeout = std::time::Duration::from_secs(5)
+        + std::time::Duration::from_millis(chars as u64 * 15);
+    let output = computer_run_bounded(
+        "xdotool",
+        &[
+            "type".to_string(),
+            "--clearmodifiers".to_string(),
+            text.clone(),
+        ],
+        timeout,
+    )?;
+    computer_output_text("xdotool type", &output)?;
+    eprintln!(
+        "photon.computer.type chars={} (foreground X11, focused window; text not logged)",
+        chars
+    );
+    computer_highlight_for_type(ctx);
+    Ok(alloyscript::Object::Bool(true))
+}
+
+/// Foreground keystroke: `xdotool key --clearmodifiers KEYS` where KEYS is
+/// ONE keysequence string ("ctrl+l", "Return", "Alt+Tab" — note X11 WM
+/// chords like alt+tab/super+* are NOT specially refused here; see report
+/// residual risks). Validation: 1..200 chars, [A-Za-z0-9_+.-] only, no
+/// leading '-' (option guard). No highlight is emitted for key (spec:
+/// click/type only).
+fn computer_key(args: &[alloyscript::Object]) -> Result<alloyscript::Object, String> {
+    let keys = match args {
+        [alloyscript::Object::Str(s)] => s.clone(),
+        _ => return Err("photon.computer.key(keys)".to_string()),
+    };
+    if keys.is_empty() || keys.chars().count() > 200 {
+        return Err(
+            "photon.computer.key: keys must be 1..200 characters".to_string(),
+        );
+    }
+    if keys.starts_with('-') {
+        return Err(
+            "photon.computer.key: keys starting with '-' are rejected (xdotool option guard)"
+                .to_string(),
+        );
+    }
+    if !keys
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+    {
+        return Err(
+            "photon.computer.key: keys may only contain [A-Za-z0-9_+.-] \
+             (one xdotool keysequence, e.g. ctrl+l)"
+                .to_string(),
+        );
+    }
+    computer_require_xdotool()?;
+    let output = computer_run_bounded(
+        "xdotool",
+        &[
+            "key".to_string(),
+            "--clearmodifiers".to_string(),
+            keys.clone(),
+        ],
+        std::time::Duration::from_secs(5),
+    )?;
+    computer_output_text("xdotool key", &output)?;
+    eprintln!(
+        "photon.computer.key keys={} (foreground X11, focused window)",
+        keys
+    );
+    Ok(alloyscript::Object::Bool(true))
+}
+
 // ─────────────────────── OpenBot write-back (stopped-app dispatch) ───────────────────────
 // Replicates OpenBot 0.84.0 DatabaseCore.dispatch for a text-only user
 // send (spec: /tmp/opencode/openbot-dispatch-spec.md, extracted from
@@ -3751,6 +4624,7 @@ fn openbot_send(
             &created_at,
             &cutoff,
             now_ms,
+            None,
         ) {
             Ok(v) => {
                 conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
@@ -3773,6 +4647,7 @@ fn openbot_send_inner(
     created_at: &str,
     cutoff: &str,
     now_ms: i64,
+    task: Option<(&str, &str)>,
 ) -> Result<alloyscript::Object, String> {
     use rusqlite::params;
     #[allow(unused_imports)]
@@ -3798,11 +4673,14 @@ fn openbot_send_inner(
         )
         .map_err(|_| format!("agent not found: {}", agent_id)).map_err(|e| e.to_string())?;
     let agent_obj: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
-    let thread_id = agent_obj
-        .get("threadId")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("openbot-thread-{}", agent_id));
+    let thread_id = match task {
+        Some((_, tt)) => tt.to_string(),
+        None => agent_obj
+            .get("threadId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("openbot-thread-{}", agent_id)),
+    };
     let (active_turn, thread_les): (Option<String>, i64) = conn.query_row(
         "SELECT active_turn_id, last_event_sequence FROM projection_threads WHERE thread_id = ?1",
         params![thread_id],
@@ -3983,6 +4861,9 @@ fn openbot_send_inner(
     mailbox_map.insert("text".into(), Value::String(text.to_string()));
     mailbox_map.insert("attachments".into(), Value::Array(vec![]));
     mailbox_map.insert("replyToMessageId".into(), Value::Null);
+    if let Some((task_id, _)) = task {
+        mailbox_map.insert("taskId".into(), Value::String(task_id.to_string()));
+    }
     mailbox_map.insert("createdAt".into(), Value::String(created_at.to_string()));
     if let Some(sm) = &sender_member {
         mailbox_map.insert("senderMember".into(), sm.clone());
@@ -4207,6 +5088,13 @@ fn openbot_send_inner(
     rec.insert("threadMessageId".into(), alloyscript::Object::Str(b_id));
     rec.insert("mailboxSequence".into(), alloyscript::Object::Int(m_seq));
     rec.insert("threadSequence".into(), alloyscript::Object::Int(t_seq));
+    rec.insert(
+        "taskId".into(),
+        match task {
+            Some((tid, _)) => alloyscript::Object::Str(tid.to_string()),
+            None => alloyscript::Object::Null,
+        },
+    );
     rec.insert("replayed".into(), alloyscript::Object::Bool(false));
     let _ = now_ms;
     Ok(alloyscript::Object::Record(rec))
@@ -4216,10 +5104,13 @@ fn openbot_send_inner(
 // When the Electron app is stopped, drain queued deliveries headlessly:
 // claim (atomic queued→running) → turn row + early streaming assistant
 // row → provider run → completed/failed delivery+turn. Every assistant
-// insert/update also writes a conversation.snapshot-updated orchestration
-// event (mirroring openbot_send_inner) inside the same tx; its real global
-// sequence advances both orchestration_events (daemon SSE baseline) and
-// projection_threads.last_event_sequence (page revision).
+// insert/update also writes one thread-aggregate orchestration event
+// (mirroring openbot_send_inner / Electron persistConversationChanges)
+// inside the same tx; its real global sequence advances both
+// orchestration_events (daemon SSE baseline) and
+// projection_threads.last_event_sequence (page revision). Turn setup and
+// finish write Electron-shaped `turn.started` / `turn.completed` lifecycle
+// events (Phase 3); streaming flushes remain snapshot-updated.
 
 fn turn_engine_enabled() -> bool {
     match std::env::var("PHOTON_OPENBOT_TURN_ENGINE") {
@@ -4241,7 +5132,79 @@ fn spawn_openbot_turn_engine(ctx: Arc<Ctx>) {
         "[turn-engine] polling started (1s, one turn at a time, timeout 600s, force={})",
         turn_engine_force()
     );
+    // Crash recovery: a previous daemon incarnation killed mid-turn
+    // leaves deliveries in running/starting, turns in running, and
+    // threads with dangling active_turn_id (which then rejects all
+    // sends as "steering"). Requeue + fail orphans before polling —
+    // only when Electron is stopped (same gate as draining), so we
+    // never touch Electron-claimed work.
+    if !openbot_process_running() || turn_engine_force() {
+        recover_orphaned_turns();
+    }
     std::thread::spawn(move || openbot_turn_engine_loop(ctx));
+}
+
+fn recover_orphaned_turns() {
+    use rusqlite::params;
+    let conn = match openbot_write_conn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[turn-engine] recovery skipped: {}", e);
+            return;
+        }
+    };
+    let _ = conn.execute_batch("BEGIN IMMEDIATE");
+    let orphan_turns: Vec<String> = match conn
+        .prepare("SELECT turn_id FROM projection_turns WHERE status = 'running'")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        }) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[turn-engine] recovery scan failed: {}", e);
+            let _ = conn.execute_batch("ROLLBACK");
+            return;
+        }
+    };
+    let now = iso_format_ms(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+    );
+    let mut n_failed = 0usize;
+    for tid in &orphan_turns {
+        let _ = conn.execute(
+            "DELETE FROM projection_thread_messages \
+             WHERE json_extract(message_json,'$.turnId') = ?1 \
+             AND json_extract(message_json,'$.author') = 'assistant'",
+            params![tid],
+        );
+        let _ = conn.execute(
+            "UPDATE projection_turns SET status = 'failed', completed_at = ?1 WHERE turn_id = ?2",
+            params![now, tid],
+        );
+        let _ = conn.execute(
+            "UPDATE projection_threads SET active_turn_id = NULL WHERE active_turn_id = ?1",
+            params![tid],
+        );
+        n_failed += 1;
+    }
+    let requeued = conn
+        .execute(
+            "UPDATE projection_deliveries SET status = 'queued', turn_id = NULL \
+             WHERE status IN ('running','starting')",
+            [],
+        )
+        .unwrap_or(0);
+    let _ = conn.execute_batch("COMMIT");
+    if n_failed > 0 || requeued > 0 {
+        eprintln!(
+            "[turn-engine] recovered orphans: {} turn(s) failed, {} deliverie(s) requeued",
+            n_failed, requeued
+        );
+    }
 }
 
 fn openbot_turn_engine_loop(ctx: Arc<Ctx>) {
@@ -4442,6 +5405,30 @@ fn load_turn_claim(
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| format!("openbot-thread-{}", agent_id));
+    let thread_id = {
+        let task_id_opt: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(message_json,'$.taskId') FROM projection_mailbox_messages WHERE message_id = ?1",
+                params![mailbox_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(None);
+        match task_id_opt.filter(|s| !s.is_empty()) {
+            Some(task_id) => conn
+                .query_row(
+                    "SELECT thread_id FROM projection_agent_threads WHERE agent_id = ?1 AND COALESCE(legacy_task_id, thread_id) = ?2 AND archived_at IS NULL",
+                    params![agent_id, task_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|_| {
+                    format!(
+                        "task thread not found for task {} (delivery {})",
+                        task_id, delivery_id
+                    )
+                })?,
+            None => thread_id,
+        }
+    };
     let (thread_title, thread_les): (String, i64) = conn
         .query_row(
             "SELECT title, last_event_sequence FROM projection_threads WHERE thread_id = ?1",
@@ -4654,7 +5641,20 @@ fn start_turn_provider(
     cwd: &std::path::Path,
     prompt: &str,
 ) -> Result<(u32, Receiver<AgentEvent>, bool), String> {
-    let provider = claim.provider.clone();
+    start_provider_for(ctx, &claim.provider, &claim.model, cwd, prompt)
+}
+
+/// Shared headless provider start (turn engine + workflow engine):
+/// custom providers via `start_provider`, built-ins via cloned driver spec
+/// with `--model` injection and RawLines parsing for opencode JSON.
+fn start_provider_for(
+    ctx: &Ctx,
+    provider: &str,
+    model: &str,
+    cwd: &std::path::Path,
+    prompt: &str,
+) -> Result<(u32, Receiver<AgentEvent>, bool), String> {
+    let provider = provider.to_string();
     if ctx
         .custom_providers
         .iter()
@@ -4682,7 +5682,7 @@ fn start_turn_provider(
         // events can be separated from answer text.
         spec.parser = OutputParser::RawLines;
     }
-    if let Some(m) = turn_model_value(&provider, &claim.model) {
+    if let Some(m) = turn_model_value(&provider, model) {
         let at = spec
             .args
             .iter()
@@ -4693,6 +5693,92 @@ fn start_turn_provider(
     }
     let (pid, rx) = agent_start(&spec, cwd, prompt, &[])?;
     Ok((pid, rx, is_json))
+}
+
+/// Run a provider headless to completion and collect its reply text
+/// (workflow agent steps; the turn engine keeps its streaming variant in
+/// `run_claimed_turn_inner`). Same timeout/kill/drain discipline and
+/// failure classification (timeout, opencode error events, nonzero exit,
+/// empty reply). Returns Err(cap 2000) on failure.
+fn collect_provider_output(
+    ctx: &Ctx,
+    provider: &str,
+    model: &str,
+    cwd: &std::path::Path,
+    prompt: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let (pid, rx, is_json) = start_provider_for(ctx, provider, model, cwd, prompt)?;
+    let mut buffer = String::new();
+    let mut err_tail = String::new();
+    let mut provider_errors: Vec<String> = Vec::new();
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    let mut kill_at: Option<std::time::Instant> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(AgentEvent::Output(line)) => {
+                accumulate_turn_text(&mut buffer, &line, is_json, &mut provider_errors)
+            }
+            Ok(AgentEvent::ErrorLine(line)) => push_error_tail(&mut err_tail, &line),
+            Ok(AgentEvent::Exit(code)) => {
+                exit_code = Some(code);
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = std::time::Instant::now();
+        if kill_at.is_none() && now >= deadline {
+            timed_out = true;
+            kill_at = Some(now);
+            kill_process_group(pid);
+        }
+        if let Some(k) = kill_at {
+            if now.duration_since(k) >= std::time::Duration::from_secs(2) {
+                break;
+            }
+        }
+    }
+    if exit_code.is_some() && !timed_out {
+        // Same trailing-output drain guard as the turn engine.
+        let drain_end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < drain_end {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(AgentEvent::Output(line)) => {
+                    accumulate_turn_text(&mut buffer, &line, is_json, &mut provider_errors)
+                }
+                Ok(AgentEvent::ErrorLine(line)) => push_error_tail(&mut err_tail, &line),
+                Ok(AgentEvent::Exit(_)) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    if timed_out {
+        return Err(format!(
+            "provider timed out after {}s",
+            timeout_secs
+        ));
+    }
+    if !provider_errors.is_empty() {
+        return Err(cap_chars(&provider_errors.join("\n"), 2000));
+    }
+    if exit_code != Some(0) {
+        let tail = err_tail.trim();
+        if tail.is_empty() {
+            return Err(format!("provider exited with code {:?}", exit_code));
+        }
+        return Err(cap_chars(
+            &format!("provider exited with code {:?}: {}", exit_code, tail),
+            2000,
+        ));
+    }
+    if buffer.trim().is_empty() {
+        return Err("provider returned empty reply".to_string());
+    }
+    Ok(buffer)
 }
 
 fn assistant_message_value(
@@ -4709,9 +5795,18 @@ fn assistant_message_value(
         "startedAt".into(),
         Value::String(started_at.to_string()),
     );
-    if let Some(e) = ended_at {
-        trace.insert("endedAt".into(), Value::String(e.to_string()));
-    }
+    // Renderer guard isConversationTurnTrace requires steps[] and a
+    // nullable endedAt on EVERY trace (Electron stored rows omit
+    // steps and rely on its page decoder normalizing; the strict
+    // conversation-snapshot decoder used by tasks:read does not).
+    trace.insert(
+        "endedAt".into(),
+        match ended_at {
+            Some(e) => Value::String(e.to_string()),
+            None => Value::Null,
+        },
+    );
+    trace.insert("steps".into(), Value::Array(vec![]));
     let mut m = serde_json::Map::new();
     m.insert("id".into(), Value::String(id.to_string()));
     m.insert("turnId".into(), Value::String(turn_id.to_string()));
@@ -4749,17 +5844,56 @@ fn insert_thread_snapshot_event(
     removed: Vec<String>,
     occurred_at: &str,
 ) -> Result<i64, String> {
-    use rusqlite::params;
-    let cmd = format!(
-        "conversation:conversation.snapshot-updated:{}",
-        uuid4_string()?
-    );
-    let event_id = uuid4_string()?;
     let active = match active_turn_id {
         Some(s) => Value::String(s.to_string()),
         None => Value::Null,
     };
     let detail = json!({"activeTurnId": active.clone(), "messageCount": message_count});
+    insert_thread_conversation_event(
+        conn,
+        thread_id,
+        "conversation.snapshot-updated",
+        detail,
+        None,
+        active_turn_id,
+        message_count,
+        changed,
+        removed,
+        occurred_at,
+    )
+}
+
+/// Insert one thread-aggregate conversation event (`event_type` is
+/// `conversation.snapshot-updated` or a turn lifecycle type), mirroring
+/// Electron's `persistConversationChanges`: event row with payload
+/// `{detail, changedMessages, removedMessageIds, activeTurnId}`, a
+/// `conversation:<event_type>:<uuid>` command receipt
+/// (`{"revision":<seq>}`), and a `projection_thread_activities` row whose
+/// payload is the detail object verbatim. Snapshot-updated activities keep
+/// the deterministic `conversation.snapshot-updated:<seq>` id and NULL
+/// turn_id (Electron samples); lifecycle activities get a random UUID and
+/// the detail's turnId. Callers must already hold a write tx and apply the
+/// returned global sequence to every projection row they touch in it.
+#[allow(clippy::too_many_arguments)]
+fn insert_thread_conversation_event(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    event_type: &str,
+    detail: Value,
+    activity_turn_id: Option<&str>,
+    active_turn_id: Option<&str>,
+    _message_count: i64,
+    changed: Vec<Value>,
+    removed: Vec<String>,
+    occurred_at: &str,
+) -> Result<i64, String> {
+    use rusqlite::params;
+    let cmd = format!("conversation:{}:{}", event_type, uuid4_string()?);
+    let event_id = uuid4_string()?;
+    let active = match active_turn_id {
+        Some(s) => Value::String(s.to_string()),
+        None => Value::Null,
+    };
     let payload = json!({
         "detail": detail.clone(),
         "changedMessages": changed,
@@ -4769,8 +5903,8 @@ fn insert_thread_snapshot_event(
     .to_string();
     conn.execute(
         "INSERT INTO orchestration_events (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) \
-         VALUES (?1, ?2, 'thread', ?3, 'conversation.snapshot-updated', ?4, ?5)",
-        params![event_id, cmd, thread_id, occurred_at, payload],
+         VALUES (?1, ?2, 'thread', ?3, ?4, ?5, ?6)",
+        params![event_id, cmd, thread_id, event_type, occurred_at, payload],
     )
     .map_err(|e| e.to_string())?;
     let seq = conn.last_insert_rowid();
@@ -4780,13 +5914,63 @@ fn insert_thread_snapshot_event(
         params![cmd, occurred_at, seq, format!("{{\"revision\":{}}}", seq)],
     )
     .map_err(|e| e.to_string())?;
+    let activity_id = if event_type == "conversation.snapshot-updated" {
+        format!("conversation.snapshot-updated:{}", seq)
+    } else {
+        uuid4_string()?
+    };
     conn.execute(
         "INSERT INTO projection_thread_activities (activity_id, thread_id, turn_id, activity_type, payload_json, created_at, last_event_sequence) \
-         VALUES ('conversation.snapshot-updated:' || ?1, ?2, NULL, 'conversation.snapshot-updated', ?3, ?4, ?1)",
-        params![seq, thread_id, detail.to_string(), occurred_at],
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            activity_id,
+            thread_id,
+            activity_turn_id,
+            event_type,
+            detail.to_string(),
+            occurred_at,
+            seq
+        ],
     )
     .map_err(|e| e.to_string())?;
     Ok(seq)
+}
+
+/// Turn lifecycle event (Phase 3): `turn.started` with detail `{turnId}`
+/// at turn setup, `turn.completed` with detail `{turnId, status}` at
+/// finish — the exact shapes Electron persists via `emitConversation` →
+/// `persistConversationChanges` (DB samples: 38 turn.started, 133
+/// turn.completed). Activity turn_id = detail.turnId, matching Electron's
+/// `activityTurnId` for lifecycle events.
+#[allow(clippy::too_many_arguments)]
+fn insert_thread_lifecycle_event(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    event_type: &str,
+    turn_id: &str,
+    status: Option<&str>,
+    active_turn_id: Option<&str>,
+    message_count: i64,
+    changed: Vec<Value>,
+    removed: Vec<String>,
+    occurred_at: &str,
+) -> Result<i64, String> {
+    let detail = match status {
+        Some(s) => json!({"turnId": turn_id, "status": s}),
+        None => json!({"turnId": turn_id}),
+    };
+    insert_thread_conversation_event(
+        conn,
+        thread_id,
+        event_type,
+        detail,
+        Some(turn_id),
+        active_turn_id,
+        message_count,
+        changed,
+        removed,
+        occurred_at,
+    )
 }
 
 fn thread_message_count_capped(
@@ -4901,9 +6085,12 @@ fn finish_turn_success(
         );
         let json = value.to_string();
         let message_count = thread_message_count_capped(conn, &claim.thread_id)?;
-        *seq = insert_thread_snapshot_event(
+        *seq = insert_thread_lifecycle_event(
             conn,
             &claim.thread_id,
+            "turn.completed",
+            &claim.turn_id,
+            Some("completed"),
             None,
             message_count,
             vec![value],
@@ -4971,13 +6158,29 @@ fn finish_turn_failure(
         )
         .map_err(|e| e.to_string())?;
         mark_user_delivery_status(conn, &claim.thread_id, &claim.user_message_id, "failed")?;
+        // Electron's failed turn.completed carries the user message with
+        // delivery.status=failed in changedMessages; mirror that when the
+        // updated row is readable.
+        let failed_changed: Vec<Value> = conn
+            .query_row(
+                "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                params![claim.thread_id, claim.user_message_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+            .map(|v| vec![v])
+            .unwrap_or_default();
         let message_count = thread_message_count_capped(conn, &claim.thread_id)?;
-        *seq = insert_thread_snapshot_event(
+        *seq = insert_thread_lifecycle_event(
             conn,
             &claim.thread_id,
+            "turn.completed",
+            &claim.turn_id,
+            Some("failed"),
             None,
             message_count,
-            vec![],
+            failed_changed,
             vec![assistant_id.clone()],
             &ended_at,
         )?;
@@ -5060,9 +6263,12 @@ fn run_claimed_turn_inner(
             )
             .map_err(|e| e.to_string())?;
         let message_count_c = std::cmp::min(100, count_before + 1);
-        *seq = insert_thread_snapshot_event(
+        *seq = insert_thread_lifecycle_event(
             conn,
             &claim.thread_id,
+            "turn.started",
+            &claim.turn_id,
+            None,
             Some(&claim.turn_id),
             message_count_c,
             vec![value],
@@ -5123,6 +6329,7 @@ fn run_claimed_turn_inner(
     );
     let (pid, rx, is_json) = start_turn_provider(ctx, claim, &workspace, &prompt)?;
     let mut buffer = String::new();
+    let mut last_delta_sent = String::new();
     let mut err_tail = String::new();
     let mut provider_errors: Vec<String> = Vec::new();
     let mut exit_code: Option<i32> = None;
@@ -5200,6 +6407,15 @@ fn run_claimed_turn_inner(
                     *seq = event_seq;
                     last_write = std::time::Instant::now();
                     dirty = false;
+                    emit_conversation_delta(
+                        ctx,
+                        claim,
+                        &assistant_id,
+                        &started_at,
+                        &buffer,
+                        &mut last_delta_sent,
+                        event_seq,
+                    );
                 }
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK");
@@ -5253,6 +6469,21 @@ fn run_claimed_turn_inner(
         &ended_at,
         &buffer,
     )?;
+    // Tail grown after the last throttled flush (incl. the drain
+    // loop above). *seq is now the final snapshot seq, strictly
+    // greater than any streaming revision, so the reducer accepts
+    // it. No-op when nothing grew. Failure path returns before
+    // here and deliberately emits nothing (finish_turn_failure
+    // deletes the placeholder; invalidated resync covers it).
+    emit_conversation_delta(
+        ctx,
+        claim,
+        &assistant_id,
+        &started_at,
+        &buffer,
+        &mut last_delta_sent,
+        *seq,
+    );
     eprintln!(
         "[turn-engine] finish delivery={} agent={} turn={} chars={}",
         claim.delivery_id,
@@ -5303,6 +6534,836 @@ fn openbot_turn_engine_once(ctx: &Arc<Ctx>) -> Result<bool, String> {
             Ok(true)
         }
     }
+}
+
+// ─────────────────── OpenBot workflow execution engine v1 (Phase 3) ─────
+// `photon.openbot.workflow_start(workflowId)` creates a `workflow_runs`
+// row (status `running`, Electron WorkflowRunStore.startRun semantics:
+// number allocated from `workflows.next_run_number`, graph snapshot in
+// `graph_json`, source `manual`) and spawns a sequential execution thread
+// over the graph nodes ordered by `position`:
+//   - text: step done immediately under schema-valid kind `prompt`
+//     (workflow_steps.kind CHECK excludes `text`; Electron prompt steps
+//     settle with output = fields.text) — output also feeds later agent
+//     prompts via the prior-outputs block;
+//   - note/shape: pure decoration — complete silently (no step row; the
+//     steps CHECK admits no such kind and Electron creates none either);
+//   - trigger: step done immediately (output = fields.text);
+//   - prompt: step done immediately (output = fields.text, Electron parity);
+//   - agent: step running → headless provider run (agent resolved from the
+//     node's agent_id column / fields.agentId → provider/model/workspace
+//     exactly like the turn engine), output capped at 32000 chars;
+//   - asset/llm/image/condition/approval/output and any other kind: step
+//     failed with "unsupported node kind in Photon workflow engine" and the
+//     run fails (first failure stops the sequence).
+// Step/run statuses use the DB CHECK vocabulary (`done`, not `completed`).
+// Return shape mirrors main.as `wf_run_from_row`/`wf_step_from_row` and
+// satisfies preload `isWorkflowRunDetail` ({run, steps[]}): a fresh start
+// returns at start time with status `running` and steps []; completion is
+// observed via the existing `workflows:run` / `workflows:runs` reads. A
+// repeat start with the same requestId (the renderer's idempotency key,
+// stored in workflow_runs.idempotency_key) replays the existing run
+// detail — run row plus steps as stored — without allocating a number
+// or spawning a second execution.
+
+const WORKFLOW_STEP_KINDS: &[&str] = &[
+    "prompt", "asset", "llm", "agent", "image", "trigger", "condition", "approval", "output",
+];
+const WORKFLOW_UNSUPPORTED: &str = "unsupported node kind in Photon workflow engine";
+
+struct WorkflowNodeRow {
+    node_id: String,
+    kind: String,
+    agent_id: Option<String>,
+    x: f64,
+    y: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    font: Option<f64>,
+    locked: i64,
+    fields: Value,
+    schedule_json: Option<String>,
+}
+
+fn workflow_field_text(fields: &Value, name: &str) -> String {
+    fields
+        .get(name)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Agent/prompt task text from node fields. Canonical name is `task`
+/// (renderer AgentNode reads fields.agentId + fields.task and disables Run
+/// when task is blank — H2 lab evidence); `prompt`/`text`/`instruction`
+/// accepted defensively (Electron media steps read `fields.prompt`, prompt
+/// nodes read `fields.text`, routine links use `instruction`).
+fn workflow_node_task(fields: &Value) -> String {
+    for name in ["task", "prompt", "text", "instruction"] {
+        let t = workflow_field_text(fields, name);
+        if !t.trim().is_empty() {
+            return t;
+        }
+    }
+    String::new()
+}
+
+fn build_workflow_agent_input(fields: &Value, prior: &[(String, String)]) -> String {
+    let mut s = workflow_node_task(fields);
+    if s.trim().is_empty() {
+        s = "Do this step of the workflow.".to_string();
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    for (node_id, out) in prior {
+        if out.trim().is_empty() {
+            continue;
+        }
+        blocks.push(format!("[{}]\n{}", node_id, cap_chars(out, 8000)));
+    }
+    if !blocks.is_empty() {
+        s.push_str("\n\n--- prior step outputs ---\n\n");
+        s.push_str(&blocks.join("\n\n"));
+    }
+    cap_chars(&s, 60_000)
+}
+
+fn build_workflow_agent_prompt(
+    agent_name: &str,
+    fields: &Value,
+    prior: &[(String, String)],
+    agents_md: &str,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !agents_md.trim().is_empty() {
+        parts.push(agents_md.trim_end().to_string());
+    }
+    parts.push(format!(
+        "You are {}. You are executing one step of a Photon workflow. Complete the task below and reply with the result text for this step.",
+        agent_name
+    ));
+    parts.push(build_workflow_agent_input(fields, prior));
+    let assembled = parts.join("\n\n");
+    if assembled.len() <= 110_000 {
+        assembled
+    } else {
+        cap_chars(&assembled, 100_000)
+    }
+}
+
+/// Resolve (provider, model, display name) for an agent row — same rules as
+/// `load_turn_claim` (agent_json provider/model with column fallbacks).
+fn resolve_workflow_agent(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+) -> Result<(String, String, String), String> {
+    use rusqlite::params;
+    let (agent_json, model_col): (String, String) = conn
+        .query_row(
+            "SELECT agent_json, model FROM projection_agents WHERE agent_id = ?1",
+            params![agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| format!("agent not found: {}", agent_id))?;
+    let agent_obj: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+    let text_field = |key: &str| -> String {
+        agent_obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    };
+    let model = {
+        let m = text_field("model");
+        if m.is_empty() {
+            model_col
+        } else {
+            m
+        }
+    };
+    let provider_raw = {
+        let p = text_field("provider");
+        if !p.is_empty() {
+            p
+        } else {
+            model
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("opencode")
+                .to_string()
+        }
+    };
+    let provider = provider_raw.trim().to_lowercase();
+    let mut name = text_field("name");
+    if name.is_empty() {
+        name = text_field("title");
+    }
+    if name.is_empty() {
+        name = agent_id.to_string();
+    }
+    Ok((provider, model, name))
+}
+
+fn workflow_step_begin(
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+    run_id: &str,
+    node: &WorkflowNodeRow,
+    step_kind: &str,
+    agent_id: Option<&str>,
+    input: &str,
+) -> Result<String, String> {
+    use rusqlite::params;
+    let step_id = uuid4_string()?;
+    let now = now_iso_ms().1;
+    let request_id = format!("{}:{}", run_id, node.node_id);
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = conn.execute(
+        "INSERT INTO workflow_steps (step_id, workflow_id, run_id, node_id, attempt, request_id, kind, agent_id, status, input, output, branch, error, started_at, ended_at, created_at, updated_at, settings_json, sources_json) \
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, 'running', ?8, NULL, NULL, NULL, ?9, NULL, ?9, ?9, NULL, NULL)",
+        params![
+            step_id,
+            workflow_id,
+            run_id,
+            node.node_id,
+            request_id,
+            step_kind,
+            agent_id,
+            cap_chars(input, 32_000),
+            now
+        ],
+    );
+    match result {
+        Ok(_) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(step_id)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e.to_string())
+        }
+    }
+}
+
+fn workflow_step_settle(
+    conn: &rusqlite::Connection,
+    step_id: &str,
+    status: &str,
+    output: Option<&str>,
+    error: Option<&str>,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let now = now_iso_ms().1;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = conn.execute(
+        "UPDATE workflow_steps SET status = ?1, output = ?2, error = ?3, ended_at = ?4, updated_at = ?4 \
+         WHERE step_id = ?5 AND status = 'running'",
+        params![status, output, error.map(|e| cap_chars(e, 2000)), now, step_id],
+    );
+    match result {
+        Ok(_) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e.to_string())
+        }
+    }
+}
+
+fn openbot_workflow_execute(
+    ctx: Arc<Ctx>,
+    workflow_id: String,
+    run_id: String,
+    nodes: Vec<WorkflowNodeRow>,
+) {
+    let db_path = openbot_db_path();
+    let conn = match open_openbot_conn(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "[workflow-engine] run={} workflow={} open db failed: {}",
+                run_id, workflow_id, e
+            );
+            return;
+        }
+    };
+    eprintln!(
+        "[workflow-engine] execute run={} workflow={} nodes={}",
+        run_id,
+        workflow_id,
+        nodes.len()
+    );
+    let mut prior: Vec<(String, String)> = Vec::new();
+    let mut run_error: Option<String> = None;
+    for node in &nodes {
+        if run_error.is_some() {
+            break;
+        }
+        let kind = node.kind.as_str();
+        if kind == "note" || kind == "shape" {
+            // Pure canvas decoration: complete silently, no step row (the
+            // workflow_steps.kind CHECK admits no such kind; Electron's
+            // executor likewise creates no steps for them).
+            let output = workflow_field_text(&node.fields, "text");
+            eprintln!(
+                "[workflow-engine] node-done run={} node={} kind={} (decorative, no step row) chars={}",
+                run_id,
+                node.node_id,
+                kind,
+                output.chars().count()
+            );
+            prior.push((node.node_id.clone(), output));
+            continue;
+        }
+        if kind == "trigger" || kind == "prompt" || kind == "text" {
+            // `text` nodes surface as schema-valid `prompt` steps (the
+            // workflow_steps.kind CHECK excludes `text`; Electron prompt
+            // steps settle done with output = fields.text). Output also
+            // feeds later agent prompts via `prior`.
+            let output = workflow_field_text(&node.fields, "text");
+            let step_kind = if kind == "text" { "prompt" } else { kind };
+            match workflow_step_begin(&conn, &workflow_id, &run_id, node, step_kind, None, &output) {
+                Ok(step_id) => {
+                    if let Err(e) =
+                        workflow_step_settle(&conn, &step_id, "done", Some(&output), None)
+                    {
+                        run_error = Some(cap_chars(&e, 2000));
+                    } else {
+                        eprintln!(
+                            "[workflow-engine] node-done run={} node={} kind={} step={}",
+                            run_id, node.node_id, kind, step_id
+                        );
+                        prior.push((node.node_id.clone(), output));
+                    }
+                }
+                Err(e) => run_error = Some(cap_chars(&e, 2000)),
+            }
+            continue;
+        }
+        if kind == "agent" {
+            let agent_id = node
+                .agent_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let f = workflow_field_text(&node.fields, "agentId");
+                    if f.trim().is_empty() {
+                        None
+                    } else {
+                        Some(f)
+                    }
+                });
+            let input = build_workflow_agent_input(&node.fields, &prior);
+            let step_id = match workflow_step_begin(
+                &conn,
+                &workflow_id,
+                &run_id,
+                node,
+                "agent",
+                agent_id.as_deref(),
+                &input,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    run_error = Some(cap_chars(&e, 2000));
+                    continue;
+                }
+            };
+            let outcome: Result<String, String> = match &agent_id {
+                None => Err("agent node has no agent_id".to_string()),
+                Some(aid) => (|| {
+                    let (provider, model, name) = resolve_workflow_agent(&conn, aid)?;
+                    let workspace = openbot_workspace_for_agent(&conn, aid)?;
+                    let agents_md = std::fs::read_to_string(workspace.join("AGENTS.md"))
+                        .map(|t| cap_chars(&t, 32000))
+                        .unwrap_or_default();
+                    let prompt =
+                        build_workflow_agent_prompt(&name, &node.fields, &prior, &agents_md);
+                    eprintln!(
+                        "[workflow-engine] agent-run run={} node={} step={} agent={} provider={} model={}",
+                        run_id, node.node_id, step_id, aid, provider, model
+                    );
+                    collect_provider_output(&ctx, &provider, &model, &workspace, &prompt, 600)
+                })(),
+            };
+            match outcome {
+                Ok(text) => {
+                    let out = cap_chars(&text, 32_000);
+                    match workflow_step_settle(&conn, &step_id, "done", Some(&out), None) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[workflow-engine] node-done run={} node={} kind=agent step={} chars={}",
+                                run_id,
+                                node.node_id,
+                                step_id,
+                                out.chars().count()
+                            );
+                            prior.push((node.node_id.clone(), out));
+                        }
+                        Err(e) => run_error = Some(cap_chars(&e, 2000)),
+                    }
+                }
+                Err(e) => {
+                    let _ =
+                        workflow_step_settle(&conn, &step_id, "failed", None, Some(&e));
+                    eprintln!(
+                        "[workflow-engine] node-failed run={} node={} kind=agent step={}: {}",
+                        run_id, node.node_id, step_id, e
+                    );
+                    run_error = Some(cap_chars(&e, 2000));
+                }
+            }
+            continue;
+        }
+        if WORKFLOW_STEP_KINDS.contains(&kind) {
+            // Executable in Electron, unsupported in Photon v1.
+            let input = build_workflow_agent_input(&node.fields, &prior);
+            match workflow_step_begin(&conn, &workflow_id, &run_id, node, kind, None, &input) {
+                Ok(step_id) => {
+                    let _ = workflow_step_settle(
+                        &conn,
+                        &step_id,
+                        "failed",
+                        None,
+                        Some(WORKFLOW_UNSUPPORTED),
+                    );
+                    eprintln!(
+                        "[workflow-engine] node-failed run={} node={} kind={} step={}: {}",
+                        run_id, node.node_id, kind, step_id, WORKFLOW_UNSUPPORTED
+                    );
+                }
+                Err(e) => eprintln!(
+                    "[workflow-engine] node-failed run={} node={} kind={} (step begin): {}",
+                    run_id, node.node_id, kind, e
+                ),
+            }
+            run_error = Some(WORKFLOW_UNSUPPORTED.to_string());
+            continue;
+        }
+        // Unreachable under the workflow_nodes kind CHECK; no step row can
+        // carry this kind (steps CHECK), so fail the run without one.
+        eprintln!(
+            "[workflow-engine] node-failed run={} node={} kind={}: {}",
+            run_id, node.node_id, kind, WORKFLOW_UNSUPPORTED
+        );
+        run_error = Some(WORKFLOW_UNSUPPORTED.to_string());
+    }
+    let (status, error) = match &run_error {
+        None => ("done", None),
+        Some(e) => ("failed", Some(e.as_str())),
+    };
+    let now = now_iso_ms().1;
+    let settled = conn
+        .execute(
+            "UPDATE workflow_runs SET status = ?1, error = ?2, ended_at = ?3, updated_at = ?3 \
+             WHERE run_id = ?4 AND status = 'running'",
+            rusqlite::params![status, error, now, run_id],
+        )
+        .map_err(|e| e.to_string());
+    match settled {
+        Ok(_) => eprintln!(
+            "[workflow-engine] run-end run={} workflow={} status={}{}",
+            run_id,
+            workflow_id,
+            status,
+            match error {
+                Some(e) => format!(" error={}", e),
+                None => String::new(),
+            }
+        ),
+        Err(e) => eprintln!(
+            "[workflow-engine] run-end FAILED run={} workflow={}: {}",
+            run_id, workflow_id, e
+        ),
+    }
+}
+
+/// Run-detail record ({run, steps[]}) read back from stored rows — the
+/// same shapes main.as `wf_run_from_row`/`wf_step_from_row` project and
+/// preload `isWorkflowRunDetail` accepts. Used for idempotency replays.
+fn workflow_run_detail_record(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use alloyscript::Object as O;
+    let null_or = |v: Option<String>| match v {
+        Some(s) => O::Str(s),
+        None => O::Null,
+    };
+    type RunRow = (
+        String,
+        String,
+        i64,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let row: RunRow = conn
+        .query_row(
+            "SELECT run_id, workflow_id, number, trigger_node_id, source, status, error, started_at, ended_at \
+             FROM workflow_runs WHERE run_id = ?1",
+            rusqlite::params![run_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("workflow run not found: {}", run_id))?;
+    let mut run_rec: BTreeMap<String, O> = BTreeMap::new();
+    run_rec.insert("id".into(), O::Str(row.0));
+    run_rec.insert("workflowId".into(), O::Str(row.1));
+    run_rec.insert("number".into(), O::Int(row.2));
+    run_rec.insert("triggerNodeId".into(), null_or(row.3));
+    run_rec.insert("source".into(), O::Str(row.4));
+    run_rec.insert("status".into(), O::Str(row.5));
+    run_rec.insert("error".into(), null_or(row.6));
+    run_rec.insert("startedAt".into(), O::Str(row.7));
+    run_rec.insert("endedAt".into(), null_or(row.8));
+    let mut steps: Vec<O> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT step_id, workflow_id, run_id, node_id, attempt, agent_id, status, output, branch, error, started_at, ended_at \
+                 FROM workflow_steps WHERE run_id = ?1 ORDER BY created_at ASC, attempt ASC, step_id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![run_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (step_id, step_wf, step_run, node_id, attempt, agent_id, status, output, branch, error, started_at, ended_at) =
+                row.map_err(|e| e.to_string())?;
+            let mut rec: BTreeMap<String, O> = BTreeMap::new();
+            rec.insert("id".into(), O::Str(step_id));
+            rec.insert("workflowId".into(), O::Str(step_wf));
+            rec.insert("runId".into(), null_or(step_run));
+            rec.insert("nodeId".into(), O::Str(node_id));
+            rec.insert("attempt".into(), O::Int(attempt));
+            rec.insert("agentId".into(), null_or(agent_id));
+            rec.insert("status".into(), O::Str(status));
+            rec.insert("output".into(), null_or(output));
+            rec.insert("branch".into(), null_or(branch));
+            rec.insert("error".into(), null_or(error));
+            rec.insert("startedAt".into(), null_or(started_at));
+            rec.insert("endedAt".into(), null_or(ended_at));
+            steps.push(O::Record(rec));
+        }
+    }
+    let mut rec: BTreeMap<String, O> = BTreeMap::new();
+    rec.insert("run".into(), O::Record(run_rec));
+    rec.insert("steps".into(), O::Array(steps));
+    Ok(O::Record(rec))
+}
+
+fn openbot_workflow_start(
+    ctx: &Arc<Ctx>,
+    workflow_id: &str,
+    request_id: Option<&str>,
+) -> Result<alloyscript::Object, String> {
+    use alloyscript::Object as O;
+    let wid = workflow_id.trim();
+    if wid.is_empty()
+        || wid.chars().count() > 128
+        || !wid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("photon.openbot.workflow_start: invalid workflowId".to_string());
+    }
+    // Renderer start-run payload is {workflowId, requestId, fromNodeId?};
+    // requestId is the idempotency key (workflow_runs.idempotency_key,
+    // UNIQUE per workflow). Absent/blank → generated per-run key.
+    let rid: Option<String> = match request_id {
+        Some(r) => {
+            let r = r.trim();
+            if r.is_empty() {
+                None
+            } else if r.chars().count() > 128
+                || !r.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+                })
+            {
+                return Err("photon.openbot.workflow_start: invalid requestId".to_string());
+            } else {
+                Some(r.to_string())
+            }
+        }
+        None => None,
+    };
+    if openbot_process_running() && !turn_engine_force() {
+        return Err(
+            "openbot is running — workflow execution refused. Stop OpenBot, or set PHOTON_OPENBOT_TURN_ENGINE_FORCE=1."
+                .to_string(),
+        );
+    }
+    openbot_write_gate()?;
+    let db_path = openbot_db_path();
+    let conn = open_openbot_conn(&db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    // Idempotency replay: a repeat start with the same (workflowId,
+    // requestId) returns the existing run detail — no number allocated,
+    // no second execution spawned.
+    if let Some(rid) = rid.as_deref() {
+        let replay = (|| -> Result<Option<alloyscript::Object>, String> {
+            openbot_check_pin(&conn)?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT run_id FROM workflow_runs WHERE workflow_id = ?1 AND idempotency_key = ?2",
+                    rusqlite::params![wid, rid],
+                    |r| r.get(0),
+                )
+                .ok();
+            match existing {
+                Some(run_id) => Ok(Some(workflow_run_detail_record(&conn, &run_id)?)),
+                None => Ok(None),
+            }
+        })();
+        match replay {
+            Ok(Some(detail)) => {
+                conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                eprintln!(
+                    "[workflow-engine] start-replay workflow={} requestId={}",
+                    wid, rid
+                );
+                return Ok(detail);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+    let created = (|| -> Result<(String, i64, Option<String>, String, Vec<WorkflowNodeRow>), String> {
+        openbot_check_pin(&conn)?;
+        let (graph_revision, strokes_json): (i64, String) = conn
+            .query_row(
+                "SELECT graph_revision, strokes_json FROM workflows WHERE workflow_id = ?1",
+                rusqlite::params![wid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| format!("workflow not found: {}", wid))?;
+        let number: i64 = conn.query_row(
+            "UPDATE workflows SET next_run_number = next_run_number + 1 \
+             WHERE workflow_id = ?1 RETURNING next_run_number - 1",
+            rusqlite::params![wid],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut nodes: Vec<WorkflowNodeRow> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json \
+                     FROM workflow_nodes WHERE workflow_id = ?1 ORDER BY position ASC, node_id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![wid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, Option<f64>>(5)?,
+                        r.get::<_, Option<f64>>(6)?,
+                        r.get::<_, Option<f64>>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json) =
+                    row.map_err(|e| e.to_string())?;
+                nodes.push(WorkflowNodeRow {
+                    node_id,
+                    kind,
+                    agent_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    font,
+                    locked,
+                    fields: serde_json::from_str(&fields_json).unwrap_or(Value::Object(Default::default())),
+                    schedule_json,
+                });
+            }
+        }
+        // Graph snapshot in Electron isWorkflowGraph shape (mirrors
+        // main.as wf_node_from_row/wf_edge_from_row field omission rules).
+        let mut node_objs: Vec<Value> = Vec::new();
+        for n in &nodes {
+            let mut obj = json!({
+                "id": n.node_id,
+                "kind": n.kind,
+                "at": {"x": n.x, "y": n.y},
+                "fields": n.fields,
+            });
+            let mut size = serde_json::Map::new();
+            if let Some(w) = n.width {
+                size.insert("width".into(), json!(w));
+            }
+            if let Some(h) = n.height {
+                size.insert("height".into(), json!(h));
+            }
+            if let Some(f) = n.font {
+                size.insert("font".into(), json!(f));
+            }
+            if !size.is_empty() {
+                obj.as_object_mut()
+                    .unwrap()
+                    .insert("size".into(), Value::Object(size));
+            }
+            if n.locked == 1 {
+                obj.as_object_mut()
+                    .unwrap()
+                    .insert("locked".into(), Value::Bool(true));
+            }
+            if let Some(sched) = &n.schedule_json {
+                if let Ok(v) = serde_json::from_str::<Value>(sched) {
+                    obj.as_object_mut().unwrap().insert("schedule".into(), v);
+                }
+            }
+            node_objs.push(obj);
+        }
+        let mut edge_objs: Vec<Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT edge_id, from_node_id, to_node_id, port_type, branch \
+                     FROM workflow_edges WHERE workflow_id = ?1 ORDER BY position ASC, edge_id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![wid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (edge_id, from, to, ty, branch) = row.map_err(|e| e.to_string())?;
+                let mut obj = json!({"id": edge_id, "from": from, "to": to, "type": ty});
+                if let Some(b) = branch {
+                    obj.as_object_mut().unwrap().insert("branch".into(), json!(b));
+                }
+                edge_objs.push(obj);
+            }
+        }
+        let strokes: Value =
+            serde_json::from_str(&strokes_json).unwrap_or_else(|_| json!([]));
+        let graph_json = json!({
+            "nodes": node_objs,
+            "edges": edge_objs,
+            "strokes": strokes,
+        })
+        .to_string();
+        let trigger_node_id = nodes
+            .iter()
+            .find(|n| n.kind == "trigger")
+            .map(|n| n.node_id.clone());
+        let run_id = uuid4_string()?;
+        let now = now_iso_ms().1;
+        let idempotency_key = match rid.as_deref() {
+            Some(r) => r.to_string(),
+            None => format!("photon-wf-run-{}", run_id),
+        };
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, number, trigger_node_id, from_node_id, source, scheduled_for, idempotency_key, graph_revision, graph_json, payload, status, error, started_at, ended_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, NULL, 'manual', NULL, ?5, ?6, ?7, NULL, 'running', NULL, ?8, NULL, ?8)",
+            rusqlite::params![
+                run_id,
+                wid,
+                number,
+                trigger_node_id,
+                idempotency_key,
+                graph_revision,
+                graph_json,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((run_id, number, trigger_node_id, now, nodes))
+    })();
+    let (run_id, number, trigger_node_id, started_at, nodes) = match created {
+        Ok(v) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            v
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    };
+    eprintln!(
+        "[workflow-engine] start run={} workflow={} number={} nodes={}",
+        run_id,
+        wid,
+        number,
+        nodes.len()
+    );
+    let ctx2 = Arc::clone(ctx);
+    let wid_s = wid.to_string();
+    let run_s = run_id.clone();
+    std::thread::spawn(move || openbot_workflow_execute(ctx2, wid_s, run_s, nodes));
+    let mut run_rec: BTreeMap<String, O> = BTreeMap::new();
+    run_rec.insert("id".into(), O::Str(run_id));
+    run_rec.insert("workflowId".into(), O::Str(wid.to_string()));
+    run_rec.insert("number".into(), O::Int(number));
+    run_rec.insert(
+        "triggerNodeId".into(),
+        match &trigger_node_id {
+            Some(t) => O::Str(t.clone()),
+            None => O::Null,
+        },
+    );
+    run_rec.insert("source".into(), O::Str("manual".to_string()));
+    run_rec.insert("status".into(), O::Str("running".to_string()));
+    run_rec.insert("error".into(), O::Null);
+    run_rec.insert("startedAt".into(), O::Str(started_at));
+    run_rec.insert("endedAt".into(), O::Null);
+    let mut rec: BTreeMap<String, O> = BTreeMap::new();
+    rec.insert("run".into(), O::Record(run_rec));
+    rec.insert("steps".into(), O::Array(vec![]));
+    Ok(O::Record(rec))
 }
 
 fn browser_tab_record(tab: &BrowserTab) -> alloyscript::Object {
@@ -6530,6 +8591,75 @@ fn render_session_shot(
     Ok((bytes, width, height))
 }
 
+/// Forward helper-drained script-dialog records as
+/// browser:live-view-event dialog notices. The helper already
+/// settled each dialog (alert dismissed, confirm/before-unload
+/// auto-cancelled, prompt cancelled); these notices inform the
+/// renderer only — its {type:"dialog", id, accept} answer becomes a
+/// validated no-op in browser_live_input_script. dialog.id is
+/// minted here (helper records carry only kind+message).
+fn emit_live_view_dialogs(ctx: &Arc<Ctx>, resp: &Value, tab_id: &str) {
+    let Some(dialogs) = resp.get("dialogs").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for d in dialogs {
+        let kind = match d.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+            "alert" => "alert",
+            // before-unload-confirm is a confirm whose safe answer is
+            // "stay", which is what the helper already applied.
+            "confirm" | "before-unload-confirm" => "confirm",
+            // prompt and anything unknown: preload dialog types are
+            // alert|confirm only, so emitting would throw in the
+            // decoder. The helper cancelled prompts; drop silently.
+            _ => continue,
+        };
+        let message = cap_chars(
+            d.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+            2000,
+        );
+        let _ = turn_delta_push(
+            ctx,
+            "browser:live-view-event",
+            json!({
+                "type": "dialog",
+                "tabId": tab_id,
+                "dialog": {
+                    "id": uuid4_string().unwrap_or_else(|_| "dialog-1".to_string()),
+                    "type": kind,
+                    "message": message,
+                },
+            }),
+        );
+    }
+}
+
+/// Emit the copy result as a live-view copied/copyTooLarge notice.
+/// The copy script is JSON.stringify(window.getSelection()...) so
+/// resp["result"] is the exact selection string (a bare script
+/// result would be JSON-coerced by the helper's json.loads attempt:
+/// "123" would arrive as a number). 100_000 chars is the upstream
+/// BROWSER_VIEW_MAX_CLIPBOARD_TEXT limit; the helper applies the
+/// same cap before touching the Gtk clipboard.
+fn emit_live_view_copy(ctx: &Arc<Ctx>, resp: &Value, tab_id: &str) {
+    let text = match resp.get("result") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    if text.chars().count() > 100_000 {
+        let _ = turn_delta_push(
+            ctx,
+            "browser:live-view-event",
+            json!({"type": "copyTooLarge", "tabId": tab_id}),
+        );
+    } else {
+        let _ = turn_delta_push(
+            ctx,
+            "browser:live-view-event",
+            json!({"type": "copied", "tabId": tab_id, "text": text}),
+        );
+    }
+}
 /// Forward one live-view input event (renderer BrowserLiveView
 /// `sendLiveViewInput` payload, JSON-encoded by main.as) to the
 /// persistent WebKit render session as a JS eval at fractional
@@ -6540,10 +8670,14 @@ fn render_session_shot(
 /// paste, cut. "ack" is a deliberate no-op BEFORE any session work
 /// (renderer acks every frame; eval-ing it would serialize a
 /// round-trip per frame against render_session_shot).
-/// "copy"/"dialog" are Err: copy needs a reply queue back to the
-/// renderer (live-view-event "copied" variant, no producer today)
-/// and dialog needs WebKit dialog-signal handling in the helper —
-/// neither exists; failing loudly beats faking it.
+/// "copy" evals the page selection in the live session and emits
+/// a live-view-event "copied"/"copyTooLarge" reply through the
+/// turn_deltas ring. "dialog" answers are validated no-ops: the
+/// helper settles script dialogs synchronously (sync serve loop
+/// cannot hold one open for a later answer — see
+/// webkit-render.py) and reports them as dialog notices on the
+/// eval response that triggered them; the post-eval drain below
+/// forwards those through the same ring.
 /// `modifiers` (bitmask int) and per-frame `sequence` are ignored:
 /// the ALT/CONTROL/META/SHIFT bit values are renderer-internal and
 /// synthetic Mouse/KeyboardEvents here carry no modifier state.
@@ -6553,6 +8687,7 @@ fn browser_live_input(ctx: &Arc<Ctx>, input_json: &str) -> Result<alloyscript::O
     if input.get("type").and_then(|v| v.as_str()) == Some("ack") {
         return Ok(alloyscript::Object::Bool(true));
     }
+    let is_copy = input.get("type").and_then(|v| v.as_str()) == Some("copy");
     let script = browser_live_input_script(&input)?;
     let Some(script) = script else {
         return Ok(alloyscript::Object::Bool(true));
@@ -6595,7 +8730,13 @@ fn browser_live_input(ctx: &Arc<Ctx>, input_json: &str) -> Result<alloyscript::O
         }
         session.loaded_url = url.to_string();
     }
-    let resp = render_session_exchange(session, &json!({"op": "eval", "script": script}))?;
+    let mut eval_req = json!({"op": "eval", "script": script});
+    if is_copy {
+        // Helper side: on a successful eval, also put the result
+        // text on the Gtk clipboard (see webkit-render.py eval op).
+        eval_req["copy"] = Value::Bool(true);
+    }
+    let resp = render_session_exchange(session, &eval_req)?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         if let Some(mut old) = guard.take() {
             let _ = old.child.kill();
@@ -6611,6 +8752,15 @@ fn browser_live_input(ctx: &Arc<Ctx>, input_json: &str) -> Result<alloyscript::O
         if !u.is_empty() {
             session.loaded_url = u.to_string();
         }
+    }
+    // Helper drained script-dialog records accumulated during this
+    // eval; forward alert/confirm ones as live-view dialog events.
+    // Lock order here is render_session -> turn_deltas; nothing
+    // takes those locks in the opposite order (the SSE drain drops
+    // the ring lock before any render_session_shot call).
+    emit_live_view_dialogs(ctx, &resp, &tab_id);
+    if is_copy {
+        emit_live_view_copy(ctx, &resp, &tab_id);
     }
     Ok(alloyscript::Object::Bool(true))
 }
@@ -6735,10 +8885,25 @@ fn browser_live_input_script(input: &Value) -> Result<Option<String>, String> {
                     .replace("__TEXT__", &serde_json::to_string(&text_s).map_err(|e| e.to_string())?),
             ))
         }
-        "copy" | "dialog" => Err(format!(
-            "live input: {} not forwarded (needs SSE reply queue / WebKit dialog handling)",
-            ty
+        "copy" => Ok(Some(
+            "JSON.stringify(window.getSelection().toString())".to_string(),
         )),
+        "dialog" => {
+            // Already settled helper-side and reported as a dialog
+            // notice; {id, accept} has nothing pending to resolve.
+            // Validate the BrowserLiveViewInput shape, then no-op
+            // (script None -> browser_live_input returns Ok(true)
+            // before any session work, same path as "ack").
+            let _id = live_input_str(input, "id", 128)?;
+            if !input
+                .get("accept")
+                .map(|v| v.is_boolean())
+                .unwrap_or(false)
+            {
+                return Err("live input: dialog accept must be a boolean".to_string());
+            }
+            Ok(None)
+        }
         other => Err(format!("live input: unknown type {}", other)),
     }
 }
@@ -6784,10 +8949,21 @@ fn db_write_validate(
         "workflow_edges",
         "workflow_versions",
         "workflow_triggers",
+        "workflow_runs",
+        "workflow_steps",
         "projection_agent_memories",
         "agent_memory_selections",
         "projection_channel_memories",
         "routine_result_destinations",
+        "projection_threads",
+        "projection_agent_threads",
+        "orchestration_events",
+        "orchestration_command_receipts",
+        "projection_thread_messages",
+        "projection_attachments",
+        "projection_mailbox_messages",
+        "projection_queue_state",
+        "projection_mailbox_idempotency",
     ];
     if !ALLOWED.contains(&table.as_str()) {
         return Err(format!("db_write: table {} not allowlisted", table));
@@ -6890,6 +9066,1577 @@ fn openbot_db_write(
         Ok(n) => {
             conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             Ok(alloyscript::Object::Int(n as i64))
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+// === SNIPPET-CODE-BEGIN ===
+// ── PHOTON-native Team API v1 (/api/team/v1/*) ──────────────────────
+// Deliberately NOT wire-compatible with Electron's /v1 Team API (see
+// J3-report.md compat assessment). Storage: team-invites.json +
+// team-members.json in data_dir(), 0600, sha256-hashed tokens only.
+
+const TEAM_INVITES_FILE: &str = "team-invites.json";
+const TEAM_MEMBERS_FILE: &str = "team-members.json";
+const TEAM_SESSION_TTL_MS: i64 = 30 * 86_400_000; // 30 d, Electron parity
+const TEAM_INVITE_DEFAULT_TTL_MS: i64 = 86_400_000; // 24 h, Electron parity
+const TEAM_JOIN_RATE_LIMIT: usize = 10; // attempts per IP per minute
+
+fn team_lan_enabled() -> bool {
+    std::env::var("PHOTON_TEAM_HOST").as_deref() == Ok("0.0.0.0")
+}
+
+/// Hex sha256 of a token (storage form). Mirrors scoped_token's hasher use.
+fn team_sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(s.as_bytes());
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Random hex token, mirroring load_or_create_token's /dev/urandom read
+/// (main:374-379) generalized to nbytes. 32 bytes -> 64 hex chars.
+fn team_random_hex(nbytes: usize) -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = vec![0u8; nbytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("urandom: {}", e))?;
+    Ok(buf.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+fn team_ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn team_now_ms() -> i64 {
+    now_iso_ms().0
+}
+
+fn team_err(code: u16, msg: &str) -> (u16, &'static str, String) {
+    (code, "application/json", json!({ "error": msg }).to_string())
+}
+
+fn team_ok(code: u16, v: Value) -> (u16, &'static str, String) {
+    (code, "application/json", v.to_string())
+}
+
+/// Generalized write_daemon_json pattern (main:322-343): 0600 + truncate,
+/// plus tmp-file + rename so a crash mid-write cannot corrupt the store
+/// (deliberate deviation from the precedent, same mode/semantics).
+fn team_write_json(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    let payload = value.to_string();
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "team.json".to_string());
+    let tmp = dir.join(format!(".{}.tmp{}", name, std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        file.write_all(payload.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &payload).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {}", tmp.display(), e))?;
+    Ok(())
+}
+
+/// Missing file -> empty store object; parse failure -> Err (never wipe).
+fn team_read_json(path: &std::path::Path) -> Result<Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("parse {}: {}", path.display(), e))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({ "version": 1 })),
+        Err(e) => Err(format!("read {}: {}", path.display(), e)),
+    }
+}
+
+fn team_load_array(ctx: &Arc<Ctx>, file: &str, key: &str) -> Result<Vec<Value>, String> {
+    let v = team_read_json(&ctx.data_dir.join(file))?;
+    Ok(v.get(key)
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn team_save_array(
+    ctx: &Arc<Ctx>,
+    file: &str,
+    key: &str,
+    items: &[Value],
+) -> Result<(), String> {
+    let mut m = serde_json::Map::new();
+    m.insert("version".to_string(), json!(1));
+    m.insert(key.to_string(), json!(items));
+    team_write_json(&ctx.data_dir.join(file), &Value::Object(m))
+}
+
+// ── auth ─────────────────────────────────────────────────────────────
+
+struct TeamAuth {
+    member_id: String,
+    username: String,
+    is_master: bool,
+}
+
+/// Validate a bearer token (master token -> synthetic owner; otherwise
+/// sha256 lookup in team-members.json + expiry + disabled check).
+/// `touch` throttles lastSeenAt persistence to once per 60 s per member.
+fn team_auth_token(
+    ctx: &Arc<Ctx>,
+    token: &str,
+    touch: bool,
+) -> Result<TeamAuth, (u16, &'static str, String)> {
+    if !token.is_empty() && token == ctx.token {
+        return Ok(TeamAuth {
+            member_id: "owner".to_string(),
+            username: "owner".to_string(),
+            is_master: true,
+        });
+    }
+    let hash = team_sha256_hex(token);
+    let members = team_load_array(ctx, TEAM_MEMBERS_FILE, "members")
+        .map_err(|e| team_err(500, &e))?;
+    let now = team_now_ms();
+    for m in &members {
+        let stored = m.get("tokenHash").and_then(|v| v.as_str()).unwrap_or("");
+        if !team_ct_eq(stored, &hash) {
+            continue;
+        }
+        if m.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(team_err(401, "member disabled"));
+        }
+        let exp = m
+            .get("sessionExpiresAtMs")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if exp <= now {
+            return Err(team_err(401, "session expired"));
+        }
+        let member_id = m
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let username = m
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if touch {
+            team_touch_member(ctx, &member_id);
+        }
+        return Ok(TeamAuth {
+            member_id,
+            username,
+            is_master: false,
+        });
+    }
+    Err(team_err(401, "unauthorized"))
+}
+
+fn team_auth(
+    ctx: &Arc<Ctx>,
+    headers: &HashMap<String, String>,
+    touch: bool,
+) -> Result<TeamAuth, (u16, &'static str, String)> {
+    let token = headers
+        .get("authorization")
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    team_auth_token(ctx, token, touch)
+}
+
+fn team_require_master(
+    ctx: &Arc<Ctx>,
+    headers: &HashMap<String, String>,
+) -> Result<(), (u16, &'static str, String)> {
+    let auth = team_auth(ctx, headers, false)?;
+    if auth.is_master {
+        Ok(())
+    } else {
+        Err(team_err(403, "master token required"))
+    }
+}
+
+/// Persist lastSeenAt when stale (>60 s). Caller already validated token.
+fn team_touch_member(ctx: &Arc<Ctx>, member_id: &str) {
+    let _guard = lock_poison(&ctx.team_lock);
+    let mut members = match team_load_array(ctx, TEAM_MEMBERS_FILE, "members") {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let now = team_now_ms();
+    let mut changed = false;
+    for m in &mut members {
+        if m.get("id").and_then(|v| v.as_str()) == Some(member_id) {
+            let last = m
+                .get("lastSeenAtMs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if now - last > 60_000 {
+                m["lastSeenAtMs"] = json!(now);
+                m["lastSeenAt"] = json!(iso_format_ms(now));
+                changed = true;
+            }
+            break;
+        }
+    }
+    if changed {
+        let _ = team_save_array(ctx, TEAM_MEMBERS_FILE, "members", &members);
+    }
+}
+
+/// In-memory per-peer join limiter: 10 attempts / 60 s window (sliding).
+/// Counts successes and failures alike; no persistence by design.
+fn team_join_rate_ok(ctx: &Arc<Ctx>, peer: &str) -> bool {
+    let now = team_now_ms();
+    let cutoff = now - 60_000;
+    let mut map = lock_poison(&ctx.team_join_attempts);
+    let dq = map
+        .entry(peer.to_string())
+        .or_insert_with(std::collections::VecDeque::new);
+    while matches!(dq.front(), Some(t) if *t < cutoff) {
+        dq.pop_front();
+    }
+    if dq.len() >= TEAM_JOIN_RATE_LIMIT {
+        return false;
+    }
+    dq.push_back(now);
+    true
+}
+
+// ── invites (master only) ────────────────────────────────────────────
+
+fn team_create_invite(
+    ctx: &Arc<Ctx>,
+    body: &str,
+) -> (u16, &'static str, String) {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let label = v
+        .get("label")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if label
+        .as_ref()
+        .map(|s| s.chars().count() > 120)
+        .unwrap_or(false)
+    {
+        return team_err(400, "label too long (max 120)");
+    }
+    let ttl_hours = v
+        .get("expiresInHours")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(TEAM_INVITE_DEFAULT_TTL_MS / 3_600_000);
+    if !(1..=720).contains(&ttl_hours) {
+        return team_err(400, "expiresInHours must be 1..=720");
+    }
+    let token = match team_random_hex(32) {
+        Ok(t) => t,
+        Err(e) => return team_err(500, &e),
+    };
+    let id = match uuid4_string() {
+        Ok(s) => s,
+        Err(e) => return team_err(500, &e),
+    };
+    let now = team_now_ms();
+    let exp = now + ttl_hours * 3_600_000;
+    let invite = json!({
+        "id": id,
+        "tokenHash": team_sha256_hex(&token),
+        "label": label.clone(),
+        "createdAt": iso_format_ms(now),
+        "createdAtMs": now,
+        "expiresAt": iso_format_ms(exp),
+        "expiresAtMs": exp,
+        "usedAt": null,
+        "usedByMemberId": null
+    });
+    let _guard = lock_poison(&ctx.team_lock);
+    let mut invites = match team_load_array(ctx, TEAM_INVITES_FILE, "invites") {
+        Ok(x) => x,
+        Err(e) => return team_err(500, &e),
+    };
+    invites.push(invite);
+    if let Err(e) = team_save_array(ctx, TEAM_INVITES_FILE, "invites", &invites) {
+        return team_err(500, &e);
+    }
+    // inviteToken is shown exactly once, here; only its hash persists.
+    team_ok(
+        201,
+        json!({
+            "invite": {
+                "id": id,
+                "label": label,
+                "createdAt": iso_format_ms(now),
+                "expiresAt": iso_format_ms(exp)
+            },
+            "inviteToken": token
+        }),
+    )
+}
+
+fn team_list_invites(ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+    let invites = match team_load_array(ctx, TEAM_INVITES_FILE, "invites") {
+        Ok(x) => x,
+        Err(e) => return team_err(500, &e),
+    };
+    let redacted: Vec<Value> = invites
+        .iter()
+        .map(|iv| {
+            let mut o = iv.as_object().cloned().unwrap_or_default();
+            o.remove("tokenHash");
+            Value::Object(o)
+        })
+        .collect();
+    team_ok(200, json!({ "invites": redacted }))
+}
+
+fn team_delete_invite(ctx: &Arc<Ctx>, id: &str) -> (u16, &'static str, String) {
+    let _guard = lock_poison(&ctx.team_lock);
+    let mut invites = match team_load_array(ctx, TEAM_INVITES_FILE, "invites") {
+        Ok(x) => x,
+        Err(e) => return team_err(500, &e),
+    };
+    let before = invites.len();
+    invites.retain(|iv| iv.get("id").and_then(|v| v.as_str()) != Some(id));
+    if invites.len() == before {
+        return team_err(404, "invite not found");
+    }
+    if let Err(e) = team_save_array(ctx, TEAM_INVITES_FILE, "invites", &invites) {
+        return team_err(500, &e);
+    }
+    team_ok(200, json!({ "revoked": true, "id": id }))
+}
+
+// ── join (public, rate-limited) ──────────────────────────────────────
+// Token-only v1: no password field (see report §3 for justification).
+// Accepts `username` or `displayName` for the chosen display name.
+
+fn team_join(
+    ctx: &Arc<Ctx>,
+    headers: &HashMap<String, String>,
+    body: &str,
+) -> (u16, &'static str, String) {
+    let peer = headers
+        .get("x-photon-peer-addr")
+        .map(|s| s.as_str())
+        .unwrap_or("unknown");
+    if !team_join_rate_ok(ctx, peer) {
+        return team_err(429, "too many join attempts (max 10/min)");
+    }
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if !v.is_object() {
+        return team_err(400, "JSON object body required");
+    }
+    let invite_token = v
+        .get("inviteToken")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if invite_token.is_empty() || invite_token.len() > 512 {
+        return team_err(400, "inviteToken required");
+    }
+    let username = v
+        .get("username")
+        .or_else(|| v.get("displayName"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if username.is_empty()
+        || username.chars().count() > 64
+        || username.chars().any(|c| c.is_control())
+    {
+        return team_err(400, "username required (1..=64 chars, no control chars)");
+    }
+
+    let _guard = lock_poison(&ctx.team_lock);
+    let now = team_now_ms();
+    let mut invites = match team_load_array(ctx, TEAM_INVITES_FILE, "invites") {
+        Ok(x) => x,
+        Err(e) => return team_err(500, &e),
+    };
+    let hash = team_sha256_hex(&invite_token);
+    let mut matched: Option<usize> = None;
+    for (i, iv) in invites.iter().enumerate() {
+        let stored = iv.get("tokenHash").and_then(|x| x.as_str()).unwrap_or("");
+        if team_ct_eq(stored, &hash) {
+            matched = Some(i);
+            break;
+        }
+    }
+    let idx = match matched {
+        Some(i) => i,
+        None => return team_err(401, "invalid or expired invite"),
+    };
+    {
+        let iv = &invites[idx];
+        let used = iv.get("usedAt").map(|x| !x.is_null()).unwrap_or(false);
+        let exp = iv.get("expiresAtMs").and_then(|x| x.as_i64()).unwrap_or(0);
+        if used || exp <= now {
+            return team_err(401, "invalid or expired invite");
+        }
+    }
+    let mut members = match team_load_array(ctx, TEAM_MEMBERS_FILE, "members") {
+        Ok(x) => x,
+        Err(e) => return team_err(500, &e),
+    };
+    let uname_lower = username.to_lowercase();
+    if members.iter().any(|m| {
+        m.get("username")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_lowercase() == uname_lower)
+            .unwrap_or(false)
+    }) {
+        return team_err(409, "username taken");
+    }
+    let member_id = match uuid4_string() {
+        Ok(s) => s,
+        Err(e) => return team_err(500, &e),
+    };
+    let session_token = match team_random_hex(32) {
+        Ok(t) => t,
+        Err(e) => return team_err(500, &e),
+    };
+    let session_exp = now + TEAM_SESSION_TTL_MS;
+    // Consume the invite BEFORE persisting the member (fail-closed):
+    // a crash between the two saves burns the invite instead of letting
+    // one invite mint two seats. The loser asks the owner for a new one.
+    invites[idx]["usedAt"] = json!(iso_format_ms(now));
+    invites[idx]["usedByMemberId"] = json!(member_id.clone());
+    if let Err(e) = team_save_array(ctx, TEAM_INVITES_FILE, "invites", &invites) {
+        return team_err(500, &e);
+    }
+    members.push(json!({
+        "id": member_id.clone(),
+        "username": username.clone(),
+        "tokenHash": team_sha256_hex(&session_token),
+        "sessionExpiresAt": iso_format_ms(session_exp),
+        "sessionExpiresAtMs": session_exp,
+        "createdAt": iso_format_ms(now),
+        "createdAtMs": now,
+        "lastSeenAt": iso_format_ms(now),
+        "lastSeenAtMs": now,
+        "disabled": false
+    }));
+    if let Err(e) = team_save_array(ctx, TEAM_MEMBERS_FILE, "members", &members) {
+        return team_err(500, &e);
+    }
+    team_ok(
+        201,
+        json!({
+            "member": { "id": member_id, "username": username },
+            "sessionToken": session_token,
+            "sessionExpiresAt": iso_format_ms(session_exp)
+        }),
+    )
+}
+
+/// Master-only member revocation (addition beyond the brief: without it
+/// a lost session token can only be revoked by hand-editing the JSON).
+fn team_delete_member(ctx: &Arc<Ctx>, id: &str) -> (u16, &'static str, String) {
+    {
+        let _guard = lock_poison(&ctx.team_lock);
+        let mut members = match team_load_array(ctx, TEAM_MEMBERS_FILE, "members") {
+            Ok(x) => x,
+            Err(e) => return team_err(500, &e),
+        };
+        let before = members.len();
+        members.retain(|m| m.get("id").and_then(|v| v.as_str()) != Some(id));
+        if members.len() == before {
+            return team_err(404, "member not found");
+        }
+        if let Err(e) = team_save_array(ctx, TEAM_MEMBERS_FILE, "members", &members) {
+            return team_err(500, &e);
+        }
+    }
+    lock_poison(&ctx.team_typing).remove(id);
+    team_ok(200, json!({ "deleted": true, "id": id }))
+}
+
+// ── agents / send / heartbeat ────────────────────────────────────────
+
+fn team_list_agents(ctx: &Arc<Ctx>) -> (u16, &'static str, String) {
+    let _ = ctx;
+    let db = openbot_db_path();
+    let conn = match rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c,
+        Err(e) => return team_err(500, &format!("openbot db: {}", e)),
+    };
+    let mut stmt = match conn.prepare(
+        "SELECT agent_id, json_extract(agent_json,'$.title'), \
+         json_extract(agent_json,'$.name'), json_extract(agent_json,'$.provider'), \
+         json_extract(agent_json,'$.model'), model \
+         FROM projection_agents ORDER BY sort_order",
+    ) {
+        Ok(s) => s,
+        Err(e) => return team_err(500, &format!("openbot db: {}", e)),
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    });
+    let agents: Vec<Value> = match rows {
+        Ok(rows) => rows
+            .flatten()
+            .map(|(id, title, name, provider, model_json, model_col)| {
+                let resolved_title = title
+                    .or(name)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                json!({
+                    "id": id,
+                    "name": resolved_title.clone(),
+                    "title": resolved_title,
+                    "provider": provider,
+                    "model": model_json.or(model_col)
+                })
+            })
+            .collect(),
+        Err(e) => return team_err(500, &format!("openbot db: {}", e)),
+    };
+    team_ok(200, json!({ "agents": agents }))
+}
+
+/// alloyscript::Object -> serde_json::Value (Display is NOT JSON; the
+/// receipt from openbot_send must be converted field by field).
+fn team_obj_to_json(o: &alloyscript::Object) -> Value {
+    use alloyscript::Object as O;
+    match o {
+        O::Record(m) => Value::Object(
+            m.iter()
+                .map(|(k, v)| (k.clone(), team_obj_to_json(v)))
+                .collect(),
+        ),
+        O::Array(a) => Value::Array(a.iter().map(team_obj_to_json).collect()),
+        O::Str(s) => Value::String(s.clone()),
+        O::Int(n) => json!(*n),
+        O::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        O::Bool(b) => json!(*b),
+        _ => Value::Null,
+    }
+}
+
+fn team_send_error(e: &str) -> (u16, &'static str, String) {
+    if e.contains("agent not found") {
+        return team_err(404, "agent not found");
+    }
+    if e.contains("active turn") {
+        return team_err(
+            409,
+            "agent has an active turn; team v1 does not steer busy agents",
+        );
+    }
+    if e.contains("writes refused") {
+        return team_err(
+            409,
+            "openbot is running; writes refused by photon openbot_write_gate",
+        );
+    }
+    if e.contains("clock is behind") {
+        return team_err(409, "daemon clock behind newest stored message; refusing send");
+    }
+    if e.contains("text is required")
+        || e.contains("text too long")
+        || e.contains("invalid clientMessageId")
+        || e.contains("invalid agentId")
+    {
+        return team_err(400, e);
+    }
+    if e.contains("unsupported OpenBot schema") {
+        return team_err(500, "unsupported OpenBot schema version (daemon pinned to 73)");
+    }
+    team_err(500, &format!("send failed: {}", e))
+}
+
+/// POST /agents/{agentId}/messages — same enqueue as photon.openbot.send.
+/// Text-only v1: attachments -> 400; replyToMessageId -> 400 (the
+/// underlying openbot_send_inner hardcodes reply_to_message_id NULL and
+/// has no reply parameter; accepting-and-dropping would silently lose
+/// threading, so refuse honestly until the bridge gains the parameter).
+/// Sender attribution gap: openbot_send_inner derives senderMember from
+/// the latest user message in the thread (fallback: none), so the team
+/// member's identity is NOT stamped on the message in v1.
+fn team_send_message(
+    _ctx: &Arc<Ctx>,
+    agent_id: &str,
+    body: &str,
+) -> (u16, &'static str, String) {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if !v.is_object() {
+        return team_err(400, "JSON object body required");
+    }
+    for key in ["attachments", "attachmentDraftIds"] {
+        if let Some(a) = v.get(key).and_then(|x| x.as_array()) {
+            if !a.is_empty() {
+                return team_err(400, "attachments are not supported in team v1 (text only)");
+            }
+        }
+    }
+    if v.get("replyToMessageId")
+        .map(|x| !x.is_null())
+        .unwrap_or(false)
+    {
+        return team_err(400, "replyToMessageId is not supported in team v1");
+    }
+    let text_raw = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    let text = text_raw.trim();
+    if text.is_empty() {
+        return team_err(400, "text is required");
+    }
+    if text.chars().count() > 100_000 {
+        return team_err(400, "text too long (>100000)");
+    }
+    // Client should mint one clientMessageId per logical message
+    // (idempotent replay for 24 h inside openbot_send_inner). If absent,
+    // mint per-request: receipt stays consistent, retry-safety does not.
+    let client_id: Option<String> = match v.get("clientMessageId") {
+        None | Some(Value::Null) => match uuid4_string() {
+            Ok(s) => Some(s),
+            Err(e) => return team_err(500, &e),
+        },
+        Some(x) => match x.as_str() {
+            Some(s) if !s.is_empty() && s.len() <= 128 => Some(s.to_string()),
+            _ => return team_err(400, "invalid clientMessageId"),
+        },
+    };
+    match openbot_send(agent_id, text, client_id.as_deref()) {
+        Ok(obj) => {
+            let rv = team_obj_to_json(&obj);
+            let message_id = rv.get("messageId").cloned().unwrap_or(Value::Null);
+            let deliveries = rv.get("deliveries").cloned().unwrap_or(json!([]));
+            let first = deliveries
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or(json!({}));
+            let delivery_id = first.get("id").cloned().unwrap_or(Value::Null);
+            let position = first.get("position").cloned().unwrap_or(Value::Null);
+            let status = first
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("queued")
+                .to_string();
+            let replayed = rv
+                .get("replayed")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let mut out = json!({
+                "messageId": message_id,
+                "deliveryId": delivery_id,
+                "agentId": agent_id,
+                "position": position,
+                "status": status,
+                "deliveries": deliveries
+            });
+            if replayed {
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("replayed".to_string(), json!(true));
+                }
+            }
+            team_ok(202, out)
+        }
+        Err(e) => team_send_error(&e),
+    }
+}
+
+/// typingAgentId semantics: non-empty string sets typing state;
+/// null or absent clears it.
+fn team_heartbeat(
+    ctx: &Arc<Ctx>,
+    auth: &TeamAuth,
+    body: &str,
+) -> (u16, &'static str, String) {
+    let v: Value = serde_json::from_str(body).unwrap_or(json!({}));
+    if let Some(x) = v.get("typingAgentId") {
+        if !x.is_null()
+            && x.as_str()
+                .map(|s| s.trim().is_empty() || s.len() > 128)
+                .unwrap_or(true)
+        {
+            return team_err(400, "invalid typingAgentId");
+        }
+    }
+    let new_typing: Option<String> = v
+        .get("typingAgentId")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 128);
+    {
+        let mut map = lock_poison(&ctx.team_typing);
+        match &new_typing {
+            Some(a) => {
+                map.insert(auth.member_id.clone(), Some(a.clone()));
+            }
+            None => {
+                map.remove(&auth.member_id);
+            }
+        }
+    }
+    let now = team_now_ms();
+    team_ok(
+        200,
+        json!({
+            "ok": true,
+            "member": { "id": auth.member_id.clone(), "username": auth.username.clone() },
+            "lastSeenAt": iso_format_ms(now),
+            "typingAgentId": new_typing
+        }),
+    )
+}
+
+// ── presence + SSE ───────────────────────────────────────────────────
+
+fn team_presence_members(ctx: &Arc<Ctx>) -> Vec<Value> {
+    let now = team_now_ms();
+    let typing = lock_poison(&ctx.team_typing).clone();
+    let mut out: Vec<Value> = vec![json!({
+        "id": "owner",
+        "username": "owner",
+        "online": true,
+        "typingAgentId": typing.get("owner").cloned().flatten(),
+        "lastSeenAt": null,
+        "disabled": false
+    })];
+    if let Ok(members) = team_load_array(ctx, TEAM_MEMBERS_FILE, "members") {
+        for m in &members {
+            let id = m
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let last = m
+                .get("lastSeenAtMs")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
+            out.push(json!({
+                "id": id.clone(),
+                "username": m.get("username").and_then(|x| x.as_str()).unwrap_or(""),
+                "online": now - last <= 60_000,
+                "typingAgentId": typing.get(&id).cloned().flatten(),
+                "lastSeenAt": m.get("lastSeenAt").cloned().unwrap_or(Value::Null),
+                "disabled": m.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false)
+            }));
+        }
+    }
+    out
+}
+
+fn team_presence_line(ctx: &Arc<Ctx>) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "event": "presence",
+            "members": team_presence_members(ctx),
+            "updatedAt": iso_format_ms(team_now_ms())
+        })
+        .to_string()
+    )
+}
+
+/// Member SSE. COPY-minimal adaptation of handle_bridge_sse's openbot
+/// branch (presence + DB-seq polling only; terminal/browser sections
+/// omitted, auth is member-bearer instead of master/scoped query token).
+/// Factoring a shared emitter was rejected for v1: the bridge fn is one
+/// monolithic loop keyed on master/scoped auth and A2 owns it; a copy
+/// (~70 lines) avoids churn/risk to the openbot UI. Revisit if a third
+/// SSE consumer appears. Events (Photon-native flat shape, one JSON per
+/// `data:` line): presence (every 2 s cycle), agent.invalidated,
+/// agent.status (on DB seq advance), `: heartbeat` comments otherwise.
+fn handle_team_sse(
+    mut stream: TcpStream,
+    query: &str,
+    headers: &HashMap<String, String>,
+    ctx: &Arc<Ctx>,
+) {
+    // EventSource cannot set Authorization headers, hence ?token=
+    // fallback (same precedent as handle_sse / handle_bridge_sse).
+    let token = headers
+        .get("authorization")
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .or_else(|| query_param(query, "token"))
+        .unwrap_or_default();
+    if let Err((code, _, payload)) = team_auth_token(ctx, &token, true) {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            code,
+            http_reason(code),
+            payload.len(),
+            payload
+        );
+        return;
+    }
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: team connected\n\n"
+    );
+    let _ = stream.flush();
+    if stream.write_all(team_presence_line(ctx).as_bytes()).is_err() {
+        return;
+    }
+    let db_path = openbot_db_path();
+    let mut last_seq: i64 = -1;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // Presence every cycle: typing changes propagate within 2 s
+        // without a pub/sub fan-out (team scale: file is a few KB).
+        if stream.write_all(team_presence_line(ctx).as_bytes()).is_err() {
+            return;
+        }
+        // DB-sequence polling, copied from handle_bridge_sse (main:1153-1209).
+        if let Ok(alloyscript::Object::Array(items)) = sqlite_query(
+            &db_path,
+            "SELECT COALESCE(MAX(sequence), 0) AS seq FROM orchestration_events",
+        ) {
+            if let Some(first) = items.first() {
+                if let Some(alloyscript::Object::Int(seq)) =
+                    first.clone().into_records_get("seq")
+                {
+                    if seq != last_seq {
+                        let prev_seq = last_seq;
+                        last_seq = seq;
+                        if prev_seq >= 0 {
+                            if let Ok(alloyscript::Object::Array(items)) = sqlite_query(
+                                &db_path,
+                                &format!(
+                                    "SELECT t.agent_id AS agent_id, MAX(e.sequence) AS max_seq FROM orchestration_events e JOIN projection_threads t ON t.thread_id = e.aggregate_id WHERE e.aggregate_type = 'thread' AND e.sequence > {} GROUP BY t.agent_id",
+                                    prev_seq
+                                ),
+                            ) {
+                                for item in items {
+                                    let agent_id = item.clone().into_records_get("agent_id");
+                                    let max_seq = item.into_records_get("max_seq");
+                                    if let (Some(agent_id), Some(max_seq)) = (agent_id, max_seq) {
+                                        if let (
+                                            alloyscript::Object::Str(agent_id),
+                                            alloyscript::Object::Int(revision),
+                                        ) = (agent_id, max_seq)
+                                        {
+                                            let line = format!(
+                                                "data: {}\n\n",
+                                                json!({
+                                                    "event": "agent.invalidated",
+                                                    "agentId": agent_id,
+                                                    "revision": revision
+                                                })
+                                                .to_string()
+                                            );
+                                            if stream.write_all(line.as_bytes()).is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let line = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "event": "agent.status",
+                                "ready": true,
+                                "revision": seq
+                            })
+                            .to_string()
+                        );
+                        if stream.write_all(line.as_bytes()).is_err() {
+                            return;
+                        }
+                        let _ = stream.flush();
+                        continue;
+                    }
+                }
+            }
+        }
+        if stream.write_all(b": heartbeat\n\n").is_err() {
+            return;
+        }
+        let _ = stream.flush();
+    }
+}
+
+// ── router ───────────────────────────────────────────────────────────
+
+fn route_team(
+    method: &str,
+    path: &str,
+    _query: &str,
+    body: &str,
+    headers: &HashMap<String, String>,
+    ctx: &Arc<Ctx>,
+) -> (u16, &'static str, String) {
+    let rest = path.strip_prefix("/api/team/v1/").unwrap_or("");
+    let seg: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    match (method, seg.as_slice()) {
+        ("POST", ["invites"]) => match team_require_master(ctx, headers) {
+            Ok(()) => team_create_invite(ctx, body),
+            Err(e) => e,
+        },
+        ("GET", ["invites"]) => match team_require_master(ctx, headers) {
+            Ok(()) => team_list_invites(ctx),
+            Err(e) => e,
+        },
+        ("DELETE", ["invites", id]) => match team_require_master(ctx, headers) {
+            Ok(()) => team_delete_invite(ctx, id),
+            Err(e) => e,
+        },
+        ("POST", ["join"]) => team_join(ctx, headers, body),
+        ("DELETE", ["members", id]) => match team_require_master(ctx, headers) {
+            Ok(()) => team_delete_member(ctx, id),
+            Err(e) => e,
+        },
+        ("GET", ["agents"]) => match team_auth(ctx, headers, true) {
+            Ok(_) => team_list_agents(ctx),
+            Err(e) => e,
+        },
+        ("POST", ["agents", agent_id, "messages"]) => match team_auth(ctx, headers, true) {
+            Ok(_) => team_send_message(ctx, agent_id, body),
+            Err(e) => e,
+        },
+        ("POST", ["presence", "heartbeat"]) => match team_auth(ctx, headers, true) {
+            Ok(a) => team_heartbeat(ctx, &a, body),
+            Err(e) => e,
+        },
+        // GET ["events"] is served by handle_team_sse via the handle()
+        // intercept (A4); it never reaches route(). Everything else: 404
+        // (existing daemon style — no 405s anywhere in route()).
+        _ => team_err(404, "team route not found"),
+    }
+}
+
+/// Phase 3 (E2 spec §5): group-channel host functions. Event-sourced
+/// like Electron: channel.changed / channel.read events + receipts +
+/// projections in one tx. Shared tx helper mirrors openbot_db_write.
+
+fn channel_now() -> (i64, String) {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    (ms, iso_format_ms(ms))
+}
+
+fn channel_tx<F>(f: F) -> Result<alloyscript::Object, String>
+where
+    F: FnOnce(&rusqlite::Connection) -> Result<alloyscript::Object, String>,
+{
+    openbot_write_gate()?;
+    let conn = openbot_write_conn()?;
+    openbot_check_pin(&conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    match f(&conn) {
+        Ok(v) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn json_value_to_object(v: &Value) -> alloyscript::Object {
+    use alloyscript::Object as O;
+    match v {
+        Value::Null => O::Null,
+        Value::Bool(b) => O::Bool(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => O::Int(i),
+            None => O::Float(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => O::Str(s.clone()),
+        Value::Array(items) => O::Array(items.iter().map(json_value_to_object).collect()),
+        Value::Object(map) => O::Record(
+            map.iter()
+                .map(|(k, val)| (k.clone(), json_value_to_object(val)))
+                .collect(),
+        ),
+    }
+}
+
+fn insert_channel_event(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+    channel_id: &str,
+    event_type: &str,
+    payload_json: &str,
+    occurred_at: &str,
+) -> Result<i64, String> {
+    use rusqlite::params;
+    let event_id = uuid4_string()?;
+    conn.execute(
+        "INSERT INTO orchestration_events (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) \
+         VALUES (?1, ?2, 'channel', ?3, ?4, ?5, ?6)",
+        params![event_id, command_id, channel_id, event_type, occurred_at, payload_json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn insert_channel_receipt(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+    occurred_at: &str,
+    seq: i64,
+    result_json: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    conn.execute(
+        "INSERT INTO orchestration_command_receipts (command_id, accepted_at, first_sequence, last_sequence, result_json) \
+         VALUES (?1, ?2, ?3, ?3, ?4)",
+        params![command_id, occurred_at, seq, result_json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn channel_receipt_result(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+) -> Result<Option<String>, String> {
+    use rusqlite::params;
+    match conn.query_row(
+        "SELECT result_json FROM orchestration_command_receipts WHERE command_id = ?1",
+        params![command_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn delete_aggregate_history(
+    conn: &rusqlite::Connection,
+    aggregate_type: &str,
+    aggregate_id: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    conn.execute(
+        "DELETE FROM orchestration_command_receipts WHERE command_id IN \
+         (SELECT command_id FROM orchestration_events WHERE aggregate_type = ?1 AND aggregate_id = ?2)",
+        params![aggregate_type, aggregate_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM orchestration_events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+        params![aggregate_type, aggregate_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn load_channel_json(
+    conn: &rusqlite::Connection,
+    channel_id: &str,
+) -> Result<String, String> {
+    use rusqlite::params;
+    conn.query_row(
+        "SELECT channel_json FROM projection_channels WHERE channel_id = ?1",
+        params![channel_id],
+        |r| r.get(0),
+    )
+    .map_err(|_| format!("channel not found: {}", channel_id))
+}
+
+fn openbot_channel_save(
+    channel_json: &str,
+    operation_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    if operation_id.is_empty() || operation_id.len() > 256 {
+        return Err("channel_save: invalid operationId".to_string());
+    }
+    channel_tx(|conn| {
+        let record: Value = serde_json::from_str(channel_json)
+            .map_err(|e| format!("channel_save: bad json: {}", e))?;
+        let obj = record
+            .as_object()
+            .ok_or_else(|| "channel_save: record must be an object".to_string())?;
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| "channel_save: invalid id".to_string())?
+            .to_string();
+        let new_rev = obj
+            .get("revision")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "channel_save: revision must be an integer".to_string())?;
+        if new_rev < 1 {
+            return Err("channel_save: revision must be >= 1".to_string());
+        }
+        let cmd = format!("channels:local:{}", operation_id);
+        if channel_receipt_result(conn, &cmd)?.is_some() {
+            let cur = load_channel_json(conn, &id)?;
+            let cur_v: Value =
+                serde_json::from_str(&cur).map_err(|e| e.to_string())?;
+            return Ok(json_value_to_object(&cur_v));
+        }
+        match conn.query_row(
+            "SELECT channel_json FROM projection_channels WHERE channel_id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(cur) => {
+                let cur_v: Value =
+                    serde_json::from_str(&cur).map_err(|e| e.to_string())?;
+                let cur_rev = cur_v
+                    .get("revision")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if cur_rev != new_rev - 1 {
+                    return Err(format!(
+                        "channel_save: revision CAS mismatch (stored {}, new {})",
+                        cur_rev, new_rev
+                    ));
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                if new_rev != 1 {
+                    return Err("channel_save: create requires revision 1".to_string());
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        let (_, occurred) = channel_now();
+        let payload = json!({
+            "channel": record,
+            "messages": [],
+            "tasks": [],
+            "assignments": []
+        })
+        .to_string();
+        let seq = insert_channel_event(conn, &cmd, &id, "channel.changed", &payload, &occurred)?;
+        insert_channel_receipt(conn, &cmd, &occurred, seq, channel_json)?;
+        conn.execute(
+            "INSERT INTO projection_channels (channel_id, channel_json) VALUES (?1, ?2) \
+             ON CONFLICT(channel_id) DO UPDATE SET channel_json = excluded.channel_json",
+            params![id, channel_json],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json_value_to_object(&record))
+    })
+}
+
+fn openbot_channel_mark_read(
+    channel_id: &str,
+    through_req: i64,
+    operation_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    if channel_id.is_empty() || channel_id.len() > 128 {
+        return Err("channel_mark_read: invalid channelId".to_string());
+    }
+    if operation_id.is_empty() || operation_id.len() > 256 {
+        return Err("channel_mark_read: invalid operationId".to_string());
+    }
+    channel_tx(|conn| {
+        let cmd = format!("channel-read:local:{}", operation_id);
+        if let Some(result_json) = channel_receipt_result(conn, &cmd)? {
+            let v: Value =
+                serde_json::from_str(&result_json).map_err(|e| e.to_string())?;
+            return Ok(json_value_to_object(&v));
+        }
+        let chan_json = load_channel_json(conn, channel_id)?;
+        let stored_max: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM projection_channel_messages WHERE channel_id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+        let through = through_req.clamp(0, stored_max);
+        let existing: i64 = match conn.query_row(
+            "SELECT through_sequence FROM projection_channel_reads WHERE channel_id = ?1 AND member_id = 'local'",
+            params![channel_id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+            Err(e) => return Err(e.to_string()),
+        };
+        let chan_v: Value =
+            serde_json::from_str(&chan_json).map_err(|e| e.to_string())?;
+        if existing >= through {
+            return Ok(json_value_to_object(&chan_v));
+        }
+        let (_, occurred) = channel_now();
+        let payload = json!({"memberId": "local", "throughSequence": through}).to_string();
+        let seq = insert_channel_event(conn, &cmd, channel_id, "channel.read", &payload, &occurred)?;
+        conn.execute(
+            "INSERT INTO projection_channel_reads (channel_id, member_id, through_sequence) VALUES (?1, 'local', ?2) \
+             ON CONFLICT(channel_id, member_id) DO UPDATE SET through_sequence = excluded.through_sequence",
+            params![channel_id, through],
+        )
+        .map_err(|e| e.to_string())?;
+        insert_channel_receipt(conn, &cmd, &occurred, seq, &chan_json)?;
+        Ok(json_value_to_object(&chan_v))
+    })
+}
+
+fn openbot_channel_delete_message(
+    channel_id: &str,
+    message_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    channel_tx(|conn| {
+        let (sequence, message_json): (i64, String) = match conn.query_row(
+            "SELECT sequence, message_json FROM projection_channel_messages WHERE channel_id = ?1 AND message_id = ?2",
+            params![channel_id, message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(format!("channel message not found: {}", message_id))
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let stored: Value =
+            serde_json::from_str(&message_json).map_err(|e| e.to_string())?;
+        if stored.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(format!("channel message not found: {}", message_id));
+        }
+        let sub = stored.get("message").cloned().unwrap_or(Value::Null);
+        if sub.get("status").and_then(|v| v.as_str()) == Some("streaming") {
+            return Err("busy: message is streaming".to_string());
+        }
+        let task_id_of = stored
+            .get("taskId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let open_tasks: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM projection_channel_tasks WHERE channel_id = ?1 \
+             AND json_extract(task_json,'$.state') IN ('queued','running','waiting','paused') \
+             AND (json_extract(task_json,'$.requestMessageId') = ?2 \
+                  OR (?3 <> '' AND json_extract(task_json,'$.id') = ?3) \
+                  OR EXISTS (SELECT 1 FROM json_each(json_extract(task_json,'$.sourceMessageIds')) WHERE value = ?2))",
+            params![channel_id, message_id, task_id_of],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+        if open_tasks > 0 {
+            return Err("busy: open channel task references message".to_string());
+        }
+        // Tombstone: Electron deletedChannelMessage shape.
+        let mut tombstone = stored.clone();
+        if let Some(tobj) = tombstone.as_object_mut() {
+            tobj.insert("deleted".into(), Value::Bool(true));
+            let msg = json!({
+                "id": sub.get("id").cloned().unwrap_or(Value::String(message_id.to_string())),
+                "author": sub.get("author").cloned().unwrap_or(Value::Null),
+                "text": "",
+                "createdAt": sub.get("createdAt").cloned().unwrap_or(Value::Null),
+                "status": "completed",
+            });
+            tobj.insert("message".into(), msg);
+        }
+        // Updated channel revision+1.
+        let chan_json = load_channel_json(conn, channel_id)?;
+        let mut chan_v: Value =
+            serde_json::from_str(&chan_json).map_err(|e| e.to_string())?;
+        let new_rev = chan_v
+            .get("revision")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            + 1;
+        if let Some(cobj) = chan_v.as_object_mut() {
+            cobj.insert("revision".into(), Value::Number(new_rev.into()));
+        }
+        let updated_json = chan_v.to_string();
+        let (_, occurred) = channel_now();
+        let cmd = format!(
+            "channels:message-deleted:{}:{}:{}",
+            channel_id,
+            message_id,
+            uuid4_string()?
+        );
+        let payload = json!({
+            "channel": chan_v,
+            "messages": [tombstone.clone()],
+            "tasks": [],
+            "assignments": []
+        })
+        .to_string();
+        let seq = insert_channel_event(conn, &cmd, channel_id, "channel.changed", &payload, &occurred)?;
+        insert_channel_receipt(conn, &cmd, &occurred, seq, &updated_json)?;
+        conn.execute(
+            "INSERT INTO projection_channels (channel_id, channel_json) VALUES (?1, ?2) \
+             ON CONFLICT(channel_id) DO UPDATE SET channel_json = excluded.channel_json",
+            params![channel_id, updated_json],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO projection_channel_messages (channel_id, message_id, sequence, message_json) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(channel_id, message_id) DO UPDATE SET message_json = excluded.message_json",
+            params![channel_id, message_id, sequence, tombstone.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        // Scrub prior channel.changed payloads: seeded text must not survive.
+        let mut stmt = conn
+            .prepare(
+                "SELECT sequence, payload_json FROM orchestration_events \
+                 WHERE aggregate_type = 'channel' AND aggregate_id = ?1 AND sequence < ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map(params![channel_id, seq], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        for (ev_seq, ev_payload) in rows {
+            let mut p: Value = match serde_json::from_str(&ev_payload) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let mut changed = false;
+            if let Some(msgs) = p
+                .get_mut("channel")
+                .and_then(|c| c.get_mut("messages"))
+                .and_then(|m| m.as_array_mut())
+            {
+                for entry in msgs.iter_mut() {
+                    if entry.get("id").and_then(|v| v.as_str()) == Some(message_id) {
+                        let entry_seq = entry.get("sequence").cloned();
+                        *entry = tombstone.clone();
+                        if let (Some(es), Some(to)) = (entry_seq, entry.as_object_mut()) {
+                            to.insert("sequence".into(), es);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                conn.execute(
+                    "UPDATE orchestration_events SET payload_json = ?1 WHERE sequence = ?2",
+                    params![p.to_string(), ev_seq],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(alloyscript::Object::Null)
+    })
+}
+
+fn openbot_channel_delete(channel_id: &str) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    if channel_id.is_empty() || channel_id.len() > 128 {
+        return Err("channel_delete: invalid channelId".to_string());
+    }
+    channel_tx(|conn| {
+        let _ = load_channel_json(conn, channel_id)?;
+        let collect_ids = |sql: &str, bind: &str| -> Result<Vec<String>, String> {
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![bind], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            Ok(rows)
+        };
+        let thread_ids = collect_ids(
+            "SELECT thread_id FROM projection_channel_contexts WHERE channel_id = ?1",
+            channel_id,
+        )?;
+        let memory_ids = collect_ids(
+            "SELECT memory_id FROM projection_channel_memories WHERE channel_id = ?1",
+            channel_id,
+        )?;
+        let mut routine_ids = collect_ids(
+            "SELECT routine_id FROM projection_channel_routines WHERE channel_id = ?1",
+            channel_id,
+        )?;
+        for rid in collect_ids(
+            "SELECT DISTINCT aggregate_id FROM orchestration_events \
+             WHERE aggregate_type = 'channel-routine' AND json_extract(payload_json,'$.ownerId') = ?1",
+            channel_id,
+        )? {
+            if !routine_ids.contains(&rid) {
+                routine_ids.push(rid);
+            }
+        }
+        let run_ids = collect_ids(
+            "SELECT run_id FROM projection_channel_routine_runs WHERE channel_id = ?1",
+            channel_id,
+        )?;
+        let delete_in = |table: &str, column: &str, ids: &[String]| -> Result<(), String> {
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let marks = vec!["?"; ids.len()].join(",");
+            let sql = format!("DELETE FROM {} WHERE {} IN ({})", table, column, marks);
+            let bound: Vec<rusqlite::types::Value> =
+                ids.iter().map(|s| rusqlite::types::Value::Text(s.clone())).collect();
+            conn.execute(&sql, rusqlite::params_from_iter(bound))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        delete_in("projection_channel_routine_webhooks", "routine_id", &routine_ids)?;
+        for mid in &memory_ids {
+            delete_aggregate_history(conn, "channel-memory", mid)?;
+        }
+        for rid in &routine_ids {
+            delete_aggregate_history(conn, "channel-routine", rid)?;
+        }
+        for run in &run_ids {
+            delete_aggregate_history(conn, "channel-routine-run", run)?;
+        }
+        delete_in(
+            "projection_channel_routine_triggers",
+            "routine_id",
+            &routine_ids,
+        )?;
+        for table in [
+            "projection_channel_contexts",
+            "projection_channel_summaries",
+            "projection_channel_reads",
+            "projection_channel_assignments",
+            "projection_channel_tasks",
+            "projection_channel_messages",
+            "projection_channel_routine_runs",
+            "projection_channel_routines",
+            "projection_channel_memories",
+        ] {
+            conn.execute(
+                &format!("DELETE FROM {} WHERE channel_id = ?1", table),
+                params![channel_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "DELETE FROM projection_channels WHERE channel_id = ?1",
+            params![channel_id],
+        )
+        .map_err(|e| e.to_string())?;
+        delete_aggregate_history(conn, "channel", channel_id)?;
+        for tid in &thread_ids {
+            delete_aggregate_history(conn, "thread", tid)?;
+            conn.execute(
+                "DELETE FROM projection_attachments WHERE owner_kind = 'thread-message' AND owner_id >= ?1 AND owner_id < ?2",
+                params![format!("{}:", tid), format!("{};", tid)],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM projection_threads WHERE thread_id = ?1",
+                params![tid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(alloyscript::Object::Null)
+    })
+}
+
+fn openbot_send_to_task(
+    agent_id_in: &str,
+    task_id_in: &str,
+    text_in: &str,
+    client_message_id: Option<&str>,
+) -> Result<alloyscript::Object, String> {
+    let db_path = openbot_db_path();
+    openbot_write_gate()?;
+    let agent_id = agent_id_in.trim().to_string();
+    let task_id = task_id_in.trim().to_string();
+    let text = text_in.trim().to_string();
+    if agent_id.is_empty() || agent_id.len() > 128 {
+        return Err("openbot.send_to_task: invalid agentId".to_string());
+    }
+    if task_id.is_empty() || task_id.len() > 128 {
+        return Err("openbot.send_to_task: invalid taskId".to_string());
+    }
+    if text.is_empty() {
+        return Err("openbot.send_to_task: text is required (empty after trim)".to_string());
+    }
+    if text.chars().count() > 100_000 {
+        return Err("openbot.send_to_task: text too long (>100000)".to_string());
+    }
+    if let Some(cid) = client_message_id {
+        if cid.is_empty() || cid.len() > 128 {
+            return Err("openbot.send_to_task: invalid clientMessageId".to_string());
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let created_at = iso_format_ms(now_ms);
+    let cutoff = iso_format_ms(now_ms - 86_400_000);
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+    let thread_id: String = conn
+        .query_row(
+            "SELECT thread_id FROM projection_agent_threads \
+             WHERE agent_id = ?1 AND COALESCE(legacy_task_id, thread_id) = ?2 AND archived_at IS NULL",
+            rusqlite::params![agent_id, task_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| format!("openbot.send_to_task: task not found: {}", task_id))?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = openbot_send_inner(
+        &conn,
+        &agent_id,
+        &text,
+        client_message_id,
+        &created_at,
+        &cutoff,
+        now_ms,
+        Some((&task_id, &thread_id)),
+    );
+    match result {
+        Ok(v) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(v)
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -7111,6 +10858,554 @@ fn openbot_write_instructions(
         return Err(format!("write {}: {}", file.display(), e));
     }
     Ok(instructions_record(true, text))
+}
+
+/// Phase3-F2: explicit config allowlist for instance backup exports.
+/// Top-level files in the OpenBot config dir only. Every name here was
+/// checked to hold plain preferences (appearance, setup choice, window
+/// state, …) — no credentials, tokens, cookies, or host identities.
+/// Anything not listed is excluded by construction, including:
+/// openbot-central-auth-v1.bin, openbot-remote-sessions-v1.bin,
+/// openbot-watch-relay-key-v1.json, agent-certificates.pem, Cookies,
+/// "Local State", Preferences, openbot-team-server-v2.json,
+/// openbot-remote-servers-v1.json, openbot-mcp-access-v1.json.
+const TRANSFER_CONFIG_ALLOWLIST: &[&str] = &[
+    "openbot-setup-v2.json",
+    "openbot-appearance-preference-v1.json",
+    "openbot-dynamic-island-preference-v1.json",
+    "openbot-logo-color-preference-v1.json",
+    "openbot-main-window-state-v1.json",
+    "openbot-app-behavior-preference-v1.json",
+    "openbot-approval-automation-v3.json",
+    "memory-review-cursors.json",
+];
+
+/// Secret-bearing config names deliberately excluded from backups
+/// (recorded in the zip manifest for auditability; see allowlist doc).
+const TRANSFER_CONFIG_EXCLUDED: &[&str] = &[
+    "openbot-central-auth-v1.bin",
+    "openbot-remote-sessions-v1.bin",
+    "openbot-watch-relay-key-v1.json",
+    "agent-certificates.pem",
+    "Cookies",
+    "Local State",
+    "Preferences",
+    "openbot-team-server-v2.json",
+    "openbot-remote-servers-v1.json",
+    "openbot-mcp-access-v1.json",
+];
+
+/// Electron INSTANCE_TRANSFER_LIMITS (preload ipc-instance-transfer):
+/// archiveBytes = 2 GiB - 1, files = 50_000.
+const TRANSFER_MAX_FILES: usize = 50_000;
+const TRANSFER_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024 - 1;
+
+struct TransferEntry {
+    arc_name: String,
+    src: PathBuf,
+}
+
+struct TransferCentral {
+    arc_name: String,
+    crc: u32,
+    size: u32,
+    offset: u32,
+}
+
+fn transfer_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *slot = c;
+    }
+    table
+}
+
+fn transfer_crc_update(table: &[u32; 256], mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = table[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn transfer_file_crc(path: &std::path::Path, table: &[u32; 256]) -> Result<u32, String> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        crc = transfer_crc_update(table, crc, &buf[..n]);
+    }
+    Ok(crc ^ 0xFFFF_FFFF)
+}
+
+fn transfer_validate_arc_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 65_535 {
+        return Err(format!("invalid archive entry name length: {}", name));
+    }
+    if name.starts_with('/') || name.contains('\\') {
+        return Err(format!("invalid archive entry name: {}", name));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("archive entry name contains control characters".to_string());
+    }
+    if name.split('/').any(|seg| seg.is_empty() || seg == "..") {
+        return Err(format!("unsafe archive entry name: {}", name));
+    }
+    Ok(())
+}
+
+/// Minimal deterministic ZIP writer (STORED method 0, no compression,
+/// no data descriptors): two passes per file (CRC pass, then copy
+/// pass) so local headers carry final CRC/sizes. DOS date is pinned
+/// to 1980-01-01 (date field 33, time 0) like Electron's copyTail.
+/// On error the partial file at `out` is left for the caller to
+/// remove (callers write to a ".part" path and rename on success).
+fn transfer_write_stored_zip(
+    out: &std::path::Path,
+    entries: &[TransferEntry],
+) -> Result<(), String> {
+    if entries.len() > u16::MAX as usize {
+        return Err("too many entries for zip".to_string());
+    }
+    let table = transfer_crc_table();
+    let file = std::fs::File::create(out)
+        .map_err(|e| format!("create {}: {}", out.display(), e))?;
+    let mut w = std::io::BufWriter::new(file);
+    let mut offset: u64 = 0;
+    let mut centrals: Vec<TransferCentral> = Vec::with_capacity(entries.len());
+    let mut buf = [0u8; 65_536];
+    for entry in entries {
+        transfer_validate_arc_name(&entry.arc_name)?;
+        let meta = std::fs::metadata(&entry.src)
+            .map_err(|e| format!("stat {}: {}", entry.src.display(), e))?;
+        if !meta.is_file() {
+            return Err(format!("not a regular file: {}", entry.src.display()));
+        }
+        let size = u32::try_from(meta.len())
+            .map_err(|_| format!("file too large for zip: {}", entry.src.display()))?;
+        let local_offset = u32::try_from(offset)
+            .map_err(|_| "archive too large for zip offsets".to_string())?;
+        let crc = transfer_file_crc(&entry.src, &table)?;
+        let name = entry.arc_name.as_bytes();
+        let mut h: Vec<u8> = Vec::with_capacity(30 + name.len());
+        h.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // local header sig
+        h.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        h.extend_from_slice(&0x0800u16.to_le_bytes()); // flag: UTF-8 names
+        h.extend_from_slice(&0u16.to_le_bytes()); // method: STORED
+        h.extend_from_slice(&0u16.to_le_bytes()); // time
+        h.extend_from_slice(&33u16.to_le_bytes()); // date: 1980-01-01
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&size.to_le_bytes());
+        h.extend_from_slice(&size.to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        h.extend_from_slice(name);
+        w.write_all(&h)
+            .map_err(|e| format!("write {}: {}", out.display(), e))?;
+        offset += h.len() as u64;
+        let mut src = std::fs::File::open(&entry.src)
+            .map_err(|e| format!("read {}: {}", entry.src.display(), e))?;
+        let mut copied: u64 = 0;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {}", entry.src.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n])
+                .map_err(|e| format!("write {}: {}", out.display(), e))?;
+            copied += n as u64;
+            offset += n as u64;
+        }
+        if copied != u64::from(size) {
+            return Err(format!(
+                "file changed during export: {}",
+                entry.src.display()
+            ));
+        }
+        centrals.push(TransferCentral {
+            arc_name: entry.arc_name.clone(),
+            crc,
+            size,
+            offset: local_offset,
+        });
+    }
+    let cd_start = u32::try_from(offset)
+        .map_err(|_| "archive too large for zip offsets".to_string())?;
+    for c in &centrals {
+        let name = c.arc_name.as_bytes();
+        let mut h: Vec<u8> = Vec::with_capacity(46 + name.len());
+        h.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // central sig
+        h.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        h.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        h.extend_from_slice(&0x0800u16.to_le_bytes()); // flag: UTF-8 names
+        h.extend_from_slice(&0u16.to_le_bytes()); // method: STORED
+        h.extend_from_slice(&0u16.to_le_bytes()); // time
+        h.extend_from_slice(&33u16.to_le_bytes()); // date: 1980-01-01
+        h.extend_from_slice(&c.crc.to_le_bytes());
+        h.extend_from_slice(&c.size.to_le_bytes());
+        h.extend_from_slice(&c.size.to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        h.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        h.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        h.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        h.extend_from_slice(&(0o100644u32 << 16).to_le_bytes()); // external attrs
+        h.extend_from_slice(&c.offset.to_le_bytes());
+        h.extend_from_slice(name);
+        w.write_all(&h)
+            .map_err(|e| format!("write {}: {}", out.display(), e))?;
+        offset += h.len() as u64;
+    }
+    let cd_size = u32::try_from(offset - u64::from(cd_start))
+        .map_err(|_| "archive too large for zip offsets".to_string())?;
+    let count = centrals.len() as u16;
+    let mut eocd: Vec<u8> = Vec::with_capacity(22);
+    eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // EOCD sig
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // CD start disk
+    eocd.extend_from_slice(&count.to_le_bytes()); // entries this disk
+    eocd.extend_from_slice(&count.to_le_bytes()); // entries total
+    eocd.extend_from_slice(&cd_size.to_le_bytes());
+    eocd.extend_from_slice(&cd_start.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    w.write_all(&eocd)
+        .map_err(|e| format!("write {}: {}", out.display(), e))?;
+    w.flush()
+        .map_err(|e| format!("write {}: {}", out.display(), e))?;
+    Ok(())
+}
+
+fn transfer_valid_agent_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn transfer_req_bool(req: &Value, key: &str) -> Result<bool, String> {
+    match req.as_object().and_then(|o| o.get(key)) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("instance export {} must be a boolean", key)),
+    }
+}
+
+/// Phase3-F2: photon.openbot.instance_export(requestJson) ->
+/// {saved: true, fileName, warnings[]} | Err(String).
+/// requestJson keys (built by main.as from the Electron payload):
+/// agentIds (non-empty, unique, <=500, each must exist in
+/// projection_agents), includeFiles, includeSettings (booleans;
+/// absent = false), includeHistory, includeChannelMessages,
+/// includeServerPreferences (accepted for shape compatibility;
+/// honored only as warnings — see F2-report.md).
+fn openbot_instance_export(req_json: &str) -> Result<alloyscript::Object, String> {
+    openbot_write_gate()?;
+    let req: Value = serde_json::from_str(req_json)
+        .map_err(|e| format!("instance export request: {}", e))?;
+    if req.as_object().is_none() {
+        return Err("instance export request must be an object".to_string());
+    }
+    let ids_value = req
+        .as_object()
+        .and_then(|o| o.get("agentIds"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "instance export requires agentIds array".to_string())?;
+    if ids_value.is_empty() || ids_value.len() > 500 {
+        return Err("instance export requires between 1 and 500 agentIds".to_string());
+    }
+    let mut agent_ids: Vec<String> = Vec::with_capacity(ids_value.len());
+    for v in ids_value {
+        let id = v
+            .as_str()
+            .ok_or_else(|| "instance export agentIds must be strings".to_string())?;
+        if !transfer_valid_agent_id(id) {
+            return Err(format!("instance export invalid agentId: {}", id));
+        }
+        if agent_ids.iter().any(|x| x == id) {
+            return Err(format!("instance export duplicate agentId: {}", id));
+        }
+        agent_ids.push(id.to_string());
+    }
+    let include_files = transfer_req_bool(&req, "includeFiles")?;
+    let include_settings = transfer_req_bool(&req, "includeSettings")?;
+    let include_history = transfer_req_bool(&req, "includeHistory")?;
+    let include_channel_messages = transfer_req_bool(&req, "includeChannelMessages")?;
+    let include_server_preferences = transfer_req_bool(&req, "includeServerPreferences")?;
+
+    let db_path = openbot_db_path();
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    let _ = conn.pragma_update(None, "busy_timeout", 5000);
+    for aid in &agent_ids {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_agents WHERE agent_id = ?1",
+                rusqlite::params![aid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("agent lookup {}: {}", aid, e))?;
+        if n == 0 {
+            return Err(format!("instance export unknown agent: {}", aid));
+        }
+    }
+    let total_agents: i64 = conn
+        .query_row("SELECT COUNT(*) FROM projection_agents", [], |r| r.get(0))
+        .unwrap_or(0);
+    let exported_at: String = conn
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_default();
+    let schema_version: Value = match conn.query_row(
+        "SELECT MAX(version) FROM schema_migrations",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    ) {
+        Ok(Some(v)) => serde_json::json!(v),
+        _ => Value::Null,
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp_db = std::env::temp_dir().join(format!("photon-transfer-{}-{}.db", pid, now_ms));
+    let _ = std::fs::remove_file(&tmp_db);
+    // VACUUM INTO requires a non-existent target (verified); a
+    // READ_ONLY source connection is accepted by SQLite for this.
+    let vacuum_sql = format!(
+        "VACUUM INTO '{}'",
+        tmp_db.to_string_lossy().replace('\'', "''")
+    );
+    conn.execute_batch(&vacuum_sql)
+        .map_err(|e| format!("db snapshot (VACUUM INTO): {}", e))?;
+
+    let build_result: Result<(String, Vec<String>), String> = (|| {
+        let home = openbot_home_dir();
+        let exports_dir = std::path::Path::new(&home).join("exports");
+        std::fs::create_dir_all(&exports_dir)
+            .map_err(|e| format!("create {}: {}", exports_dir.display(), e))?;
+        let home_canon = std::fs::canonicalize(&home)
+            .map_err(|e| format!("openbot home {}: {}", home, e))?;
+        let exports_canon = std::fs::canonicalize(&exports_dir)
+            .map_err(|e| format!("exports dir {}: {}", exports_dir.display(), e))?;
+        if !exports_canon.starts_with(&home_canon) {
+            return Err("exports dir escapes OpenBot home".to_string());
+        }
+        let out_name = format!("openbot-transfer-{}-{}.zip", now_ms, pid);
+        let out_path = exports_dir.join(&out_name);
+        let part_path = exports_dir.join(format!("{}.part", out_name));
+
+        let mut entries: Vec<TransferEntry> = Vec::new();
+        entries.push(TransferEntry {
+            arc_name: "openbot.db".to_string(),
+            src: tmp_db.clone(),
+        });
+        if include_settings {
+            let cfg = openbot_config_dir();
+            for name in TRANSFER_CONFIG_ALLOWLIST {
+                let p = std::path::Path::new(&cfg).join(name);
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if meta.file_type().is_file() {
+                        entries.push(TransferEntry {
+                            arc_name: format!("config/{}", name),
+                            src: p,
+                        });
+                    }
+                }
+            }
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        let mut saw_subdirs = false;
+        if include_files {
+            for aid in &agent_ids {
+                let ws = match openbot_workspace_for_agent(&conn, aid) {
+                    Ok(w) => w,
+                    Err(_) => {
+                        warnings.push(format!(
+                            "workspace skipped for agent {} (unavailable)",
+                            aid
+                        ));
+                        continue;
+                    }
+                };
+                let rd = match std::fs::read_dir(&ws) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        warnings.push(format!(
+                            "workspace skipped for agent {} (unavailable)",
+                            aid
+                        ));
+                        continue;
+                    }
+                };
+                let mut top: Vec<(String, PathBuf)> = Vec::new();
+                for entry in rd.flatten() {
+                    let ft = match entry.file_type() {
+                        Ok(ft) => ft,
+                        Err(_) => continue,
+                    };
+                    if ft.is_dir() {
+                        saw_subdirs = true;
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        continue; // symlinks and special files are skipped
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.is_empty() || name.contains('/') || name.len() > 255 {
+                        continue;
+                    }
+                    top.push((name, entry.path()));
+                }
+                top.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, path) in top {
+                    entries.push(TransferEntry {
+                        arc_name: format!("agents/{}/workspace/{}", aid, name),
+                        src: path,
+                    });
+                }
+            }
+        }
+
+        // Renderer-facing warnings (decodeInstanceExportResult caps:
+        // <=200 entries, each <=500 chars). The first two are always
+        // present and are load-bearing honesty for v1.
+        let mut out_warnings: Vec<String> = vec![
+            "Photon backup export, not an OpenBot transfer file: Electron import will reject this zip and Photon restore is not yet available.".to_string(),
+            "Contains a full database snapshot - keep this file private.".to_string(),
+        ];
+        if total_agents != agent_ids.len() as i64 {
+            out_warnings.push(
+                "Database snapshot includes ALL agents on this instance, not only the selected agents."
+                    .to_string(),
+            );
+        }
+        if include_history {
+            out_warnings.push(
+                "includeHistory ignored in backup v1 (the full database snapshot is included instead)."
+                    .to_string(),
+            );
+        }
+        if include_channel_messages {
+            out_warnings.push(
+                "includeChannelMessages ignored in backup v1 (no channel export is included)."
+                    .to_string(),
+            );
+        }
+        if include_server_preferences {
+            out_warnings.push(
+                "includeServerPreferences ignored in backup v1 (server identity/preferences are not exported)."
+                    .to_string(),
+            );
+        }
+        if include_files && saw_subdirs {
+            out_warnings.push(
+                "Only top-level workspace files were included; subdirectories and skills were not exported."
+                    .to_string(),
+            );
+        }
+        out_warnings.extend(warnings);
+
+        let mut total_bytes: u64 = 0;
+        for e in &entries {
+            let meta = std::fs::metadata(&e.src)
+                .map_err(|err| format!("stat {}: {}", e.src.display(), err))?;
+            total_bytes = total_bytes
+                .checked_add(meta.len())
+                .ok_or_else(|| "export too large".to_string())?;
+        }
+        if entries.len() + 1 > TRANSFER_MAX_FILES || total_bytes > TRANSFER_MAX_BYTES {
+            return Err("export exceeds transfer limits (files/bytes)".to_string());
+        }
+
+        let manifest_entries: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let sz = std::fs::metadata(&e.src).map(|m| m.len()).unwrap_or(0);
+                serde_json::json!({"name": e.arc_name, "size": sz})
+            })
+            .collect();
+        let manifest = serde_json::json!({
+            "format": "photon-instance-backup",
+            "version": 1,
+            "exportedAt": exported_at,
+            "schemaVersion": schema_version,
+            "agentIds": agent_ids,
+            "includeFiles": include_files,
+            "includeSettings": include_settings,
+            "ignoredFlags": {
+                "includeHistory": include_history,
+                "includeChannelMessages": include_channel_messages,
+                "includeServerPreferences": include_server_preferences
+            },
+            "entries": manifest_entries,
+            "excludedConfigFiles": TRANSFER_CONFIG_EXCLUDED,
+            "notes": out_warnings,
+        });
+        let manifest_tmp =
+            std::env::temp_dir().join(format!("photon-transfer-manifest-{}-{}.json", pid, now_ms));
+        let _ = std::fs::remove_file(&manifest_tmp);
+        std::fs::write(
+            &manifest_tmp,
+            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        )
+        .map_err(|e| format!("write manifest temp: {}", e))?;
+        entries.push(TransferEntry {
+            arc_name: "photon-transfer-manifest.json".to_string(),
+            src: manifest_tmp.clone(),
+        });
+
+        let zip_result = transfer_write_stored_zip(&part_path, &entries);
+        let _ = std::fs::remove_file(&manifest_tmp);
+        if let Err(e) = zip_result {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&part_path, &out_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("finalize export {}: {}", out_path.display(), e));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &out_path,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+        Ok((out_name, out_warnings))
+    })();
+    let _ = std::fs::remove_file(&tmp_db);
+    let (file_name, warnings) = build_result?;
+    let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
+    rec.insert("saved".into(), alloyscript::Object::Bool(true));
+    rec.insert("fileName".into(), alloyscript::Object::Str(file_name));
+    rec.insert(
+        "warnings".into(),
+        alloyscript::Object::Array(
+            warnings.into_iter().map(alloyscript::Object::Str).collect(),
+        ),
+    );
+    Ok(alloyscript::Object::Record(rec))
 }
 
 fn max_working() -> usize {
