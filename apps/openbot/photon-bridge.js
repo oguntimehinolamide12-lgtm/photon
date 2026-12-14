@@ -151,47 +151,182 @@
     }
   }
 
+  function scopedArgs(args) {
+    var raw = (args && args[0]) || {};
+    var payload = raw && raw.payload && typeof raw.payload === "object" ? raw.payload : raw || {};
+    var serverId = typeof raw.serverId === "string" && raw.serverId ? raw.serverId : "local";
+    return { raw: raw, payload: payload, serverId: serverId };
+  }
+  function isRevision(v) {
+    return typeof v === "number" && isFinite(v) && Math.floor(v) === v && v >= 0;
+  }
+  function isValidAgentId(v) {
+    // preload isIdentifier$1: bounded string, length 1..128.
+    return typeof v === "string" && v.length > 0 && v.length <= 128;
+  }
+
   function afterInvoke(channel, args, value) {
     // Send visibility: the write landed in the DB; nudge the
     // conversation store to invalidate + refetch instead of
     // showing stale state until reload.
-    if (channel === "agent:send-message" && value && value.threadSequence) {
-      var payload = (args[0] && args[0].payload) || {};
-      dispatchLocal("agent:event", {
-        serverId: "local",
-        event: {
-          type: "conversation-invalidated",
-          agentId: payload.agentId || "",
-          revision: value.threadSequence,
-        },
-      });
-      // Fetch the freshest page and push it as a conversation-page
-      // event — the renderer's designed apply path for new messages.
-      invoke("agent:read-conversation-page", {
-        serverId: "local",
-        payload: { agentId: payload.agentId || "", limit: 50 },
-      }).then(function (page) {
-        window.__photonTrace.push("page-fetch:" + (page ? page.messages.length : "null-page"));
-        if (page && Array.isArray(page.messages)) {
-          dispatchLocal("agent:event", {
-            serverId: "local",
-            event: { type: "conversation-page", page: page },
-          });
-        }
-        // Self-healing visibility fallback: if the renderer has not
-        // painted the new message shortly after, reload the page so
-        // the conversation refetches from the DB (photo-finish v1
-        // until the synthetic page-apply path is fully understood).
-        var sentText = payload.text || "";
-        setTimeout(function () {
-          if (sentText && document.body && !document.body.innerText.includes(sentText.indexOf("\n") >= 0 ? sentText.split("\n")[0].slice(0, 40) : sentText.slice(0, 40))) {
+    //
+    // Do NOT gate on value.threadSequence: a fresh send returns
+    // {messageId, deliveries, threadMessageId, mailboxSequence,
+    // threadSequence, replayed:false} (daemon openbot_send_inner),
+    // but an idempotent replay (retry with the same
+    // clientMessageId) returns only {messageId, deliveries,
+    // replayed:true} — no threadSequence. The old truthiness gate
+    // silently skipped the whole synth (incl. the reload fallback)
+    // on every replayed send. afterInvoke only runs on success
+    // (invoke throws on parsed.error before calling us), so fire
+    // on any successful send with a usable agentId; the revision
+    // is taken from threadSequence when present, else from the
+    // refetched page.
+    if (channel === "agent:send-message") {
+      var scoped = scopedArgs(args);
+      var payload = scoped.payload;
+      var agentId = isValidAgentId(payload.agentId) ? payload.agentId : "";
+      var sentText = typeof payload.text === "string" ? payload.text : "";
+      // Reload fallback is scheduled independently of the page
+      // fetch: previously it lived inside the fetch .then(), so
+      // any fetch failure (or a throw on page.messages) disabled
+      // the only self-heal. It re-checks after a successful page
+      // dispatch too, giving the renderer time to paint.
+      var fallbackTimer = null;
+      var scheduleVisibilityCheck = function (delay) {
+        if (fallbackTimer) clearTimeout(fallbackTimer);
+        fallbackTimer = setTimeout(function () {
+          var firstLine = "";
+          var lines = sentText.split("\n");
+          for (var i = 0; i < lines.length; i++) {
+            if (lines[i].trim()) { firstLine = lines[i].trim(); break; }
+          }
+          var needle = firstLine.slice(0, 40);
+          if (needle && document.body && document.body.innerText.indexOf(needle) < 0) {
             window.__photonTrace.push("send-visibility-reload");
             window.location.reload();
           }
-        }, 1800);
+        }, delay);
+      };
+      scheduleVisibilityCheck(1800);
+      if (!agentId) return;
+      var invalidatedSent = false;
+      var sendInvalidated = function (revision) {
+        if (invalidatedSent || !isRevision(revision)) return;
+        invalidatedSent = true;
+        dispatchLocal("agent:event", {
+          serverId: scoped.serverId,
+          event: {
+            type: "conversation-invalidated",
+            agentId: agentId,
+            revision: revision,
+          },
+        });
+      };
+      // Fresh sends carry threadSequence (preload guard:
+      // isIdentifier(agentId) + integer revision >= 0). Replay
+      // sends don't; their invalidated event is sent below with
+      // the page revision instead.
+      sendInvalidated(value && value.threadSequence);
+      // Fetch the freshest page and push it as a conversation-page
+      // event — the renderer's designed apply path for new
+      // messages. Note conversation-invalidated alone does NOT
+      // paint in the renderer (it only refreshes read state);
+      // the page event (applyConversationPage) is load-bearing.
+      invoke("agent:read-conversation-page", {
+        serverId: scoped.serverId,
+        payload: { agentId: agentId, limit: 50 },
+      }).then(function (page) {
+        var count = page && Array.isArray(page.messages) ? page.messages.length : -1;
+        window.__photonTrace.push("page-fetch:" + count);
+        var dispatched = false;
+        // Normalize to the decodeScopedAgentEvent guard shape
+        // (isAgentEvent "conversation-page": isConversationSnapshot
+        // + references/pageInfo checks) instead of trusting the
+        // daemon page verbatim. Fields the daemon omits or types
+        // loosely (threadId/activeTurnId undefined, references
+        // missing, olderCursor undefined) would otherwise make
+        // the preload decoder throw and drop the whole page.
+        if (page && Array.isArray(page.messages) && isValidAgentId(page.agentId) && isRevision(page.revision)) {
+          var readState = page.readState;
+          var readStateOk = readState && typeof readState === "object" &&
+            isRevision(readState.unreadCount) &&
+            (readState.firstUnreadMessageId === null || typeof readState.firstUnreadMessageId === "string") &&
+            (readState.throughMessageId === null || typeof readState.throughMessageId === "string");
+          var normalized = {
+            agentId: page.agentId,
+            threadId: typeof page.threadId === "string" ? page.threadId : null,
+            activeTurnId: typeof page.activeTurnId === "string" ? page.activeTurnId : null,
+            revision: page.revision,
+            messages: page.messages,
+            references: page.references && typeof page.references === "object" && !Array.isArray(page.references) ? page.references : {},
+            pageInfo: {
+              hasOlder: !!(page.pageInfo && page.pageInfo.hasOlder),
+              olderCursor: page.pageInfo && typeof page.pageInfo.olderCursor === "string" ? page.pageInfo.olderCursor : null,
+            },
+          };
+          if (readStateOk) normalized.readState = readState;
+          sendInvalidated(page.revision);
+          var errorsBefore = window.__photonBridgeErrors.length;
+          dispatchLocal("agent:event", {
+            serverId: scoped.serverId,
+            event: { type: "conversation-page", page: normalized },
+          });
+          // dispatchLocal swallows preload decoder errors into
+          // __photonBridgeErrors; a growth there means the page
+          // event was dropped — rely on the reload fallback.
+          dispatched = window.__photonBridgeErrors.length === errorsBefore;
+        }
+        if (dispatched) scheduleVisibilityCheck(1800);
       }).catch(function (e) {
         window.__photonBridgeErrors.push("page-fetch: " + ((e && e.message) || e));
+        // Fallback timer already scheduled above remains armed.
       });
+    }
+    // Mark-read sync: decodeAgentSyncChangedEvent requires
+    // {serverId: string, name: string} on channel
+    // "agent:sync-changed". The renderer's reloadSyncedCollection
+    // keys off the collection name "conversation-reads.v1"
+    // (CONVERSATION_READS_SYNC_COLLECTION) to refetch
+    // listConversationReads — the name is the collection, not
+    // the agentId (agentId as name would pass the guard but
+    // match no listener). Gate on a non-empty payload agentId
+    // so a malformed invoke doesn't emit a spurious resync.
+    if (channel === "agent:mark-conversation-read" || channel === "agent:mark-conversation-unread") {
+      var mScoped = scopedArgs(args);
+      var mAgentId = mScoped.payload && mScoped.payload.agentId;
+      if (isValidAgentId(mAgentId) && value && typeof value === "object") {
+        dispatchLocal("agent:sync-changed", {
+          serverId: mScoped.serverId,
+          name: "conversation-reads.v1",
+        });
+      }
+    }
+    // Preference fan-out (G-events Top-5 #2): each setter's return
+    // value already matches its event decoder exactly (same guard
+    // function serves setter invoke and event in preload), so
+    // dispatch the value verbatim. Secondary windows / later
+    // listeners then observe the change without a re-fetch.
+    var PREF_EVENT = {
+      "app:set-analytics-preference": "app:analytics-preference",
+      "app:set-language-preference": "app:language-preference",
+      "app:set-logo-color-preference": "app:logo-color-preference",
+      "app:set-appearance-preference": "app:appearance-preference",
+      "app:set-interface-size-preference": "app:interface-size-preference",
+      "update:set-preference": "update:preference-event",
+    };
+    if (PREF_EVENT[channel] && value && typeof value === "object") {
+      dispatchLocal(PREF_EVENT[channel], value);
+    }
+    // Host remote-chat-content (G-events Top-5 #3): the event
+    // guard decodeRemoteChatContentChange requires
+    // {serverId: non-empty string <=128, enabled: boolean}, but
+    // the setter (host-admin:set-remote-chat-content) returns
+    // only {enabled}. Wrap with the local server id; only fire
+    // when enabled is actually boolean so we never synth a
+    // value the preload decoder would drop.
+    if (channel === "host-admin:set-remote-chat-content" && value && typeof value.enabled === "boolean") {
+      dispatchLocal("host-admin:remote-chat-content", { serverId: "local", enabled: value.enabled });
     }
     // Browser panel: keep display-state listeners fresh after tab
     // mutations. The live page itself renders INSIDE the panel via
@@ -204,15 +339,85 @@
       var attempts = 0;
       var tryDispatch = function () {
         invoke("browser:get-display-state").then(function (state) {
-          if (listeners.has("browser:display-state-event")) {
-            dispatchLocal("browser:display-state-event", state);
-          } else if (attempts++ < 8) {
+          if (!listeners.has("browser:display-state-event")) {
+            if (attempts++ < 8) setTimeout(tryDispatch, 700);
+            return;
+          }
+          // Normalize to decodeBrowserDisplayState's guard
+          // ({tabs:[{id,title,url:string, loading:boolean,
+          // ownerThreadId/ownerAgentId:null|string, ...}],
+          // activeTabId:null|string}): nullableString$1 throws
+          // on undefined, so a tab record missing an owner field
+          // (or state missing activeTabId) would drop the whole
+          // event. Daemon browser_tab_record currently supplies
+          // every field; this only fills undefined holes.
+          var tabs = [];
+          if (state && Array.isArray(state.tabs)) {
+            for (var ti = 0; ti < state.tabs.length; ti++) {
+              var t = state.tabs[ti];
+              if (!t || typeof t !== "object") continue;
+              var nt = {
+                id: typeof t.id === "string" ? t.id : "",
+                title: typeof t.title === "string" ? t.title : "",
+                url: typeof t.url === "string" ? t.url : "",
+                loading: t.loading === true,
+                ownerThreadId: typeof t.ownerThreadId === "string" ? t.ownerThreadId : null,
+                ownerAgentId: typeof t.ownerAgentId === "string" ? t.ownerAgentId : null,
+              };
+              if (typeof t.canGoBack === "boolean") nt.canGoBack = t.canGoBack;
+              if (typeof t.canGoForward === "boolean") nt.canGoForward = t.canGoForward;
+              tabs.push(nt);
+            }
+          }
+          var normalizedState = {
+            tabs: tabs,
+            activeTabId: state && typeof state.activeTabId === "string" ? state.activeTabId : null,
+          };
+          var errorsBefore = window.__photonBridgeErrors.length;
+          dispatchLocal("browser:display-state-event", normalizedState);
+          // Decoder rejection is swallowed into
+          // __photonBridgeErrors; retry briefly instead of
+          // leaving the panel stale until the next tab mutation.
+          if (window.__photonBridgeErrors.length > errorsBefore && attempts++ < 8) {
             setTimeout(tryDispatch, 700);
           }
         }).catch(function () { if (attempts++ < 8) setTimeout(tryDispatch, 700); });
       };
       tryDispatch();
     }
+  }
+
+  // Response-path revival for daemon byte payloads (B-report
+  // §4.2): photon.fs.read_bytes returns {base64,size,truncated}
+  // and preview values carry bytes as {__u8b64:"<base64>"} — the
+  // mirror of serialize()'s request-side convention above.
+  // decodeFilePreview requires a real Uint8Array or null, so any
+  // object whose ONLY key is "__u8b64" with a string value is
+  // decoded back to bytes. Non-conforming shapes (extra keys,
+  // non-string) are left untouched, and a decode failure leaves
+  // the value as-is so the preload decoder surfaces its own
+  // error. Daemon previews are capped (16MB -> ~22MB base64),
+  // so no extra size guard is needed. SSE path is not touched
+  // (live-view frames already revive at ensureEventStream).
+  function reviveBytes(v) {
+    if (Array.isArray(v)) {
+      for (var i = 0; i < v.length; i++) v[i] = reviveBytes(v[i]);
+      return v;
+    }
+    if (v && typeof v === "object") {
+      var keys = Object.keys(v);
+      if (keys.length === 1 && keys[0] === "__u8b64" && typeof v.__u8b64 === "string") {
+        try {
+          var bin = atob(v.__u8b64);
+          var bytes = new Uint8Array(bin.length);
+          for (var j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
+          return bytes;
+        } catch (e) { return v; }
+      }
+      for (var k = 0; k < keys.length; k++) v[keys[k]] = reviveBytes(v[keys[k]]);
+      return v;
+    }
+    return v;
   }
 
   function invoke(channel) {
@@ -238,6 +443,7 @@
           throw new Error(parsed.error);
         }
         var value = parsed ? parsed.value : null;
+        value = reviveBytes(value);
         try { afterInvoke(channel, args, value); } catch (e) { /* synth is best-effort */ }
         return value;
       })

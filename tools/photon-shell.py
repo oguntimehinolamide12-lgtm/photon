@@ -17,7 +17,14 @@ Env:  PHOTON_SHELL_URL, PHOTON_BROWSER_HOME_URL
 """
 import gi
 import json
+import os
+import re
 import sys
+
+# Software rendering: GPU compositing in WebKitGTK on this stack can
+# blank-page real sites (Google) while headless/Xvfb renders fine.
+os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
@@ -66,6 +73,51 @@ def hide_browser():
         browser_state["visible"] = False
 
 
+def normalize_url(raw):
+    # F6 (H-security): scheme allowlist. Only http:/https: (and
+    # about:blank) may reach load_uri; every other scheme —
+    # file:, javascript:, data:, vbscript:, blob:, ftp:, … —
+    # is treated as a search query instead of being loaded.
+    # Detection tolerates leading whitespace/control chars and
+    # is case-insensitive. Order matters: host:port
+    # (example.com:8080, localhost:7420, 127.0.0.1:7420) must be
+    # recognized before generic scheme detection, or the colon
+    # looks like a scheme separator.
+    s = (raw or "").strip()
+    # Browsers ignore tab/CR/LF inside URLs; drop them before
+    # scheme detection so "java\tscript:" cannot slip through.
+    s = s.replace("\t", "").replace("\r", "").replace("\n", "")
+    s = s.lstrip("".join(chr(i) for i in range(0x21)))
+    if not s:
+        return ""
+    from urllib.parse import quote_plus
+
+    def search(text):
+        return "https://html.duckduckgo.com/html/?q=" + quote_plus(text)
+
+    if s.startswith("//"):
+        return "https:" + s
+    m = re.match(r"^([^:\s/]+):(\d+)(?:[/?#]|$)", s)
+    if m and ("." in m.group(1) or m.group(1).lower() == "localhost"):
+        return "https://" + s
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):(.*)$", s, re.DOTALL)
+    if m:
+        scheme = m.group(1).lower()
+        rest = m.group(2)
+        if scheme in ("http", "https"):
+            if rest.startswith("//"):
+                return s
+            if rest:
+                return scheme + "://" + rest.lstrip("/")
+            return search(s)
+        if scheme == "about" and rest.lower() == "blank":
+            return "about:blank"
+        return search(s)
+    if " " not in s and ("." in s or s.split("/")[0].lower() == "localhost"):
+        return "https://" + s
+    return search(s)
+
+
 def on_script_message(_manager, message):
     try:
         data = json.loads(message.get_js_value().to_string())
@@ -80,7 +132,8 @@ def on_script_message(_manager, message):
         url = data.get("url") or ""
         if rect:
             ensure_browser_visible(rect)
-        if url and url != browser_state["url"] and not url.startswith("about:"):
+        url = normalize_url(url)
+        if url and url != browser_state["url"] and not url.lower().startswith("about:"):
             browser_state["url"] = url
             browser_view.load_uri(url)
             print(f"[photon-shell] browser -> {url}", flush=True)
@@ -112,7 +165,7 @@ if registered:
 else:
     print("[photon-shell] script handler unavailable (no registration method)", flush=True)
 
-INIT_SCRIPT = """
+INIT_SCRIPT = r"""
 (() => {
   const post = (obj) => {
     try { window.webkit.messageHandlers.photonShell.postMessage(JSON.stringify(obj)); } catch (e) {}
@@ -129,7 +182,30 @@ INIT_SCRIPT = """
   let lastUrl = ''; let stable = 0;
   const panelUrl = () => {
     const input = document.querySelector('.browser-full-capsule-input, input[type="text"][aria-label="Browser address"]');
-    return input ? (input.value || '') : '';
+    if (!input) return '';
+    // F6 scheme allowlist, mirroring normalize_url() in Python:
+    // only http:/https: (and about:blank) pass through; any other
+    // scheme (file:, javascript:, data:, …) becomes a search.
+    // Host:port must be detected before generic schemes.
+    let v = (input.value || '').replace(/[\t\r\n]/g, '').replace(/^[\u0000-\u0020]+/, '').trim();
+    if (!v) return '';
+    const search = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(v);
+    if (v.startsWith('//')) return 'https:' + v;
+    let m = v.match(/^([^:\s/]+):(\d+)(?:[/?#]|$)/);
+    if (m && (m[1].includes('.') || m[1].toLowerCase() === 'localhost')) return 'https://' + v;
+    m = v.match(/^([A-Za-z][A-Za-z0-9+.-]*):([\s\S]*)$/);
+    if (m) {
+      const scheme = m[1].toLowerCase(), rest = m[2];
+      if (scheme === 'http' || scheme === 'https') {
+        if (rest.startsWith('//')) return v;
+        if (rest) return scheme + '://' + rest.replace(/^\/+/, '');
+      } else if (scheme === 'about' && rest.toLowerCase() === 'blank') {
+        return 'about:blank';
+      }
+      return search;
+    }
+    if (!/\s/.test(v) && (v.includes('.') || v.split('/')[0].toLowerCase() === 'localhost')) return 'https://' + v;
+    return search;
   };
   setInterval(() => {
     const el = findPanel();
