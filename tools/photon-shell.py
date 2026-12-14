@@ -10,7 +10,10 @@ no screenshots, no Chromium, no Snap (system WebKitGTK library).
 Geometry sync: an injected script polls the panel element's rect and
 posts it to the shell via a script message handler; the shell moves
 its borderless popup window to match. The popup hides when the
-panel closes.
+panel closes (rect-null / hide message), returning focus to the
+main view; a size-allocate handler keeps geometry in sync during
+resizes between polls. If the daemon is down at load, the shell
+polls its /api/health endpoint and reloads the UI once it returns.
 
 Run:  photon-shell [url]     (default http://127.0.0.1:7420/apps/openbot/)
 Env:  PHOTON_SHELL_URL, PHOTON_BROWSER_HOME_URL
@@ -20,6 +23,11 @@ import json
 import os
 import re
 import sys
+import threading
+import urllib.error
+import urllib.request
+import warnings
+from urllib.parse import urlparse
 
 # Software rendering: GPU compositing in WebKitGTK on this stack can
 # blank-page real sites (Google) while headless/Xvfb renders fine.
@@ -31,19 +39,66 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gtk, WebKit2, GLib, Gdk
 
 APP_URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7420/apps/openbot/"
+# Reverse-DNS app id for WM/dock grouping (desktop file id
+# openbot-photon should carry StartupWMClass=photon.openbot to match).
+APP_ID = "photon.openbot"
+
+
+def _set_app_identity(window):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            window.set_wmclass(APP_ID, APP_ID)
+    except Exception:
+        pass
+    try:
+        window.set_role(APP_ID)
+    except Exception:
+        pass
+
+
+try:
+    GLib.set_prgname(APP_ID)
+except Exception:
+    pass
 
 win = Gtk.Window()
 win.set_title("OpenBot (Photon)")
 win.set_default_size(1600, 950)
+_set_app_identity(win)
 main_view = WebKit2.WebView()
 win.add(main_view)
 
 # --- embedded browser popup window -------------------------------------
+# Separate POPUP toplevel (not a GtkOverlay child of win): when hidden
+# it is unmapped and can never intercept clicks meant for main_view.
+# set_no_show_all + explicit show() below make that guarantee robust
+# against any parent show_all() cascade; focus-on-map off means
+# showing it never grabs keyboard focus — only a click into it does.
 browser_win = Gtk.Window(type=Gtk.WindowType.POPUP)
 browser_win.set_decorated(False)
+browser_win.set_transient_for(win)
+browser_win.set_no_show_all(True)
+try:
+    browser_win.set_focus_on_map(False)
+except Exception:
+    pass
+_set_app_identity(browser_win)
 browser_view = WebKit2.WebView()
+browser_view.set_visible(False)
 browser_win.add(browser_view)
 browser_state = {"visible": False, "url": "", "rect": None}
+# Last main_view allocation a rect was measured against (for the
+# size-allocate delta sync below).
+_last_alloc = {"w": None, "h": None}
+browser_win.hide()
+
+
+def _record_main_alloc(alloc=None):
+    if alloc is None:
+        alloc = main_view.get_allocation()
+    _last_alloc["w"] = alloc.width
+    _last_alloc["h"] = alloc.height
 
 
 def ensure_browser_visible(rect):
@@ -60,7 +115,11 @@ def ensure_browser_visible(rect):
     top = win_y + abs_y + int(y)
     browser_win.move(left, top)
     browser_win.resize(int(w), int(h))
-    browser_win.show_all()
+    # Explicit show() (not show_all): browser_win is no_show_all, and
+    # never grab_focus() here — the overlay takes focus only when the
+    # user clicks into it (native widget behaviour).
+    browser_view.show()
+    browser_win.show()
     if not browser_state["visible"]:
         print(f"[photon-shell] browser overlay shown at {left},{top} {int(w)}x{int(h)}", flush=True)
     browser_state["visible"] = True
@@ -68,9 +127,66 @@ def ensure_browser_visible(rect):
 
 
 def hide_browser():
+    # Edge-triggered: JS posts "hide" every poll while the panel is
+    # closed, so focus must be returned only on visible->hidden.
     if browser_state["visible"]:
         browser_win.hide()
+        browser_view.hide()
         browser_state["visible"] = False
+        browser_state["rect"] = None
+        print("[photon-shell] browser overlay hidden", flush=True)
+        try:
+            main_view.grab_focus()
+        except Exception:
+            pass
+
+
+def _valid_rect(rect):
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return None
+    try:
+        return [float(v) for v in rect]
+    except (TypeError, ValueError):
+        return None
+
+
+def on_main_size_allocate(_view, alloc):
+    # Resize robustness: reposition the overlay immediately on
+    # main_view allocation change instead of waiting for the next
+    # JS rect poll (250ms backstop). The panel is right-anchored
+    # (fixed 680px at right:0) and the surface is flex:1, so adjust
+    # the stored rect by the allocation delta since it was measured:
+    # x follows the right edge, width fixed, height grows with the
+    # window, y (below the address row) is unchanged.
+    rect = browser_state["rect"]
+    if rect is None or not browser_state["visible"]:
+        _record_main_alloc(alloc)
+        return
+    if _last_alloc["w"] is None:
+        _record_main_alloc(alloc)
+        return
+    dx = alloc.width - _last_alloc["w"]
+    dy = alloc.height - _last_alloc["h"]
+    _record_main_alloc(alloc)
+    if dx == 0 and dy == 0:
+        return
+    adjusted = [rect[0] + dx, rect[1], rect[2], rect[3] + dy]
+    ensure_browser_visible(adjusted)
+
+
+def on_main_configure(_window, _event):
+    # Window moved (drag): allocation/CSS rect unchanged, but the
+    # absolute position moved — re-apply the stored rect at once.
+    # Size changes are corrected by on_main_size_allocate; the JS
+    # poll remains the backstop for any layout drift.
+    if browser_state["visible"] and browser_state["rect"] is not None:
+        ensure_browser_visible(browser_state["rect"])
+    return False
+
+
+main_view.connect("size-allocate", on_main_size_allocate)
+win.connect("configure-event", on_main_configure)
+win.connect("unmap", lambda *_a: hide_browser())
 
 
 def normalize_url(raw):
@@ -128,10 +244,17 @@ def on_script_message(_manager, message):
         print(f"[photon-shell] page: {data.get('text')}", flush=True)
         return
     if kind == "rect":
-        rect = data.get("rect")
+        rect = _valid_rect(data.get("rect"))
         url = data.get("url") or ""
-        if rect:
+        if rect is not None:
+            # Fresh JS measurement against the current allocation:
+            # reset the size-allocate delta baseline to match.
+            _record_main_alloc()
             ensure_browser_visible(rect)
+        else:
+            # Rect-null / malformed: panel gone — hide on the edge
+            # (previously a null rect left a stale overlay up).
+            hide_browser()
         url = normalize_url(url)
         if url and url != browser_state["url"] and not url.lower().startswith("about:"):
             browser_state["url"] = url
@@ -257,6 +380,88 @@ try:
     ucm.add_script(script)
 except Exception as e:
     print(f"[photon-shell] init script failed: {e}", flush=True)
+
+# --- daemon-down resilience --------------------------------------------
+# If the daemon is unreachable at load the main view shows a blank
+# error page. Poll <scheme>://<host:port>/api/health (derived from
+# APP_URL, so a custom port in the URL arg is honoured) via a GLib
+# timeout ticking every 2s; the actual urllib probe (2s timeout)
+# runs in a worker thread so the UI thread never blocks. When the
+# daemon comes up, reload the UI view exactly once — but only if
+# the initial load actually failed. Stops after 30 tries (~60s).
+
+
+def _health_url(app_url):
+    try:
+        parsed = urlparse(app_url)
+    except Exception:
+        parsed = None
+    if parsed and parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/api/health"
+    return "http://127.0.0.1:7420/api/health"
+
+
+HEALTH_URL = _health_url(APP_URL)
+_daemon = {"tries": 0, "inflight": False, "done": False,
+           "load_failed": False, "reloaded": False}
+
+
+def _probe_daemon_health():
+    try:
+        with urllib.request.urlopen(HEALTH_URL, timeout=2) as resp:
+            status = getattr(resp, "status", 200) or 200
+            return 200 <= status < 300
+    except Exception:
+        return False
+
+
+def _daemon_probe_done(ok):
+    _daemon["inflight"] = False
+    if _daemon["done"]:
+        return False
+    if ok:
+        _daemon["done"] = True
+        if _daemon["load_failed"] and not _daemon["reloaded"]:
+            _daemon["reloaded"] = True
+            print(f"[photon-shell] daemon reachable again at {HEALTH_URL}; reloading UI view", flush=True)
+            try:
+                main_view.load_uri(APP_URL)
+            except Exception as e:
+                print(f"[photon-shell] daemon reload failed: {e}", flush=True)
+        else:
+            print(f"[photon-shell] daemon healthy at {HEALTH_URL}", flush=True)
+        return False
+    if _daemon["tries"] >= 30:
+        _daemon["done"] = True
+        print(f"[photon-shell] daemon still unreachable ({HEALTH_URL}) after {_daemon['tries']} tries; stopping health poll", flush=True)
+    else:
+        print(f"[photon-shell] daemon unreachable (try {_daemon['tries']}/30) at {HEALTH_URL}; retrying", flush=True)
+    return False
+
+
+def _daemon_poll_tick():
+    if _daemon["done"] or _daemon["reloaded"]:
+        return False
+    if _daemon["inflight"]:
+        return True
+    _daemon["tries"] += 1
+    _daemon["inflight"] = True
+
+    def _worker():
+        GLib.idle_add(_daemon_probe_done, _probe_daemon_health())
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
+
+
+def _on_main_load_failed(_view, _event, uri, error):
+    _daemon["load_failed"] = True
+    print(f"[photon-shell] main view load failed ({uri}): {error}; polling {HEALTH_URL}", flush=True)
+    return False
+
+
+main_view.connect("load-failed", _on_main_load_failed)
+GLib.timeout_add(2000, _daemon_poll_tick)
 
 win.show_all()
 main_view.load_uri(APP_URL)
