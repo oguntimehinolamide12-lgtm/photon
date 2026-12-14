@@ -503,7 +503,72 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents ORDER BY sort_order");
     map(rows, fn(row) { json_parse(row.agent_json ?? "{}"); })
 } else if (channel == "agent:channels:list") {
-    []
+    // REAL read: ChannelStore.list (Electron main 191591-191626) ported:
+    // channel_json + unreadCount (UNREAD_COUNT_SQL, member/excluded "local"),
+    // activeTasks/openTasks (TASK_COUNTS_SQL), lastMessage preview
+    // (CHANNEL_SUMMARY_ROWS_SQL latest shown), threads (contexts filtered
+    // to members). Preview text is trimmed+clamped (no markdown stripper in
+    // AlloyScript — cosmetic deviation only, guard needs <=160 chars).
+    let ch_rows = photon.sqlite.query(DB, "SELECT channel_id, channel_json FROM projection_channels ORDER BY rowid");
+    let ch_out = [];
+    for (ch_row in ch_rows) {
+        let ch_rec = json_parse(ch_row.channel_json ?? "{}");
+        if (type(ch_rec) == "RECORD") {
+            let ch_cid = sanitize_id(ch_row.channel_id ?? "");
+            let ch_unread_rows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_channel_messages AS m WHERE m.channel_id = " + sql_str(ch_cid) + " AND m.sequence > COALESCE((SELECT through_sequence FROM projection_channel_reads AS r WHERE r.channel_id = " + sql_str(ch_cid) + " AND r.member_id = 'local'), 0) AND COALESCE(json_extract(m.message_json, '$.deleted'), 0) != 1 AND json_extract(m.message_json, '$.author.id') IS NOT 'local' AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT IN ('plan', 'subagents', 'channel-change', 'context-reset', 'commentary') AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'channel-routing-event:%' AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'mcp-sign-in:%' AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') NOT LIKE 'setting-link:%'");
+            let ch_unread = if (len(ch_unread_rows) > 0 && type(ch_unread_rows[0].c) == "INTEGER") { ch_unread_rows[0].c } else { 0 };
+            let ch_tc_rows = photon.sqlite.query(DB, "SELECT COALESCE(SUM(json_extract(task_json, '$.state') = 'running'), 0) AS running, COALESCE(SUM(json_extract(task_json, '$.state') IN ('queued', 'waiting', 'running')), 0) AS open FROM projection_channel_tasks WHERE channel_id = " + sql_str(ch_cid));
+            let ch_running = if (len(ch_tc_rows) > 0 && type(ch_tc_rows[0].running) == "INTEGER") { ch_tc_rows[0].running } else { 0 };
+            let ch_open = if (len(ch_tc_rows) > 0 && type(ch_tc_rows[0].open) == "INTEGER") { ch_tc_rows[0].open } else { 0 };
+            let ch_lm_rows = photon.sqlite.query(DB, "SELECT message_json FROM projection_channel_messages AS m WHERE m.channel_id = " + sql_str(ch_cid) + " AND COALESCE(json_extract(m.message_json, '$.deleted'), 0) != 1 AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'plan' AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'subagents' AND COALESCE(json_extract(m.message_json, '$.message.itemType'), '') != 'commentary' ORDER BY m.sequence DESC, m.message_id DESC LIMIT 1");
+            let ch_last = null;
+            if (len(ch_lm_rows) > 0) {
+                let ch_entry = json_parse(ch_lm_rows[0].message_json ?? "{}");
+                if (type(ch_entry) == "RECORD") {
+                    let ch_msg = get(ch_entry, "message");
+                    let ch_author = get(ch_entry, "author");
+                    if (type(ch_msg) == "RECORD" && type(ch_author) == "RECORD") {
+                        let ch_text0 = get(ch_msg, "text");
+                        let ch_text = if (is_string(ch_text0)) { slice(trim(ch_text0), 0, 160) } else { "" };
+                        let ch_qp = get(ch_msg, "questionPrompt");
+                        let ch_atts = get(ch_msg, "attachments");
+                        if (ch_text == "" && ch_qp != null && ch_qp != false) { ch_text = "Asked a question"; }
+                        if (ch_text == "" && is_array(ch_atts) && len(ch_atts) > 0) { ch_text = "Sent an attachment"; }
+                        if (ch_text == "" && is_string(ch_text0)) { ch_text = "Sent a message"; }
+                        let ch_aname = get(ch_author, "name");
+                        let ch_akind = get(ch_author, "kind");
+                        let ch_aid = get(ch_author, "id");
+                        let ch_at = get(ch_msg, "createdAt");
+                        let ch_status = get(ch_msg, "status");
+                        if (is_string(ch_aname) && len(ch_aname) > 0 && (ch_akind == "member" || ch_akind == "agent" || ch_akind == "coordinator") && is_string(ch_aid) && len(ch_aid) > 0 && is_string(ch_at) && len(ch_at) > 0 && len(ch_text) > 0) {
+                            ch_last = {authorName: slice(ch_aname, 0, 120), author: {kind: ch_akind, id: ch_aid}, text: ch_text, at: slice(ch_at, 0, 80)};
+                            if (ch_status == "streaming" || ch_status == "completed" || ch_status == "failed" || ch_status == "interrupted") { ch_last["status"] = ch_status; }
+                        }
+                    }
+                }
+            }
+            let ch_threads = [];
+            let ch_ctx_rows = photon.sqlite.query(DB, "SELECT agent_id, thread_id FROM projection_channel_contexts WHERE channel_id = " + sql_str(ch_cid) + " ORDER BY agent_id");
+            for (ch_ctx in ch_ctx_rows) {
+                let ch_is_member = false;
+                let ch_mems = get(ch_rec, "members");
+                if (is_array(ch_mems)) {
+                    for (ch_mm in ch_mems) {
+                        if (type(ch_mm) == "RECORD" && get(ch_mm, "agentId") == ch_ctx.agent_id) { ch_is_member = true; }
+                    }
+                }
+                if (ch_is_member) { ch_threads = push(ch_threads, {agentId: ch_ctx.agent_id, threadId: ch_ctx.thread_id}); }
+            }
+            ch_rec["unreadCount"] = ch_unread;
+            ch_rec["activeTasks"] = ch_running;
+            ch_rec["openTasks"] = ch_open;
+            ch_rec["lastMessage"] = ch_last;
+            ch_rec["threads"] = ch_threads;
+            ch_out = push(ch_out, ch_rec);
+        }
+    }
+    ch_out
+// @@ agent:channels:read  REPLACE honest stub (main.as:6319-6320)
 } else if (channel == "app:get-appearance-preference") {
     let p = read_json_file(CFG + "openbot-appearance-preference-v1.json");
     {
@@ -553,18 +618,66 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let p = read_json_file(CFG + "openbot-analytics-preference-v1.json");
     {enabled: get(p, "enabled") ?? false}
 } else if (channel == "app:get-busy-message-mode") {
-    {mode: "queue"}
-} else if (channel == "app:get-agent-defaults") {
-    {
-        allowAutomation: false,
-        allowNewChat: false,
-        quickAcknowledgement: false,
-        planStartAfterMs: 10000,
-        automationRunsPerHour: 30,
-        commitCoAuthor: true
+    let gbm_stored = read_own("agent-defaults");
+    let gbm_mode = "queue";
+    if (type(gbm_stored) == "RECORD") {
+        let gbm_raw = get(gbm_stored, "busyMessageMode");
+        if (gbm_raw == "queue" || gbm_raw == "steer") { gbm_mode = gbm_raw; }
     }
+    {mode: gbm_mode}
+// @@ agent:tasks:list  REPLACE honest stub {tasks: [], limit: 16}
+// Real snapshot over projection_agent_threads (schema 73) joined to
+// projection_threads for active_turn_id, mirroring upstream
+// AgentTasks.snapshot/#publicTask + store.list(): id =
+// COALESCE(legacy_task_id, thread_id), ORDER BY archived last,
+// updated_at DESC, thread_id, LIMIT 50 (INPUT_LIMITS.agentTasks);
+// state closed (archived_at) | running (active turn) | idle;
+// outcome/error gated like upstream (error only when failed);
+// title capped 120, error capped 2000 (guard bounds). queuedMessages
+// stays [] (mailbox queue projection is not read here — queued state
+// therefore never reported; documented residual). limit = host task
+// limit from host-agent-limit clamped to the snapshot guard
+// 1..64 (isHostAgentTaskLimit), default 16 (prior stub value).
+} else if (channel == "app:get-agent-defaults") {
+    let gad_stored = read_own("agent-defaults");
+    if (type(gad_stored) != "RECORD") { gad_stored = {}; }
+    let gad_def_raw = get(gad_stored, "defaults");
+    let gad_def_rec = if (type(gad_def_raw) == "RECORD") { gad_def_raw } else { {} };
+    let gad_aa = false;
+    if (type(get(gad_def_rec, "allowAutomation")) == "BOOLEAN") { gad_aa = get(gad_def_rec, "allowAutomation"); }
+    let gad_nc = false;
+    if (type(get(gad_def_rec, "allowNewChat")) == "BOOLEAN") { gad_nc = get(gad_def_rec, "allowNewChat"); }
+    let gad_qa = false;
+    if (type(get(gad_def_rec, "quickAcknowledgement")) == "BOOLEAN") { gad_qa = get(gad_def_rec, "quickAcknowledgement"); }
+    let gad_plan_raw = get(gad_def_rec, "planStartAfterMs");
+    let gad_plan = 10000;
+    if (gad_plan_raw == null && has(gad_def_rec, "planStartAfterMs")) {
+        gad_plan = null;
+    } else if (type(gad_plan_raw) == "INTEGER" && gad_plan_raw % 1000 == 0 && gad_plan_raw >= 5000 && gad_plan_raw <= 2147483647) {
+        gad_plan = gad_plan_raw;
+    }
+    let gad_runs_raw = get(gad_def_rec, "automationRunsPerHour");
+    let gad_runs = 30;
+    if (type(gad_runs_raw) == "INTEGER" && gad_runs_raw >= 1 && gad_runs_raw <= 10000) { gad_runs = gad_runs_raw; }
+    let gad_commit = true;
+    if (type(get(gad_def_rec, "commitCoAuthor")) == "BOOLEAN") { gad_commit = get(gad_def_rec, "commitCoAuthor"); }
+    {allowAutomation: gad_aa, allowNewChat: gad_nc, quickAcknowledgement: gad_qa, planStartAfterMs: gad_plan, automationRunsPerHour: gad_runs, commitCoAuthor: gad_commit}
+// @@ app:get-busy-message-mode  REPLACE hardcoded {mode: "queue"}
+// decodeBusyMessageModePreference: mode queue|steer. Reads the same
+// top-level busyMessageMode field agent:admin:update-agent-defaults
+// persists (default "queue").
 } else if (channel == "app:get-agent-memory-limit") {
-    {limit: 64}
+    let ml_pref = read_own("host-agent-memory-limit");
+    let ml_limit = 64;
+    let ml_raw = get(ml_pref, "limit");
+    if (ml_raw == 64 || ml_raw == 128 || ml_raw == 256 || ml_raw == 512) { ml_limit = ml_raw; }
+    {limit: ml_limit}
+// @@ host-admin:set-agent-memory-limit  REPLACE accept-any-int>0 storage
+// Snap to AGENT_MEMORY_LIMITS so stored values stay coherent with
+// app:get-agent-memory-limit above and with the bridge
+// app:agent-memory-limit event dispatch (in-set only). Previously
+// any int>0 was stored (e.g. 100), which the app preference decoder
+// would then reject forever.
 } else if (channel == "app:get-behavior-preference") {
     let p = read_json_file(CFG + "openbot-app-behavior-preference-v1.json");
     {
@@ -918,7 +1031,38 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let scoped0 = args[0] ?? {};
     let p0 = scoped0.payload ?? {};
     let aid0 = if (type(p0) == "STRING") { sanitize_id(p0) } else { sanitize_id(get(p0, "agentId") ?? "") };
-    {agentId: aid0, tasks: [], limit: 16}
+    let tk_pref = read_own("host-agent-limit");
+    let tk_limit = 16;
+    let tk_lim_raw = get(tk_pref, "limit");
+    if (type(tk_lim_raw) == "INTEGER" && tk_lim_raw >= 1 && tk_lim_raw <= 64) { tk_limit = tk_lim_raw; }
+    let tk_rows = [];
+    try { tk_rows = photon.sqlite.query(DB, "SELECT COALESCE(a.legacy_task_id, a.thread_id) AS task_id, a.thread_id, a.origin, a.title, a.outcome, a.error, a.created_at, a.updated_at, a.archived_at, a.routine_id, t.active_turn_id FROM projection_agent_threads a LEFT JOIN projection_threads t ON t.thread_id = a.thread_id WHERE a.agent_id = " + sql_str(aid0) + " ORDER BY a.archived_at IS NOT NULL, a.updated_at DESC, a.thread_id LIMIT 50"); } catch (e) { tk_rows = []; }
+    let tk_tasks = map(tk_rows, fn(row) {
+        let tk_closed = row.archived_at != null;
+        let tk_active = null;
+        if (!tk_closed && (row.active_turn_id ?? "") != "") { tk_active = row.active_turn_id; }
+        let tk_state = "idle";
+        if (tk_closed) { tk_state = "closed"; } else if (tk_active != null) { tk_state = "running"; }
+        {
+            id: row.task_id ?? row.thread_id,
+            agentId: aid0,
+            threadId: row.thread_id,
+            origin: if (row.origin == "agent") { "agent" } else { "user" },
+            title: slice(row.title ?? "", 0, 120),
+            state: tk_state,
+            outcome: row.outcome ?? null,
+            hold: null,
+            activeTurnId: tk_active,
+            progress: null,
+            error: if (row.outcome == "failed") { slice(row.error ?? "", 0, 2000) } else { null },
+            queuedMessages: [],
+            createdAt: row.created_at ?? "",
+            updatedAt: row.updated_at ?? "",
+            closedAt: row.archived_at ?? null,
+            routineId: row.routine_id ?? null
+        }
+    });
+    {agentId: aid0, tasks: tk_tasks, limit: tk_limit}
 } else if (channel == "agent:read-conversation-page") {
     // Real paging with the app's own cursor format: base64url(JSON
     // {version,groupStart,groupFirst,groupId,turnRank,createdAt,
@@ -931,7 +1075,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let limit = if (type(limit_raw) == "INTEGER" && limit_raw >= 1 && limit_raw <= 100) { limit_raw } else { 50 };
     let anchor = get(p, "anchor") ?? {};
     let atype = get(anchor, "type") ?? "latest";
-    let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+    let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' ORDER BY (thread_id = 'openbot-thread-' || '" + agent_id + "') DESC LIMIT 1");
     let thread_id = "";
     let active_turn = null;
     let revision = 0;
@@ -1241,7 +1385,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let raw = args[0] ?? {};
     let p = arg_payload(raw);
     let aid = sanitize_id(get(p, "agentId") ?? "");
-    let trows2 = photon.sqlite.query(DB, "SELECT active_turn_id FROM projection_threads WHERE agent_id = '" + aid + "' LIMIT 1");
+    let trows2 = photon.sqlite.query(DB, "SELECT active_turn_id FROM projection_threads WHERE agent_id = '" + aid + "' ORDER BY (thread_id = 'openbot-thread-' || '" + aid + "') DESC LIMIT 1");
     if (len(trows2) > 0 && (trows2[0].active_turn_id ?? null) != null) {
         {error: "cannot interrupt a live Electron turn from the Photon port (stopped-app model)"}
     } else {
@@ -1329,20 +1473,46 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     null
 } else if (channel == "agent-dock:drag") {
     null
+// --- computer-use:* (X11 Photon-native driver; daemon: photon.computer.*) ---
 } else if (channel == "computer-use:get-state") {
-    {status: "driver-missing", permissions: [], message: "Computer use driver is not available in the Photon port"}
+    let cu_probe = {};
+    try { cu_probe = photon.computer.probe(); } catch (e) { cu_probe = {}; }
+    let cu_ready = type(cu_probe) == "RECORD" && get(cu_probe, "display") == true && get(cu_probe, "xdotool") == true && get(cu_probe, "screenshot") == true;
+    if (cu_ready) {
+        {status: "ready", permissions: [], message: null}
+    } else {
+        {status: "driver-missing", permissions: [], message: "Computer use driver is not available (requires an X11 DISPLAY, xdotool, and gnome-screenshot)"}
+    }
 } else if (channel == "computer-use:open-permission-pane") {
-    []
+    // Decoder is decodeComputerUseState; Linux has no permission pane and
+    // permissions is always [] — returning fresh state is the truthful
+    // no-op (never xdg-open an x-apple.* URL).
+    let cu_probe2 = {};
+    try { cu_probe2 = photon.computer.probe(); } catch (e) { cu_probe2 = {}; }
+    let cu_ready2 = type(cu_probe2) == "RECORD" && get(cu_probe2, "display") == true && get(cu_probe2, "xdotool") == true && get(cu_probe2, "screenshot") == true;
+    if (cu_ready2) {
+        {status: "ready", permissions: [], message: null}
+    } else {
+        {status: "driver-missing", permissions: [], message: "Computer use driver is not available (requires an X11 DISPLAY, xdotool, and gnome-screenshot)"}
+    }
 } else if (channel == "computer-use:close-permission-help") {
+    // Vacuous no-op: this port never opens a permission-help window.
+    // decodeVoid accepts null.
     null
 } else if (channel == "computer-use:get-permission-app") {
+    // No permission app on Linux; decodeComputerUsePermissionApp allows null.
     null
 } else if (channel == "computer-use:start-permission-app-drag") {
-    null
+    {error: "computer-use:start-permission-app-drag not available in the Photon port (Linux has no permission app to drag)"}
 } else if (channel == "computer-use:reveal-permission-app") {
-    null
+    {error: "computer-use:reveal-permission-app not available in the Photon port (Linux has no permission app to reveal)"}
 } else if (channel == "mac-automation:request") {
-    []
+    let cu_raw = args[0] ?? [];
+    let cu_targs = arg_payload(cu_raw);
+    let cu_list = if (type(cu_targs) == "ARRAY") { cu_targs } else if (type(cu_raw) == "ARRAY") { cu_raw } else { [] };
+    let cu_known = ["calendar", "contacts", "mail", "notes", "reminders", "messages", "safari"];
+    map(filter(cu_list, fn(t) { type(t) == "STRING" && t in cu_known }), fn(t) { {target: t, status: "failed"} })
+} else if (channel == "background-processes:list") {
 } else if (channel == "background-processes:list") {
     null
 } else if (channel == "background-processes:stop") {
@@ -1906,17 +2076,34 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         it_out = push(it_out, {id: aid2, name: slice(get(aj, "name") ?? "", 0, 80), title: slice(get(aj, "title") ?? "", 0, 120), avatarSeed: get(aj, "avatarSeed") ?? "", avatarHue: get(aj, "avatarHue") ?? null, avatarUrl: get(aj, "avatarUrl") ?? null, skillCount: sc, routineCount: rc, memoryCount: mc, fileCount: 0, fileBytes: 0});
     }
     {agents: it_out}
-// @@ hosted-sites:choose-directory  REPLACE honest stub (main.as:2004-2005)
+// @@ instance-transfer:export  REPLACE honest stub
 } else if (channel == "instance-transfer:show-export") {
+    // decodeVoid. No file-manager reveal in the port, and the request
+    // carries no fileName/state, so main.as cannot know which export to
+    // reveal. Retained as null (renderer fire-and-forgets with .catch).
     null
+// @@ instance-transfer:choose  REPLACE fake-null stub
 } else if (channel == "instance-transfer:choose") {
-    null
+    // Import side: Electron opens a file dialog and parses a transfer
+    // archive into a preview token. No dialog/archive parser in the port;
+    // honest error (not null/cancelled) so the UI toasts import-open-failed
+    // instead of silently doing nothing when the user clicks Import.
+    {error: "instance-transfer:choose not available in the Photon port (local mode)"}
+// @@ instance-transfer:apply  REPLACE fake-empty stub (was [])
 } else if (channel == "instance-transfer:apply") {
-    []
+    // Needs a preview token from choose (never minted in the port) plus the
+    // import/apply engine. Old [] also failed decodeInstanceTransferResult.
+    {error: "instance-transfer:apply not available in the Photon port (local mode)"}
+// @@ instance-transfer:discard  REPLACE fake-null stub (retained)
 } else if (channel == "instance-transfer:discard") {
+    // decodeVoid. No preview token is ever created in the port, so
+    // discarding is a genuine no-op.
     null
+// @@ instance-transfer:copy  REPLACE fake-empty stub (was [])
 } else if (channel == "instance-transfer:copy") {
-    []
+    // Remote instance copy: upload progress + server-side apply engine.
+    // Old [] also failed decodeInstanceTransferResult.
+    {error: "instance-transfer:copy not available in the Photon port (local mode)"}
 } else if (channel == "host:revoke-invite") {
     null
 } else if (channel == "host:remove-member") {
@@ -2787,7 +2974,26 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         }
     }
 } else if (channel == "workflows:start-run") {
-    {error: "workflows:start-run not available in the Photon port (local mode)"}
+    // Payload: {workflowId, requestId, fromNodeId?} record (bare string
+    // workflowId tolerated; fromNodeId ignored in v1). Guard:
+    // isWorkflowRunDetail. requestId is the idempotency key: a repeat
+    // start replays the existing run detail. The daemon host fn creates
+    // the run row (status running) and executes the graph sequentially
+    // in a background thread; it returns {run, steps: []} at start time.
+    // Completion is read back via workflows:run / workflows:runs.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let wid = "";
+    if (type(p) == "STRING") { wid = sanitize_id(p); } else if (type(p) == "RECORD") { wid = sanitize_id(get(p, "workflowId") ?? ""); }
+    let rid = if (type(p) == "RECORD") { sanitize_id(get(p, "requestId") ?? "") } else { "" };
+    if (len(wid) == 0) {
+        {error: "workflows:start-run invalid workflowId"}
+    } else {
+        let result = null;
+        let failed = false;
+        try { result = if (len(rid) > 0) { photon.openbot.workflow_start(wid, rid) } else { photon.openbot.workflow_start(wid) }; } catch (e) { failed = true; }
+        if (failed) { {error: "workflows:start-run failed: " + wid} } else { result }
+    }
 } else if (channel == "workflows:run-step") {
     {error: "workflows:run-step not available in the Photon port (local mode)"}
 } else if (channel == "workflows:retry-step") {
@@ -3023,7 +3229,42 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent-import:save-skill") {
     {error: "agent-import:save-skill not available in the Photon port (local mode)"}
 } else if (channel == "instance-transfer:export") {
-    {error: "instance-transfer:export not available in the Photon port (local mode)"}
+    // Payload (scopedRequest): {agentIds, includeFiles, includeSettings,
+    // includeHistory?, includeChannelMessages?, includeServerPreferences?}
+    // — renderer ServerSettingsModal onExport. Delegates archive building
+    // to daemon photon.openbot.instance_export(requestJson), which returns
+    // exactly decodeInstanceExportResult's shape {saved,fileName,warnings[]}
+    // (daemon re-validates: 1..500 unique existing agentIds, bool flags,
+    // 50k files / 2GiB-1 caps). Honest caveat lives in daemon warnings:
+    // the zip is a Photon backup export, not Electron-importable.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let ids_raw = if (type(p) == "RECORD") { get(p, "agentIds") ?? [] } else { [] };
+    let ids = [];
+    if (is_array(ids_raw)) {
+        for (ex_id in ids_raw) {
+            if (is_string(ex_id)) {
+                let sid = sanitize_id(ex_id);
+                if (len(sid) > 0) {
+                    if (!(sid in ids)) { ids = push(ids, sid); }
+                }
+            }
+        }
+    }
+    if (len(ids) == 0) {
+        {error: "instance-transfer:export requires at least one agentId"}
+    } else {
+        let req = merge(p, {agentIds: ids});
+        let ex_err = "";
+        let ex_result = {saved: false, fileName: null, warnings: []};
+        try { ex_result = photon.openbot.instance_export(json_stringify(req)); } catch (e) { ex_err = "instance-transfer:export failed in the Photon port"; }
+        if (ex_err != "") {
+            {error: ex_err}
+        } else {
+            ex_result
+        }
+    }
+// @@ instance-transfer:show-export  REPLACE fake-null stub (retained)
 } else if (channel == "remote-desktop:test") {
     {error: "remote-desktop:test not available in the Photon port (local mode)"}
 } else if (channel == "remote-desktop:connect") {
@@ -3287,11 +3528,15 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let p = arg_payload(raw);
     let lim = get(p, "limit") ?? 64;
     let stored = 64;
-    if (type(lim) == "INTEGER") {
-        if (lim > 0) { stored = lim; }
-    }
+    if (lim == 64 || lim == 128 || lim == 256 || lim == 512) { stored = lim; }
     write_own("host-agent-memory-limit", {limit: stored});
-    {limit: stored, choices: [16, 32, 64, 128]}
+    {limit: stored, choices: [64, 128, 256, 512]}
+// @@ app:get-agent-defaults  REPLACE hardcoded defaults record
+// Same normalization as agent:admin:get-agent-defaults (decodeAgentDefaults
+// guards: bool keys, planStartAfterMs null|int%1000==0 in
+// 5000..2147483647, automationRunsPerHour int 1..10000, commitCoAuthor
+// bool; defaults false/false/false/10000/30/true). busyMessageMode is
+// NOT part of this record (separate preference, next block).
 } else if (channel == "host-admin:get-memory-review") {
     let pref = read_own("host-memory-review");
     {interval: get(pref, "interval") ?? 0, choices: [0, 7, 14, 30]}
@@ -6199,7 +6444,9 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     if (agent_id == "") {
         {error: "agent:tasks:read requires agentId"}
     } else {
-        let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+        let task_id = if (type(p) == "RECORD" && is_string(get(p, "taskId"))) { sanitize_id(get(p, "taskId")) } else { "" };
+        let task_rows = if (task_id == "") { [] } else { photon.sqlite.query(DB, "SELECT t.thread_id, t.active_turn_id, t.last_event_sequence FROM projection_threads t JOIN projection_agent_threads at ON at.thread_id = t.thread_id WHERE at.agent_id = '" + agent_id + "' AND COALESCE(at.legacy_task_id, at.thread_id) = '" + task_id + "' AND at.archived_at IS NULL LIMIT 1") };
+        let trows = if (len(task_rows) > 0) { task_rows } else { photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' ORDER BY (thread_id = 'openbot-thread-' || '" + agent_id + "') DESC LIMIT 1") };
         let thread_id = "";
         let active_turn = null;
         let revision = 0;
@@ -6209,7 +6456,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
             revision = trows[0].last_event_sequence ?? 0;
         }
         let rows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 50");
-        let msgs = map(reverse(rows), fn(r) { json_parse(r.message_json ?? "{}"); });
+        let msgs = map(reverse(rows), fn(r) { let m = json_parse(r.message_json ?? "{}"); if (type(get(m, "trace")) == "RECORD") { if (!has(get(m, "trace"), "steps")) { m.trace.steps = []; } if (!has(get(m, "trace"), "endedAt")) { m.trace.endedAt = null; } } m });
         {
             agentId: agent_id,
             threadId: if (thread_id == "") { null } else { thread_id },
@@ -6225,7 +6472,9 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     if (agent_id == "") {
         {error: "agent:tasks:read-page requires agentId"}
     } else {
-        let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+        let task_id = if (type(p) == "RECORD" && is_string(get(p, "taskId"))) { sanitize_id(get(p, "taskId")) } else { "" };
+        let task_rows = if (task_id == "") { [] } else { photon.sqlite.query(DB, "SELECT t.thread_id, t.active_turn_id, t.last_event_sequence FROM projection_threads t JOIN projection_agent_threads at ON at.thread_id = t.thread_id WHERE at.agent_id = '" + agent_id + "' AND COALESCE(at.legacy_task_id, at.thread_id) = '" + task_id + "' AND at.archived_at IS NULL LIMIT 1") };
+        let trows = if (len(task_rows) > 0) { task_rows } else { photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' ORDER BY (thread_id = 'openbot-thread-' || '" + agent_id + "') DESC LIMIT 1") };
         let thread_id = "";
         let active_turn = null;
         let revision = 0;
@@ -6237,7 +6486,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id));
         let total = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
         let rows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 50");
-        let msgs = map(reverse(rows), fn(r) { json_parse(r.message_json ?? "{}"); });
+        let msgs = map(reverse(rows), fn(r) { let m = json_parse(r.message_json ?? "{}"); if (type(get(m, "trace")) == "RECORD") { if (!has(get(m, "trace"), "steps")) { m.trace.steps = []; } if (!has(get(m, "trace"), "endedAt")) { m.trace.endedAt = null; } } m });
         {
             conversation: {
                 agentId: agent_id,
@@ -6256,7 +6505,9 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     if (agent_id == "") {
         {error: "agent:tasks:read-around requires agentId"}
     } else {
-        let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+        let task_id = if (type(p) == "RECORD" && is_string(get(p, "taskId"))) { sanitize_id(get(p, "taskId")) } else { "" };
+        let task_rows = if (task_id == "") { [] } else { photon.sqlite.query(DB, "SELECT t.thread_id, t.active_turn_id, t.last_event_sequence FROM projection_threads t JOIN projection_agent_threads at ON at.thread_id = t.thread_id WHERE at.agent_id = '" + agent_id + "' AND COALESCE(at.legacy_task_id, at.thread_id) = '" + task_id + "' AND at.archived_at IS NULL LIMIT 1") };
+        let trows = if (len(task_rows) > 0) { task_rows } else { photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' ORDER BY (thread_id = 'openbot-thread-' || '" + agent_id + "') DESC LIMIT 1") };
         let thread_id = "";
         let active_turn = null;
         let revision = 0;
@@ -6268,7 +6519,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id));
         let total = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
         let rows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 50");
-        let msgs = map(reverse(rows), fn(r) { json_parse(r.message_json ?? "{}"); });
+        let msgs = map(reverse(rows), fn(r) { let m = json_parse(r.message_json ?? "{}"); if (type(get(m, "trace")) == "RECORD") { if (!has(get(m, "trace"), "steps")) { m.trace.steps = []; } if (!has(get(m, "trace"), "endedAt")) { m.trace.endedAt = null; } } m });
         {
             conversation: {
                 agentId: agent_id,
@@ -6282,21 +6533,591 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         }
     }
 } else if (channel == "agent:tasks:start") {
-    {error: "agent:tasks:start not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let text_raw = get(prec, "text");
+    let text = if (is_string(text_raw)) { text_raw } else { "" };
+    let attach = get(prec, "attachmentDraftIds") ?? [];
+    let client_raw = get(prec, "clientMessageId");
+    let client = if (is_string(client_raw) && sanitize_id(client_raw) != "") { sanitize_id(client_raw) } else { null };
+    let tk_fit = fn(t) { if (len(t) > 120) { slice(t, 0, 119) + "…" } else { t } };
+    let title = "";
+    for (ln in split(text, "\n")) { if (title == "" && trim(ln) != "") { title = tk_fit(trim(ln)); } }
+    let tk_err = "";
+    if (aid == "") { tk_err = "agent:tasks:start requires agentId"; }
+    if (tk_err == "" && title == "") { tk_err = "agent:tasks:start requires text"; }
+    if (tk_err == "" && is_array(attach) && len(attach) > 0) { tk_err = "agent:tasks:start with attachment drafts not available in the Photon port (text only)"; }
+    if (tk_err == "") {
+        let arows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents WHERE agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(arows) == 0) { tk_err = "agent:tasks:start unknown agent: " + aid; }
+    }
+    if (tk_err == "") {
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND archived_at IS NULL");
+        let open_n = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        if (open_n >= 50) { tk_err = "agent:tasks:start thread limit reached (50 open tasks)"; }
+    }
+    seed_random(now_ms());
+    let tid = "openbot-thread-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let evid = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let cmd = "agent-thread:" + tid;
+    let seq = 0;
+    if (tk_err == "") {
+        try {
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'agent-thread',?3,'agent-thread.created',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [evid, cmd, tid, json_stringify({agentId: aid, origin: "user"})]);
+            let srows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(evid) + " LIMIT 1");
+            seq = if (len(srows) > 0) { srows[0].s ?? 0 } else { 0 };
+            photon.openbot.db_write("INSERT INTO projection_threads(thread_id,agent_id,title,active_turn_id,created_at,updated_at,last_event_sequence) VALUES (?1,?2,?3,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [tid, aid, title, seq]);
+            photon.openbot.db_write("INSERT INTO projection_agent_threads(thread_id,agent_id,legacy_task_id,origin,title,title_source,outcome,error,created_at,updated_at,archived_at,last_event_sequence,routine_id) VALUES (?1,?2,NULL,'user',?3,'auto',NULL,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),NULL,?4,NULL)", [tid, aid, title, seq]);
+            photon.openbot.db_write("INSERT INTO orchestration_command_receipts(command_id,accepted_at,first_sequence,last_sequence,result_json) VALUES (?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?2,'null')", [cmd, seq]);
+        } catch (e) { tk_err = "agent:tasks:start write failed in the Photon port"; }
+    }
+    if (tk_err != "") {
+        {error: tk_err}
+    } else {
+        let send_err = "";
+        let replay_tid = "";
+        try {
+            let receipt = photon.openbot.send_to_task(aid, tid, text, client);
+            let rt = get(receipt, "taskId") ?? null;
+            if (is_string(rt) && rt != "" && rt != tid) { replay_tid = sanitize_id(rt); }
+        } catch (e) { send_err = "agent:tasks:start could not queue the first message (photon.openbot.send_to_task host pending)"; }
+        if (send_err != "" || replay_tid != "") {
+            // Electron discard(task) on send failure / replay-to-existing-task:
+            let drop_tid = if (replay_tid != "") { tid } else { tid };
+            try {
+                photon.openbot.db_write("DELETE FROM orchestration_command_receipts WHERE command_id = ?1", ["agent-thread:" + drop_tid]);
+                photon.openbot.db_write("DELETE FROM orchestration_events WHERE command_id = ?1", ["agent-thread:" + drop_tid]);
+                photon.openbot.db_write("DELETE FROM projection_threads WHERE thread_id = ?1", [drop_tid]);
+            } catch (e) { send_err = "agent:tasks:start failed and discard cleanup failed"; }
+            if (send_err != "") {
+                {error: send_err}
+            } else {
+                // replayed to an earlier task with the same clientMessageId: return it
+                let use_tid = replay_tid;
+                let trows = photon.sqlite.query(DB, "SELECT t.thread_id, t.agent_id, t.title, t.origin, t.outcome, t.error, t.created_at, t.updated_at, t.archived_at, t.branch_source_thread_id, t.branch_source_message_id, t.branch_through_message_id, t.routine_id, th.active_turn_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.thread_id = " + sql_str(use_tid) + " LIMIT 1");
+                let qrows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id, d.created_at AS created_at, m.text AS msg_text FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND json_extract(m.message_json, '$.taskId') = " + sql_str(use_tid) + " AND d.status = 'queued' ORDER BY d.created_at ASC, d.delivery_id ASC");
+                let qmsgs = [];
+                for (qr in qrows) { qmsgs = push(qmsgs, {deliveryId: qr.delivery_id, text: slice(qr.msg_text ?? "", 0, 500), createdAt: qr.created_at}); }
+                let trow = trows[0];
+                let st = if (trow.archived_at != null) { "closed" } else if ((trow.active_turn_id ?? "") != "") { "running" } else if (len(qmsgs) > 0) { "queued" } else { "idle" };
+                {id: use_tid, agentId: aid, threadId: use_tid, origin: trow.origin, title: tk_fit(trow.title), state: st, outcome: trow.outcome ?? null, hold: null, activeTurnId: if ((trow.active_turn_id ?? "") == "" || trow.archived_at != null) { null } else { trow.active_turn_id }, progress: null, error: if (trow.outcome == "failed") { trow.error ?? null } else { null }, queuedMessages: qmsgs, createdAt: trow.created_at, updatedAt: trow.updated_at, closedAt: trow.archived_at ?? null, branch: null, routineId: trow.routine_id ?? null}
+            }
+        } else {
+            let trows = photon.sqlite.query(DB, "SELECT t.thread_id, t.agent_id, t.title, t.origin, t.outcome, t.error, t.created_at, t.updated_at, t.archived_at, t.branch_source_thread_id, t.branch_source_message_id, t.branch_through_message_id, t.routine_id, th.active_turn_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.thread_id = " + sql_str(tid) + " LIMIT 1");
+            let qrows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id, d.created_at AS created_at, m.text AS msg_text FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND json_extract(m.message_json, '$.taskId') = " + sql_str(tid) + " AND d.status = 'queued' ORDER BY d.created_at ASC, d.delivery_id ASC");
+            let qmsgs = [];
+            for (qr in qrows) { qmsgs = push(qmsgs, {deliveryId: qr.delivery_id, text: slice(qr.msg_text ?? "", 0, 500), createdAt: qr.created_at}); }
+            let trow = trows[0];
+            let st = if (trow.archived_at != null) { "closed" } else if ((trow.active_turn_id ?? "") != "") { "running" } else if (len(qmsgs) > 0) { "queued" } else { "idle" };
+            {id: tid, agentId: aid, threadId: tid, origin: trow.origin, title: tk_fit(trow.title), state: st, outcome: trow.outcome ?? null, hold: null, activeTurnId: if ((trow.active_turn_id ?? "") == "" || trow.archived_at != null) { null } else { trow.active_turn_id }, progress: null, error: if (trow.outcome == "failed") { trow.error ?? null } else { null }, queuedMessages: qmsgs, createdAt: trow.created_at, updatedAt: trow.updated_at, closedAt: trow.archived_at ?? null, branch: null, routineId: trow.routine_id ?? null}
+        }
+    }
+// @@ agent:tasks:run-queued-message  REPLACE honest stub (main.as:6305-6306)
+// Electron: AgentService.runQueuedMessageAsTask = tasks.create(agentId,
+//   delivery.text, "user") + MailboxStore.moveToTask (rewrite mailbox
+//   message taskId, persist event mailbox.task-assigned on aggregate
+//   mailbox/mailbox, prune older mailbox events/receipts) + remove the
+//   delivery's thread message from the home snapshot.
+// ASSUMES A2 host claim routing by mailbox taskId (see report §6): with the
+//   current daemon the moved delivery would be claimed against the home
+//   thread and fail lookup (delivery stays queued, engine logs).
+// Payload (parseRunQueuedMessageAsTask): {agentId, deliveryId}.
 } else if (channel == "agent:tasks:run-queued-message") {
-    {error: "agent:tasks:run-queued-message not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let did = sanitize_id(get(prec, "deliveryId") ?? "");
+    let tk_fit = fn(t) { if (len(t) > 120) { slice(t, 0, 119) + "…" } else { t } };
+    let tk_err = "";
+    if (aid == "" || did == "") { tk_err = "agent:tasks:run-queued-message requires agentId and deliveryId"; }
+    let drows = if (tk_err == "") { photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id, d.message_id AS message_id, d.status AS status, d.recipient_agent_id AS recipient, json_extract(d.delivery_json, '$.planContinuation.queued') AS planq, m.text AS msg_text, m.message_json AS message_json FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.delivery_id = " + sql_str(did) + " LIMIT 1") } else { [] };
+    let drow = if (len(drows) > 0) { drows[0] } else { null };
+    let mid = "";
+    let mtext = "";
+    if (tk_err == "" && drow == null) { tk_err = "agent:tasks:run-queued-message queued message unavailable"; }
+    if (tk_err == "") {
+        if (drow.recipient != aid || drow.status != "queued" || (drow.planq ?? 0) == 1) { tk_err = "agent:tasks:run-queued-message queued message unavailable"; }
+    }
+    if (tk_err == "") {
+        let mj = json_parse(drow.message_json ?? "{}");
+        let sender = get(mj, "sender") ?? {};
+        let skind = get(sender, "kind") ?? "";
+        mid = drow.message_id ?? "";
+        mtext = drow.msg_text ?? "";
+        if (skind != "user" || has(mj, "channelId") || has(mj, "messaging") || has(mj, "taskId")) { tk_err = "agent:tasks:run-queued-message queued message cannot move to a task"; }
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_deliveries WHERE message_id = " + sql_str(mid));
+        let dcnt = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        if (tk_err == "" && dcnt != 1) { tk_err = "agent:tasks:run-queued-message queued message cannot move to a task"; }
+    }
+    let title = "";
+    for (ln in split(mtext, "\n")) { if (title == "" && trim(ln) != "") { title = tk_fit(trim(ln)); } }
+    if (tk_err == "" && title == "") { tk_err = "agent:tasks:run-queued-message queued message text required for a title"; }
+    let home = "";
+    if (tk_err == "") {
+        let arows = photon.sqlite.query(DB, "SELECT agent_id, thread_id, json_extract(agent_json, '$.threadId') AS jtid FROM projection_agents WHERE agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(arows) == 0) { tk_err = "agent:tasks:run-queued-message unknown agent: " + aid; } else {
+            let h0 = arows[0].thread_id ?? "";
+            let h1 = arows[0].jtid ?? "";
+            home = if (h0 != "") { h0 } else if (h1 != "") { h1 } else { "openbot-thread-" + aid };
+        }
+    }
+    if (tk_err == "") {
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND archived_at IS NULL");
+        let open_n = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        if (open_n >= 50) { tk_err = "agent:tasks:run-queued-message thread limit reached (50 open tasks)"; }
+    }
+    seed_random(now_ms());
+    let tid = "openbot-thread-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let evid = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let cmd = "agent-thread:" + tid;
+    if (tk_err == "") {
+        try {
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'agent-thread',?3,'agent-thread.created',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [evid, cmd, tid, json_stringify({agentId: aid, origin: "user"})]);
+            let srows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(evid) + " LIMIT 1");
+            let seq = if (len(srows) > 0) { srows[0].s ?? 0 } else { 0 };
+            photon.openbot.db_write("INSERT INTO projection_threads(thread_id,agent_id,title,active_turn_id,created_at,updated_at,last_event_sequence) VALUES (?1,?2,?3,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [tid, aid, title, seq]);
+            photon.openbot.db_write("INSERT INTO projection_agent_threads(thread_id,agent_id,legacy_task_id,origin,title,title_source,outcome,error,created_at,updated_at,archived_at,last_event_sequence,routine_id) VALUES (?1,?2,NULL,'user',?3,'auto',NULL,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),NULL,?4,NULL)", [tid, aid, title, seq]);
+            photon.openbot.db_write("INSERT INTO orchestration_command_receipts(command_id,accepted_at,first_sequence,last_sequence,result_json) VALUES (?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?2,'null')", [cmd, seq]);
+            let counts = photon.sqlite.query(DB, "SELECT (SELECT COUNT(*) FROM projection_mailbox_messages) AS m, (SELECT COUNT(*) FROM projection_deliveries) AS d");
+            let mc = counts[0].m ?? 0;
+            let dc = counts[0].d ?? 0;
+            let mevid = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+            let mcmd = "mailbox:task-assigned:" + did;
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'mailbox','mailbox','mailbox.task-assigned',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?3)", [mevid, mcmd, json_stringify({messages: mc, deliveries: dc})]);
+            let mrows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(mevid) + " LIMIT 1");
+            let mseq = if (len(mrows) > 0) { mrows[0].s ?? 0 } else { 0 };
+            photon.openbot.db_write("DELETE FROM orchestration_command_receipts WHERE command_id IN (SELECT command_id FROM orchestration_events WHERE aggregate_type = 'mailbox' AND aggregate_id = 'mailbox' AND sequence < ?1)", [mseq]);
+            photon.openbot.db_write("DELETE FROM orchestration_events WHERE aggregate_type = 'mailbox' AND aggregate_id = 'mailbox' AND sequence < ?1", [mseq]);
+            photon.openbot.db_write("UPDATE projection_mailbox_messages SET message_json = json_set(message_json, '$.taskId', ?1), last_event_sequence = ?2 WHERE message_id = ?3", [tid, mseq, mid]);
+            let prows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_queue_state WHERE paused = 1 AND agent_id <> '__mailbox__'");
+            let plist = ["__mailbox__"];
+            for (pr in prows) { plist = push(plist, pr.agent_id); }
+            photon.openbot.db_write("DELETE FROM projection_queue_state WHERE agent_id NOT IN (SELECT value FROM json_each(?1))", [json_stringify(plist)]);
+            photon.openbot.db_write("INSERT INTO projection_queue_state(agent_id,paused,metadata_json,last_event_sequence) VALUES ('__mailbox__',0,'{}',?1) ON CONFLICT(agent_id) DO UPDATE SET paused = excluded.paused, metadata_json = excluded.metadata_json, last_event_sequence = excluded.last_event_sequence WHERE projection_queue_state.paused IS NOT excluded.paused OR projection_queue_state.metadata_json IS NOT excluded.metadata_json", [mseq]);
+            for (pr in prows) {
+                photon.openbot.db_write("INSERT INTO projection_queue_state(agent_id,paused,metadata_json,last_event_sequence) VALUES (?1,1,'{}',?2) ON CONFLICT(agent_id) DO UPDATE SET paused = excluded.paused, metadata_json = excluded.metadata_json, last_event_sequence = excluded.last_event_sequence WHERE projection_queue_state.paused IS NOT excluded.paused OR projection_queue_state.metadata_json IS NOT excluded.metadata_json", [pr.agent_id, mseq]);
+            }
+            photon.openbot.db_write("DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2", [home, did]);
+            photon.openbot.db_write("DELETE FROM projection_attachments WHERE owner_kind = 'thread-message' AND owner_id = ?1", [home + ":" + did]);
+            photon.openbot.db_write("INSERT INTO orchestration_command_receipts(command_id,accepted_at,first_sequence,last_sequence,result_json) VALUES (?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?2,'null')", [mcmd, mseq]);
+        } catch (e) { tk_err = "agent:tasks:run-queued-message write failed in the Photon port"; }
+    }
+    if (tk_err != "") {
+        {error: tk_err}
+    } else {
+        let trows = photon.sqlite.query(DB, "SELECT t.thread_id, t.agent_id, t.title, t.origin, t.outcome, t.error, t.created_at, t.updated_at, t.archived_at, t.branch_source_thread_id, t.branch_source_message_id, t.branch_through_message_id, t.routine_id, th.active_turn_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.thread_id = " + sql_str(tid) + " LIMIT 1");
+        let qrows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id, d.created_at AS created_at, m.text AS msg_text FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND json_extract(m.message_json, '$.taskId') = " + sql_str(tid) + " AND d.status = 'queued' ORDER BY d.created_at ASC, d.delivery_id ASC");
+        let qmsgs = [];
+        for (qr in qrows) { qmsgs = push(qmsgs, {deliveryId: qr.delivery_id, text: slice(qr.msg_text ?? "", 0, 500), createdAt: qr.created_at}); }
+        let trow = trows[0];
+        let st = if (trow.archived_at != null) { "closed" } else if ((trow.active_turn_id ?? "") != "") { "running" } else if (len(qmsgs) > 0) { "queued" } else { "idle" };
+        {id: tid, agentId: aid, threadId: tid, origin: trow.origin, title: tk_fit(trow.title), state: st, outcome: trow.outcome ?? null, hold: null, activeTurnId: if ((trow.active_turn_id ?? "") == "" || trow.archived_at != null) { null } else { trow.active_turn_id }, progress: null, error: if (trow.outcome == "failed") { trow.error ?? null } else { null }, queuedMessages: qmsgs, createdAt: trow.created_at, updatedAt: trow.updated_at, closedAt: trow.archived_at ?? null, branch: null, routineId: trow.routine_id ?? null}
+    }
+// @@ agent:tasks:branch  REPLACE honest stub (main.as:6307-6308)
+// Electron: AgentTasks.#branch + AgentThreadStore.branchSource/branch:
+//   source = home thread (taskId null) or task thread; message must be a
+//   completed assistant message with group_start; copies every message with
+//   (group_start,group_first,group_id) <= chosen group tuple, fresh ids,
+//   replyTo remapped, delivery/reaction(s) stripped; dispatch events
+//   agent-thread.branched + thread.branched under command
+//   agent-thread-branch:<agentId>:<requestId> (idempotent via receipt).
+//   Branch title: home -> taskTitle(last user text) or "Branch"; task ->
+//   branchTitle(sourceTitle minus trailing " #N" when auto-branch, titles).
+// Subset deviations: attachment FILES are not staged-copied (attachment
+//   rows/objects copied, paths shared with source); writes are sequential
+//   db_write calls (slow on very long threads). Group cols: source values
+//   copied with group_first recomputed (earliest-created member's new
+//   ordinal) and single-message group_id remapped — proven equal to
+//   Electron whole-thread refresh on a 1099-message lab branch.
+// Payload (parseBranchAgentTask): {agentId, taskId|null, messageId, requestId}.
 } else if (channel == "agent:tasks:branch") {
-    {error: "agent:tasks:branch not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let mid = sanitize_id(get(prec, "messageId") ?? "");
+    let req_raw = get(prec, "requestId");
+    let req = if (is_string(req_raw)) { sanitize_id(req_raw) } else { "" };
+    let task_raw = get(prec, "taskId");
+    let src_task_id = if (task_raw == null) { null } else if (is_string(task_raw)) { sanitize_id(task_raw) } else { "!" };
+    let tk_fit = fn(t) { if (len(t) > 120) { slice(t, 0, 119) + "…" } else { t } };
+    let tk_err = "";
+    if (aid == "" || mid == "") { tk_err = "agent:tasks:branch requires agentId and messageId"; }
+    if (tk_err == "" && req == "") { tk_err = "agent:tasks:branch requires requestId"; }
+    if (tk_err == "" && src_task_id == "!") { tk_err = "agent:tasks:branch invalid taskId"; }
+    if (tk_err == "" && src_task_id != null && src_task_id == "") { tk_err = "agent:tasks:branch invalid taskId"; }
+    let home = "";
+    if (tk_err == "") {
+        let arows = photon.sqlite.query(DB, "SELECT agent_id, thread_id, json_extract(agent_json, '$.threadId') AS jtid FROM projection_agents WHERE agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(arows) == 0) { tk_err = "agent:tasks:branch unknown agent: " + aid; } else {
+            let h0 = arows[0].thread_id ?? "";
+            let h1 = arows[0].jtid ?? "";
+            home = if (h0 != "") { h0 } else if (h1 != "") { h1 } else { "openbot-thread-" + aid };
+        }
+    }
+    let bcmd = "agent-thread-branch:" + aid + ":" + req;
+    let existing_tid = "";
+    if (tk_err == "") {
+        let rrows = photon.sqlite.query(DB, "SELECT result_json FROM orchestration_command_receipts WHERE command_id = " + sql_str(bcmd) + " LIMIT 1");
+        if (len(rrows) > 0) {
+            let res = json_parse(rrows[0].result_json ?? "{}");
+            let rt = get(res, "threadId") ?? "";
+            if (is_string(rt) && rt != "") {
+                let erows = photon.sqlite.query(DB, "SELECT thread_id FROM projection_agent_threads WHERE thread_id = " + sql_str(sanitize_id(rt)) + " AND agent_id = " + sql_str(aid) + " LIMIT 1");
+                if (len(erows) > 0) { existing_tid = sanitize_id(rt); } else { tk_err = "agent:tasks:branch requestId already used for a deleted branch"; }
+            }
+        }
+    }
+    let src_thread = home;
+    let src_title = null;
+    let src_is_home = true;
+    if (tk_err == "" && existing_tid == "" && src_task_id != null) {
+        let trows = photon.sqlite.query(DB, "SELECT thread_id, agent_id, title, title_source, branch_source_thread_id FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND (legacy_task_id = " + sql_str(src_task_id) + " OR (legacy_task_id IS NULL AND thread_id = " + sql_str(src_task_id) + ")) LIMIT 1");
+        if (len(trows) == 0) { tk_err = "agent:tasks:branch source task not found"; } else {
+            src_thread = trows[0].thread_id;
+            src_is_home = false;
+            let stitle = trows[0].title ?? "";
+            if ((trows[0].branch_source_thread_id ?? null) != null && trows[0].title_source == "auto") {
+                let cut = -1;
+                let idx = 0;
+                for (ch in stitle) {
+                    if (ch == "#" && idx > 0 && slice(stitle, idx - 1, 1) == " ") { cut = idx - 1; }
+                    idx = idx + 1;
+                }
+                if (cut >= 0) {
+                    let suf = slice(stitle, cut + 2, len(stitle) - cut - 2);
+                    let digits_ok = len(suf) >= 1 && len(suf) <= 4;
+                    for (ch in suf) { if (!contains("0123456789", ch)) { digits_ok = false; } }
+                    if (digits_ok) { stitle = slice(stitle, 0, cut); }
+                }
+            }
+            src_title = stitle;
+        }
+    }
+    if (tk_err == "" && existing_tid == "") {
+        let throws = photon.sqlite.query(DB, "SELECT active_turn_id FROM projection_threads WHERE thread_id = " + sql_str(src_thread) + " LIMIT 1");
+        let aturn = if (len(throws) > 0) { throws[0].active_turn_id ?? null } else { null };
+        if (aturn != null && aturn != "") { tk_err = "agent:tasks:branch source is busy"; }
+        if (tk_err == "" && !src_is_home) {
+            let lrows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND json_extract(m.message_json, '$.taskId') = " + sql_str(src_task_id) + " AND d.status IN ('starting', 'running') LIMIT 1");
+            if (len(lrows) > 0) { tk_err = "agent:tasks:branch source is busy"; }
+        }
+    }
+    if (tk_err == "") {
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND archived_at IS NULL");
+        let open_n = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        if (open_n >= 50) { tk_err = "agent:tasks:branch thread limit reached (50 open tasks)"; }
+    }
+    let srows = [];
+    let chosen = null;
+    if (tk_err == "" && existing_tid == "") {
+        let chrows = photon.sqlite.query(DB, "SELECT message_id, group_start, group_first, group_id FROM projection_thread_messages WHERE thread_id = " + sql_str(src_thread) + " AND message_id = " + sql_str(mid) + " AND author = 'assistant' AND status <> 'streaming' AND group_start IS NOT NULL LIMIT 1");
+        if (len(chrows) == 0) { tk_err = "agent:tasks:branch message not found"; } else {
+            chosen = chrows[0];
+            srows = photon.sqlite.query(DB, "SELECT message_id, turn_id, author, status, item_type, created_at, message_json, group_start, group_first, group_id, turn_rank FROM projection_thread_messages WHERE thread_id = " + sql_str(src_thread) + " AND (group_start, group_first, group_id) <= (" + sql_str(chosen.group_start) + ", " + str(chosen.group_first ?? 0) + ", " + sql_str(chosen.group_id) + ") ORDER BY ordinal ASC, message_id ASC");
+            if (len(srows) == 0) { tk_err = "agent:tasks:branch message not found"; }
+        }
+    }
+    let btitle = "";
+    if (tk_err == "" && existing_tid == "") {
+        if (src_title == null) {
+            let last_user_text = "";
+            for (sr in srows) {
+                let mj0 = json_parse(sr.message_json ?? "{}");
+                if ((sr.author ?? "") == "user") { last_user_text = get(mj0, "text") ?? ""; }
+            }
+            for (ln in split(last_user_text, "\n")) { if (btitle == "" && trim(ln) != "") { btitle = tk_fit(trim(ln)); } }
+            if (btitle == "") { btitle = "Branch"; }
+        } else {
+            let room = 114;
+            let prefix = if (len(src_title) > room) { slice(src_title, 0, room - 1) + "… #" } else { src_title + " #" };
+            let lastn = 1;
+            let trows2 = photon.sqlite.query(DB, "SELECT title FROM projection_agent_threads WHERE agent_id = " + sql_str(aid));
+            for (tr in trows2) {
+                let tt = tr.title ?? "";
+                if (starts_with(tt, prefix)) {
+                    let suf = slice(tt, len(prefix), len(tt) - len(prefix));
+                    let digits_ok = len(suf) >= 1 && len(suf) <= 4;
+                    for (ch in suf) { if (!contains("0123456789", ch)) { digits_ok = false; } }
+                    if (digits_ok) {
+                        let n = 0;
+                        for (ch in suf) { n = n * 10 + (index_of("0123456789", ch) ?? 0); }
+                        if (n > lastn) { lastn = n; }
+                    }
+                }
+            }
+            btitle = prefix + str(lastn + 1);
+        }
+    }
+    seed_random(now_ms());
+    let tid = "openbot-thread-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let tk_started = false;
+    if (tk_err == "" && existing_tid == "") {
+        tk_started = true;
+        try {
+            let idmap = {};
+            let copies = [];
+            let first_ord = {};
+            let best_created = {};
+            let sidx = 0;
+            for (sr in srows) {
+                let oid = sr.message_id ?? "";
+                let nid = "msg-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+                idmap[oid] = nid;
+                let gid0 = sr.group_id ?? "";
+                let created0 = sr.created_at ?? "";
+                if (!has(first_ord, gid0) || created0 < (best_created[gid0] ?? "")) {
+                    best_created[gid0] = created0;
+                    first_ord[gid0] = sidx;
+                }
+                sidx = sidx + 1;
+            }
+            sidx = 0;
+            for (sr in srows) {
+                let mj = json_parse(sr.message_json ?? "{}");
+                let cp = {};
+                for (k in mj) {
+                    if (!(k == "delivery" || k == "reaction" || k == "reactions" || k == "replyToMessageId")) { cp[k] = get(mj, k); }
+                }
+                cp["id"] = get(idmap, sr.message_id ?? "") ?? (sr.message_id ?? "");
+                let rt0 = get(mj, "replyToMessageId");
+                if (is_string(rt0) && has(idmap, rt0)) { cp["replyToMessageId"] = get(idmap, rt0); }
+                copies = push(copies, cp);
+                sidx = sidx + 1;
+            }
+            let snap = {agentId: aid, threadId: tid, activeTurnId: null, revision: 0, messages: copies};
+            let ev_a = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+            let ev_b = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'agent-thread',?3,'agent-thread.branched',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [ev_a, bcmd, tid, json_stringify({agentId: aid, origin: "user", sourceThreadId: src_thread, sourceMessageId: mid})]);
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'thread',?3,'thread.branched',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [ev_b, bcmd, tid, json_stringify({detail: {sourceThreadId: src_thread, sourceMessageId: mid}, snapshot: snap, recovery: {turnProviderSessionIds: {}}})]);
+            let sarows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(ev_a) + " LIMIT 1");
+            let sbrows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(ev_b) + " LIMIT 1");
+            let seq_a = if (len(sarows) > 0) { sarows[0].s ?? 0 } else { 0 };
+            let seq_b = if (len(sbrows) > 0) { sbrows[0].s ?? 0 } else { 0 };
+            photon.openbot.db_write("INSERT INTO projection_threads(thread_id,agent_id,title,active_turn_id,created_at,updated_at,last_event_sequence) VALUES (?1,?2,?3,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [tid, aid, btitle, seq_b]);
+            sidx = 0;
+            for (sr in srows) {
+                let cp2 = copies[sidx];
+                let turn0 = sr.turn_id ?? null;
+                let is_single = turn0 == null || turn0 == "";
+                let ngid = if (is_single) { "message:" + (cp2.id ?? "") } else { sr.group_id ?? "" };
+                let gfirst = if (is_single) { sidx } else { get(first_ord, sr.group_id ?? "") ?? sidx };
+                photon.openbot.db_write("INSERT INTO projection_thread_messages(thread_id,message_id,turn_id,author,status,item_type,created_at,ordinal,message_json,last_event_sequence,group_start,group_first,group_id,turn_rank) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", [tid, cp2.id, turn0, sr.author, sr.status, sr.item_type, sr.created_at, sidx, json_stringify(cp2), seq_b, sr.group_start, gfirst, ngid, sr.turn_rank]);
+                let arows2 = photon.sqlite.query(DB, "SELECT attachment_id, name, metadata_json, created_at FROM projection_attachments WHERE owner_kind = 'thread-message' AND owner_id = " + sql_str(src_thread + ":" + (sr.message_id ?? "")) + " ORDER BY attachment_id ASC");
+                let aj = 0;
+                for (ar2 in arows2) {
+                    photon.openbot.db_write("INSERT INTO projection_attachments(attachment_id,owner_kind,owner_id,name,path,metadata_json,created_at,last_event_sequence) VALUES (?1,'thread-message',?2,?3,'',?4,?5,?6)", [tid + ":" + (cp2.id ?? "") + ":" + str(aj), tid + ":" + (cp2.id ?? ""), ar2.name, ar2.metadata_json, ar2.created_at, seq_b]);
+                    aj = aj + 1;
+                }
+                sidx = sidx + 1;
+            }
+            let lrows = photon.sqlite.query(DB, "SELECT message_id FROM projection_thread_messages WHERE thread_id = " + sql_str(tid) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 1");
+            let through_id = if (len(lrows) > 0) { lrows[0].message_id ?? "" } else { "" };
+            if (through_id == "") { tk_err = "agent:tasks:branch needs at least one message"; }
+            if (tk_err == "") {
+                photon.openbot.db_write("INSERT INTO projection_agent_threads(thread_id,agent_id,legacy_task_id,origin,title,title_source,outcome,error,created_at,updated_at,archived_at,last_event_sequence,branch_source_thread_id,branch_source_message_id,branch_through_message_id) VALUES (?1,?2,NULL,'user',?3,'auto',NULL,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),NULL,?4,?5,?6,?7)", [tid, aid, btitle, seq_a, src_thread, mid, through_id]);
+                photon.openbot.db_write("INSERT INTO orchestration_command_receipts(command_id,accepted_at,first_sequence,last_sequence,result_json) VALUES (?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?3,?4)", [bcmd, seq_a, seq_b, json_stringify({threadId: tid})]);
+            }
+        } catch (e) { tk_err = "agent:tasks:branch write failed in the Photon port"; }
+    }
+    if (tk_err != "" && existing_tid == "" && tk_started) {
+        try {
+            photon.openbot.db_write("DELETE FROM orchestration_command_receipts WHERE command_id = ?1", [bcmd]);
+            photon.openbot.db_write("DELETE FROM orchestration_events WHERE command_id = ?1", [bcmd]);
+            photon.openbot.db_write("DELETE FROM projection_threads WHERE thread_id = ?1", [tid]);
+        } catch (e) { tk_err = tk_err; }
+        {error: tk_err}
+    } else {
+        let use_tid = if (existing_tid != "") { existing_tid } else { tid };
+        let trows = photon.sqlite.query(DB, "SELECT t.thread_id, t.agent_id, t.title, t.origin, t.outcome, t.error, t.created_at, t.updated_at, t.archived_at, t.branch_source_thread_id, t.branch_source_message_id, t.branch_through_message_id, t.routine_id, th.active_turn_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.thread_id = " + sql_str(use_tid) + " LIMIT 1");
+        let qrows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id, d.created_at AS created_at, m.text AS msg_text FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND json_extract(m.message_json, '$.taskId') = " + sql_str(use_tid) + " AND d.status = 'queued' ORDER BY d.created_at ASC, d.delivery_id ASC");
+        let qmsgs = [];
+        for (qr in qrows) { qmsgs = push(qmsgs, {deliveryId: qr.delivery_id, text: slice(qr.msg_text ?? "", 0, 500), createdAt: qr.created_at}); }
+        let trow = trows[0];
+        let branch_obj = null;
+        if ((trow.branch_source_thread_id ?? null) != null) {
+            let src_tid2 = trow.branch_source_thread_id;
+            if (src_tid2 == home) {
+                branch_obj = {sourceTaskId: null, sourceTitle: null, sourceMessageId: trow.branch_source_message_id, throughMessageId: trow.branch_through_message_id};
+            } else {
+                let srows2 = photon.sqlite.query(DB, "SELECT thread_id, title, COALESCE(legacy_task_id, thread_id) AS task_id FROM projection_agent_threads WHERE thread_id = " + sql_str(src_tid2) + " LIMIT 1");
+                if (len(srows2) > 0) {
+                    branch_obj = {sourceTaskId: srows2[0].task_id, sourceTitle: tk_fit(srows2[0].title ?? ""), sourceMessageId: trow.branch_source_message_id, throughMessageId: trow.branch_through_message_id};
+                } else {
+                    branch_obj = {sourceTaskId: src_tid2, sourceTitle: null, sourceMessageId: trow.branch_source_message_id, throughMessageId: trow.branch_through_message_id};
+                }
+            }
+        }
+        let st = if (trow.archived_at != null) { "closed" } else if ((trow.active_turn_id ?? "") != "") { "running" } else if (len(qmsgs) > 0) { "queued" } else { "idle" };
+        {id: use_tid, agentId: aid, threadId: use_tid, origin: trow.origin, title: tk_fit(trow.title), state: st, outcome: trow.outcome ?? null, hold: null, activeTurnId: if ((trow.active_turn_id ?? "") == "" || trow.archived_at != null) { null } else { trow.active_turn_id }, progress: null, error: if (trow.outcome == "failed") { trow.error ?? null } else { null }, queuedMessages: qmsgs, createdAt: trow.created_at, updatedAt: trow.updated_at, closedAt: trow.archived_at ?? null, branch: branch_obj, routineId: trow.routine_id ?? null}
+    }
+// @@ agent:tasks:stop  REPLACE honest stub (main.as:6309-6310)
+// Electron: cancel queued task messages + interrupt the active turn in the
+//   provider process (no direct store write; outcome is set on turn-end).
+// Photon stopped-app subset: a live turn cannot be interrupted (same posture
+//   as agent:interrupt @main.as:1240) and queued work cannot be cancelled
+//   (no mailbox-cancel host). Stopping an idle task with no queued/held work
+//   is a truthful no-op (decodeVoid). Payload: {agentId, taskId}.
 } else if (channel == "agent:tasks:stop") {
-    {error: "agent:tasks:stop not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let tid = sanitize_id(get(prec, "taskId") ?? "");
+    let tk_err = "";
+    if (aid == "" || tid == "") { tk_err = "agent:tasks:stop requires agentId and taskId"; }
+    let throws = if (tk_err == "") { photon.sqlite.query(DB, "SELECT th.active_turn_id AS aturn, t.thread_id AS thread_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.agent_id = " + sql_str(aid) + " AND (t.legacy_task_id = " + sql_str(tid) + " OR (t.legacy_task_id IS NULL AND t.thread_id = " + sql_str(tid) + ")) LIMIT 1") } else { [] };
+    if (tk_err == "" && len(throws) == 0) { tk_err = "agent:tasks:stop task not found"; }
+    if (tk_err == "" && (throws[0].aturn ?? null) != null && throws[0].aturn != "") { tk_err = "agent:tasks:stop cannot interrupt a live Electron turn from the Photon port (stopped-app model)"; }
+    if (tk_err == "") {
+        let brows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND (json_extract(m.message_json, '$.taskId') = " + sql_str(tid) + " OR json_extract(m.message_json, '$.senderTaskId') = " + sql_str(tid) + ") AND d.status IN ('queued', 'starting', 'running') LIMIT 1");
+        if (len(brows) > 0) { tk_err = "agent:tasks:stop with queued task messages not available in the Photon port (stopped-app model)"; }
+    }
+    if (tk_err != "") { {error: tk_err} } else { null }
+// @@ agent:tasks:close  REPLACE honest stub (main.as:6311-6312)
+// Electron: AgentService.closeTask waits for turn-end, returns task answers,
+//   stops queued work, errors if still busy, then AgentThreadStore.close =
+//   direct SQL archived_at=now (NO event, LES unchanged). Photon subset:
+//   idle tasks only (live turn / queued work -> honest error, above).
+//   Payload {agentId, taskId}; decodeVoid.
 } else if (channel == "agent:tasks:close") {
-    {error: "agent:tasks:close not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let tid = sanitize_id(get(prec, "taskId") ?? "");
+    let tk_err = "";
+    if (aid == "" || tid == "") { tk_err = "agent:tasks:close requires agentId and taskId"; }
+    let throws = if (tk_err == "") { photon.sqlite.query(DB, "SELECT th.active_turn_id AS aturn FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.agent_id = " + sql_str(aid) + " AND (t.legacy_task_id = " + sql_str(tid) + " OR (t.legacy_task_id IS NULL AND t.thread_id = " + sql_str(tid) + ")) LIMIT 1") } else { [] };
+    if (tk_err == "" && len(throws) == 0) { tk_err = "agent:tasks:close task not found"; }
+    if (tk_err == "" && (throws[0].aturn ?? null) != null && throws[0].aturn != "") { tk_err = "agent:tasks:close task is still running"; }
+    if (tk_err == "") {
+        let brows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND json_extract(m.message_json, '$.taskId') = " + sql_str(tid) + " AND d.status IN ('queued', 'starting', 'running') LIMIT 1");
+        if (len(brows) > 0) { tk_err = "agent:tasks:close task is still running"; }
+    }
+    if (tk_err == "") {
+        try {
+            photon.openbot.db_write("UPDATE projection_agent_threads SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE (legacy_task_id = ?1 OR (legacy_task_id IS NULL AND thread_id = ?2)) AND archived_at IS NULL", [tid, tid]);
+        } catch (e) { tk_err = "agent:tasks:close write failed in the Photon port"; }
+    }
+    if (tk_err != "") { {error: tk_err} } else { null }
+// @@ agent:tasks:reopen  REPLACE honest stub (main.as:6313-6314)
+// Electron: AgentTasks.reopen (room check when closed) +
+//   AgentThreadStore.reopen = direct SQL archived_at=NULL (NO event).
+//   Payload {agentId, taskId}; decodeVoid.
 } else if (channel == "agent:tasks:reopen") {
-    {error: "agent:tasks:reopen not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let tid = sanitize_id(get(prec, "taskId") ?? "");
+    let tk_err = "";
+    if (aid == "" || tid == "") { tk_err = "agent:tasks:reopen requires agentId and taskId"; }
+    let trows = if (tk_err == "") { photon.sqlite.query(DB, "SELECT archived_at FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND (legacy_task_id = " + sql_str(tid) + " OR (legacy_task_id IS NULL AND thread_id = " + sql_str(tid) + ")) LIMIT 1") } else { [] };
+    if (tk_err == "" && len(trows) == 0) { tk_err = "agent:tasks:reopen task not found"; }
+    if (tk_err == "" && (trows[0].archived_at ?? null) != null) {
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND archived_at IS NULL");
+        let open_n = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        if (open_n >= 50) { tk_err = "agent:tasks:reopen thread limit reached (50 open tasks)"; }
+    }
+    if (tk_err == "") {
+        try {
+            photon.openbot.db_write("UPDATE projection_agent_threads SET archived_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE (legacy_task_id = ?1 OR (legacy_task_id IS NULL AND thread_id = ?2))", [tid, tid]);
+        } catch (e) { tk_err = "agent:tasks:reopen write failed in the Photon port"; }
+    }
+    if (tk_err != "") { {error: tk_err} } else { null }
+// @@ agent:tasks:rename  REPLACE honest stub (main.as:6315-6316)
+// Electron: AgentThreadStore.rename dispatches agent-thread.renamed
+//   (payload {}) then UPDATE title, title_source='user', LES=seq.
+//   Title validated by agentThreadTitle (trim, 1..120). Payload
+//   {agentId, taskId, title}; decodeVoid.
 } else if (channel == "agent:tasks:rename") {
-    {error: "agent:tasks:rename not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let tid = sanitize_id(get(prec, "taskId") ?? "");
+    let title_raw = get(prec, "title");
+    let title = if (is_string(title_raw)) { trim(title_raw) } else { "" };
+    let tk_err = "";
+    if (aid == "" || tid == "") { tk_err = "agent:tasks:rename requires agentId and taskId"; }
+    if (tk_err == "" && (title == "" || len(title) > 120)) { tk_err = "agent:tasks:rename invalid title"; }
+    if (tk_err == "") {
+        let trows = photon.sqlite.query(DB, "SELECT thread_id FROM projection_agent_threads WHERE agent_id = " + sql_str(aid) + " AND (legacy_task_id = " + sql_str(tid) + " OR (legacy_task_id IS NULL AND thread_id = " + sql_str(tid) + ")) LIMIT 1");
+        if (len(trows) == 0) { tk_err = "agent:tasks:rename task not found"; }
+    }
+    seed_random(now_ms());
+    let evid = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let cmd = "agent-thread-renamed:" + tid + ":" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    if (tk_err == "") {
+        try {
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'agent-thread',?3,'agent-thread.renamed',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'{}')", [evid, cmd, tid]);
+            let srows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(evid) + " LIMIT 1");
+            let seq = if (len(srows) > 0) { srows[0].s ?? 0 } else { 0 };
+            photon.openbot.db_write("UPDATE projection_agent_threads SET title = ?1, title_source = 'user', last_event_sequence = ?2 WHERE thread_id = ?3", [title, seq, tid]);
+            photon.openbot.db_write("INSERT INTO orchestration_command_receipts(command_id,accepted_at,first_sequence,last_sequence,result_json) VALUES (?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?2,'null')", [cmd, seq]);
+        } catch (e) { tk_err = "agent:tasks:rename write failed in the Photon port"; }
+    }
+    if (tk_err != "") { {error: tk_err} } else { null }
+// @@ agent:tasks:delete  REPLACE honest stub (main.as:6317-6318)
+// Electron: AgentService.deleteTask rejects live turns / busy lanes, closes
+//   if open, returns+cancels lane messages, deletes lane mailbox messages
+//   (teammate answers kept), then AgentThreadStore.delete dispatches
+//   agent-thread.deleted (aggregate agent-threads/<agentId>, payload
+//   {threadIds:[tid]}) and deleteThreadRows (aggregate histories for
+//   agent-task/agent-thread/thread, thread-message attachments, thread row
+//   cascading agent_threads/messages/activities).
+// Photon subset: live-turn or any queued/starting/running lane or held
+//   senderTaskId work -> honest error (no mailbox-cancel host). Managed
+//   files on disk are not deleted (Electron deleteTaskMessages does).
+//   Payload {agentId, taskId}; decodeVoid.
 } else if (channel == "agent:tasks:delete") {
-    {error: "agent:tasks:delete not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let tid = sanitize_id(get(prec, "taskId") ?? "");
+    let tk_err = "";
+    if (aid == "" || tid == "") { tk_err = "agent:tasks:delete requires agentId and taskId"; }
+    let throws = if (tk_err == "") { photon.sqlite.query(DB, "SELECT th.active_turn_id AS aturn, t.thread_id AS thread_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.agent_id = " + sql_str(aid) + " AND (t.legacy_task_id = " + sql_str(tid) + " OR (t.legacy_task_id IS NULL AND t.thread_id = " + sql_str(tid) + ")) LIMIT 1") } else { [] };
+    let real_tid = "";
+    if (tk_err == "" && len(throws) == 0) { tk_err = "agent:tasks:delete task not found"; }
+    if (tk_err == "") {
+        real_tid = throws[0].thread_id ?? tid;
+        if ((throws[0].aturn ?? null) != null && throws[0].aturn != "") { tk_err = "agent:tasks:delete task is still running"; }
+    }
+    if (tk_err == "") {
+        let brows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND (json_extract(m.message_json, '$.taskId') = " + sql_str(tid) + " OR json_extract(m.message_json, '$.senderTaskId') = " + sql_str(tid) + ") AND d.status IN ('queued', 'starting', 'running') LIMIT 1");
+        if (len(brows) > 0) { tk_err = "agent:tasks:delete task is still running"; }
+    }
+    seed_random(now_ms());
+    let evid = "evt-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    let cmd = "agent-thread-deleted:" + real_tid + ":" + str(random_int(100000, 999999999)) + "-" + str(random_int(100000, 999999999));
+    if (tk_err == "") {
+        try {
+            // lane mailbox messages first (deliveries cascade via FK; teammate answers kept)
+            photon.openbot.db_write("DELETE FROM projection_mailbox_idempotency WHERE message_id IN (SELECT message_id FROM projection_mailbox_messages WHERE json_extract(message_json, '$.taskId') = ?1 AND NOT (sender_kind = 'agent' AND sender_agent_id <> ?2))", [tid, aid]);
+            photon.openbot.db_write("DELETE FROM projection_mailbox_messages WHERE json_extract(message_json, '$.taskId') = ?1 AND NOT (sender_kind = 'agent' AND sender_agent_id <> ?2)", [tid, aid]);
+            photon.openbot.db_write("INSERT INTO orchestration_events(event_id,command_id,aggregate_type,aggregate_id,event_type,occurred_at,payload_json) VALUES (?1,?2,'agent-threads',?3,'agent-thread.deleted',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)", [evid, cmd, aid, json_stringify({threadIds: [real_tid]})]);
+            let srows = photon.sqlite.query(DB, "SELECT sequence AS s FROM orchestration_events WHERE event_id = " + sql_str(evid) + " LIMIT 1");
+            let seq = if (len(srows) > 0) { srows[0].s ?? 0 } else { 0 };
+            photon.openbot.db_write("DELETE FROM orchestration_command_receipts WHERE command_id IN (SELECT DISTINCT command_id FROM orchestration_events WHERE (aggregate_type = 'agent-task' AND aggregate_id = ?1) OR (aggregate_type = 'agent-thread' AND aggregate_id = ?2) OR (aggregate_type = 'thread' AND aggregate_id = ?3))", [tid, real_tid, real_tid]);
+            photon.openbot.db_write("DELETE FROM orchestration_events WHERE (aggregate_type = 'agent-task' AND aggregate_id = ?1) OR (aggregate_type = 'agent-thread' AND aggregate_id = ?2) OR (aggregate_type = 'thread' AND aggregate_id = ?3)", [tid, real_tid, real_tid]);
+            photon.openbot.db_write("DELETE FROM projection_attachments WHERE owner_kind = 'thread-message' AND owner_id >= ?1 AND owner_id < ?2", [real_tid + ":", real_tid + ";"]);
+            photon.openbot.db_write("DELETE FROM projection_threads WHERE thread_id = ?1", [real_tid]);
+            photon.openbot.db_write("INSERT INTO orchestration_command_receipts(command_id,accepted_at,first_sequence,last_sequence,result_json) VALUES (?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?2,?2,'null')", [cmd, seq]);
+        } catch (e) { tk_err = "agent:tasks:delete write failed in the Photon port"; }
+    }
+    if (tk_err != "") { {error: tk_err} } else { null }
+// @@ agent:tasks:compact-context  REPLACE honest stub (main.as:6334-6335)
+// Electron: requires an active provider session for the task thread and
+//   reserves/requests provider compaction (AgentService.compactTaskContext).
+//   Photon has no provider-session compaction host (cf. the existing
+//   agent:compact-context / channels compact-availability posture) — honest
+//   error, unchanged. Payload {agentId, taskId}; decodeVoid.
 } else if (channel == "agent:tasks:mark-read") {
     let raw = args[0] ?? {};
     let p = arg_payload(raw);
@@ -6314,22 +7135,433 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     }
 } else if (channel == "agent:tasks:compact-context") {
     {error: "agent:tasks:compact-context not available in the Photon port (local mode)"}
-
-// --- agent:channels:* ---
 } else if (channel == "agent:channels:read") {
-    {error: "agent:channels:read not available in the Photon port (local mode)"}
+    // REAL page: ChannelStore.pageWithoutExtent (191766) — latest 100 shown
+    // messages (deleted excluded), olderCursor, throughSequence = latest
+    // shown sequence (NOT contexts; corrected vs brief). Tasks passthrough.
+    // waits/olderCount/oldestAt omitted (all optional in decodeChannelPage);
+    // seenDependencies enrichment skipped (no waiting tasks can exist in v1).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "RECORD") { get(p, "channelId") } else { p };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let before_raw = if (type(p) == "RECORD") { get(p, "beforeSequence") } else { null };
+    let ch_err = "";
+    if (cid == "") { ch_err = "agent:channels:read requires channelId"; }
+    if (ch_err == "" && before_raw != null && type(before_raw) != "INTEGER") { ch_err = "agent:channels:read requires integer beforeSequence"; }
+    if (ch_err == "" && type(before_raw) == "INTEGER" && before_raw < 0) { ch_err = "agent:channels:read requires integer beforeSequence"; }
+    let ch_rows = if (ch_err == "") { photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1") } else { [] };
+    if (ch_err == "" && len(ch_rows) == 0) { ch_err = "agent:channels:read unknown channel: " + cid; }
+    if (ch_err != "") {
+        {error: ch_err}
+    } else {
+        let ch_rec = json_parse(ch_rows[0].channel_json ?? "{}");
+        let ch_msg_sql = if (type(before_raw) == "INTEGER") {
+            "SELECT message_json FROM projection_channel_messages WHERE channel_id = " + sql_str(cid) + " AND sequence < " + str(before_raw) + " AND COALESCE(json_extract(message_json, '$.deleted'), 0) != 1 ORDER BY sequence DESC, message_id DESC LIMIT 101"
+        } else {
+            "SELECT message_json FROM projection_channel_messages WHERE channel_id = " + sql_str(cid) + " AND COALESCE(json_extract(message_json, '$.deleted'), 0) != 1 ORDER BY sequence DESC, message_id DESC LIMIT 101"
+        };
+        let ch_mrows = photon.sqlite.query(DB, ch_msg_sql);
+        let ch_desc = map(ch_mrows, fn(r) { json_parse(r.message_json ?? "{}"); });
+        let ch_has_older = len(ch_desc) > 100;
+        let ch_msgs = reverse(slice(ch_desc, 0, 100));
+        let ch_through = 0;
+        if (len(ch_desc) > 0 && type(get(ch_desc[0], "sequence")) == "INTEGER") { ch_through = get(ch_desc[0], "sequence"); }
+        let ch_older = null;
+        if (ch_has_older && len(ch_msgs) > 0 && type(get(ch_msgs[0], "sequence")) == "INTEGER") { ch_older = get(ch_msgs[0], "sequence"); }
+        let ch_trows = photon.sqlite.query(DB, "SELECT task_json FROM projection_channel_tasks WHERE channel_id = " + sql_str(cid) + " ORDER BY rowid");
+        let ch_tasks = map(ch_trows, fn(r) { json_parse(r.task_json ?? "{}"); });
+        {channel: ch_rec, messages: ch_msgs, tasks: ch_tasks, olderCursor: ch_older, throughSequence: ch_through}
+    }
+// @@ agent:channels:command  REPLACE honest stub (main.as:6321-6322)
 } else if (channel == "agent:channels:command") {
-    {error: "agent:channels:command not available in the Photon port (local mode)"}
+    // Discriminated by payload.type (parseChannelCommand, chunk 5532):
+    // save (create unless update:true)/archive/restore/read(markRead) REAL via
+    // photon.openbot.channel_save / channel_mark_read (spec E2-report §5);
+    // send/request/stop/resume/reassign/cancel honest (turn engine = v2).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "RECORD") { get(p, "channelId") } else { null };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let op0 = if (type(p) == "RECORD") { get(p, "operationId") } else { null };
+    let opid = if (is_string(op0)) { sanitize_id(op0) } else { "" };
+    let ctype0 = if (type(p) == "RECORD") { get(p, "type") } else { null };
+    let ctype = if (is_string(ctype0)) { ctype0 } else { "" };
+    let cmd_err = "";
+    if (type(p) != "RECORD") { cmd_err = "agent:channels:command requires a command record"; }
+    if (cmd_err == "" && cid == "") { cmd_err = "agent:channels:command requires channelId"; }
+    if (cmd_err == "" && opid == "") { cmd_err = "agent:channels:command requires operationId"; }
+    if (cmd_err == "" && ctype == "send") { cmd_err = "agent:channels:command send not available in the Photon port (local mode; channel turn engine is v2)"; }
+    if (cmd_err == "" && ctype == "request") { cmd_err = "agent:channels:command request not available in the Photon port (local mode; channel turn engine is v2)"; }
+    if (cmd_err == "" && (ctype == "stop" || ctype == "resume" || ctype == "reassign" || ctype == "cancel")) { cmd_err = "agent:channels:command " + ctype + " not available in the Photon port (local mode; channel task engine is v2)"; }
+    if (cmd_err == "" && ctype != "save" && ctype != "archive" && ctype != "restore" && ctype != "read") { cmd_err = "agent:channels:command requires a valid type"; }
+    let ex_rec = null;
+    let ex_rows = if (cmd_err == "") { photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1") } else { [] };
+    if (len(ex_rows) > 0) { ex_rec = json_parse(ex_rows[0].channel_json ?? "{}"); }
+    if (type(ex_rec) != "RECORD") { ex_rec = null; }
+    let ex_rev = 0;
+    if (ex_rec != null && type(get(ex_rec, "revision")) == "INTEGER") { ex_rev = get(ex_rec, "revision"); }
+    if (cmd_err == "" && (ctype == "archive" || ctype == "restore" || ctype == "read") && ex_rec == null) { cmd_err = "agent:channels:command unknown channel: " + cid; }
+    if (cmd_err == "" && ctype == "save") {
+        let is_update = get(p, "update") == true;
+        if (is_update && ex_rec == null) { cmd_err = "agent:channels:command unknown channel: " + cid; }
+        let draft = get(p, "draft");
+        if (cmd_err == "" && type(draft) != "RECORD") { cmd_err = "agent:channels:command save requires draft"; }
+        if (cmd_err == "") {
+            let name_raw = get(draft, "name");
+            let title_raw = get(draft, "title");
+            let instr_raw = get(draft, "instructions");
+            if (instr_raw == null && has(draft, "purpose")) {
+                let purp = get(draft, "purpose");
+                instr_raw = if (is_string(purp)) { purp } else { "" };
+                if (title_raw == null) { title_raw = ""; }
+            }
+            if (!is_string(name_raw) || len(name_raw) > 80 || len(trim(name_raw)) == 0) { cmd_err = "agent:channels:command save requires name (1..80 chars)"; }
+            if (cmd_err == "" && (!is_string(title_raw) || len(title_raw) > 120)) { cmd_err = "agent:channels:command save requires title (<=120 chars)"; }
+            if (cmd_err == "" && (!is_string(instr_raw) || len(instr_raw) > 32000)) { cmd_err = "agent:channels:command save requires instructions (<=32000 chars)"; }
+            if (cmd_err == "" && len(instr_raw) > 2000) {
+                let ex_instr = if (ex_rec != null) { get(ex_rec, "instructions") } else { null };
+                if (instr_raw != ex_instr) { cmd_err = "agent:channels:command save instructions too long (max 2000)"; }
+            }
+            let members_raw = get(draft, "members");
+            if (cmd_err == "" && (!is_array(members_raw) || len(members_raw) > 500)) { cmd_err = "agent:channels:command save requires members (<=500)"; }
+            let members = [];
+            if (cmd_err == "") {
+                for (ch_m in members_raw) {
+                    let ch_aid0 = if (type(ch_m) == "RECORD") { get(ch_m, "agentId") } else { null };
+                    let ch_aid = if (is_string(ch_aid0)) { sanitize_id(ch_aid0) } else { "" };
+                    if (ch_aid == "" || len(ch_aid0) > 128) { if (cmd_err == "") { cmd_err = "agent:channels:command save member requires agentId"; } }
+                    let ch_dup = false;
+                    for (ch_seen in members) { if (get(ch_seen, "agentId") == ch_aid) { ch_dup = true; } }
+                    if (ch_dup && cmd_err == "") { cmd_err = "agent:channels:command save duplicate member: " + ch_aid; }
+                    if (cmd_err == "") { members = push(members, {agentId: ch_aid}); }
+                }
+            }
+            let lead_raw = get(draft, "leadAgentId");
+            let lead = null;
+            if (cmd_err == "" && !has(draft, "leadAgentId")) { cmd_err = "agent:channels:command save requires leadAgentId"; }
+            if (cmd_err == "") {
+                if (lead_raw == null) {
+                    lead = null;
+                } else if (is_string(lead_raw)) {
+                    lead = sanitize_id(lead_raw);
+                    let ch_lead_ok = false;
+                    for (ch_seen2 in members) { if (get(ch_seen2, "agentId") == lead) { ch_lead_ok = true; } }
+                    if (lead == "" || !ch_lead_ok) { cmd_err = "agent:channels:command save leadAgentId must be null or a member"; }
+                } else {
+                    cmd_err = "agent:channels:command save leadAgentId must be null or a member";
+                }
+            }
+            let iso_raw = get(draft, "isolated");
+            if (cmd_err == "" && has(draft, "isolated") && type(iso_raw) != "BOOLEAN") { cmd_err = "agent:channels:command save isolated must be boolean"; }
+            let browser_rec = null;
+            let has_browser = has(draft, "browser");
+            if (cmd_err == "" && has_browser) {
+                let b_raw = get(draft, "browser");
+                if (type(b_raw) == "RECORD" && get(b_raw, "kind") == "members" && len(b_raw) == 1) {
+                    browser_rec = {kind: "members"};
+                } else if (type(b_raw) == "RECORD" && get(b_raw, "kind") == "none" && len(b_raw) == 1) {
+                    browser_rec = {kind: "none"};
+                } else if (type(b_raw) == "RECORD" && get(b_raw, "kind") == "member" && len(b_raw) == 2) {
+                    let b_aid0 = get(b_raw, "agentId");
+                    let b_aid = if (is_string(b_aid0)) { sanitize_id(b_aid0) } else { "" };
+                    let b_ok = false;
+                    for (ch_seen3 in members) { if (get(ch_seen3, "agentId") == b_aid) { b_ok = true; } }
+                    if (b_aid != "" && b_ok) { browser_rec = {kind: "member", agentId: b_aid}; }
+                }
+                if (browser_rec == null) { cmd_err = "agent:channels:command save invalid browser"; }
+            }
+            let icon_rec = null;
+            let has_icon = has(draft, "icon");
+            if (cmd_err == "" && has_icon) {
+                let i_raw = get(draft, "icon");
+                if (i_raw == null) {
+                    icon_rec = null;
+                } else if (type(i_raw) == "RECORD") {
+                    let i_name = get(i_raw, "name");
+                    let i_hue = get(i_raw, "hue");
+                    let i_ok = is_string(i_name) && len(i_name) >= 1 && len(i_name) <= 40 && wf_is_int(i_hue) && i_hue >= 0 && i_hue < 360;
+                    if (i_ok) {
+                        let i_first = slice(i_name, 0, 1);
+                        if (!contains("abcdefghijklmnopqrstuvwxyz", i_first)) { i_ok = false; }
+                        for (ch_c in i_name) { if (!contains("abcdefghijklmnopqrstuvwxyz0123456789-", ch_c)) { i_ok = false; } }
+                    }
+                    if (i_ok) { icon_rec = {name: i_name, hue: floor(i_hue)}; }
+                }
+                if (i_raw != null && icon_rec == null) { cmd_err = "agent:channels:command save invalid icon"; }
+            }
+            if (cmd_err == "") {
+                // New members must be known agents (Electron 192649); removed
+                // members owning open tasks would be paused there — refuse here.
+                let ex_mems = if (ex_rec != null && is_array(get(ex_rec, "members"))) { get(ex_rec, "members") } else { [] };
+                for (ch_nm in members) {
+                    let ch_known = false;
+                    for (ch_em in ex_mems) { if (type(ch_em) == "RECORD" && get(ch_em, "agentId") == get(ch_nm, "agentId")) { ch_known = true; } }
+                    if (!ch_known) {
+                        let ch_arows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents WHERE agent_id = " + sql_str(get(ch_nm, "agentId")) + " LIMIT 1");
+                        if (len(ch_arows) == 0) { cmd_err = "agent:channels:command save unknown member agent: " + get(ch_nm, "agentId"); }
+                    }
+                }
+                if (cmd_err == "") {
+                    for (ch_em2 in ex_mems) {
+                        if (type(ch_em2) == "RECORD") {
+                            let ch_rm = false;
+                            for (ch_nm2 in members) { if (get(ch_nm2, "agentId") == get(ch_em2, "agentId")) { ch_rm = true; } }
+                            if (!ch_rm) {
+                                let ch_trows2 = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_tasks WHERE channel_id = " + sql_str(cid) + " AND json_extract(task_json, '$.ownerAgentId') = " + sql_str(get(ch_em2, "agentId")) + " AND json_extract(task_json, '$.state') NOT IN ('completed', 'cancelled') LIMIT 1");
+                                if (len(ch_trows2) > 0) { cmd_err = "agent:channels:command save removing a member with open tasks is not available in the Photon port (v2)"; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (cmd_err == "") {
+                let rec = {};
+                if (ex_rec != null) { rec = ex_rec; }
+                rec["name"] = name_raw;
+                rec["title"] = title_raw;
+                rec["instructions"] = instr_raw;
+                rec["members"] = members;
+                rec["leadAgentId"] = lead;
+                if (has(draft, "isolated")) { rec["isolated"] = iso_raw; }
+                if (has_browser) { rec["browser"] = browser_rec; }
+                if (has_icon && icon_rec != null) { rec["icon"] = icon_rec; }
+                if (has_icon && icon_rec == null) { rec["icon"] = null; }
+                if (ex_rec == null) {
+                    let ts_rows = photon.sqlite.query(DB, "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS now_iso");
+                    rec["id"] = cid;
+                    rec["archived"] = false;
+                    rec["revision"] = 1;
+                    rec["createdAt"] = if (len(ts_rows) > 0) { ts_rows[0].now_iso ?? "" } else { "" };
+                } else {
+                    rec["revision"] = ex_rev + 1;
+                }
+                try { photon.openbot.channel_save(json_stringify(rec), opid); } catch (e) { cmd_err = "agent:channels:command save write failed in the Photon port"; }
+                if (cmd_err == "") {
+                    let rr_rows = photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+                    if (len(rr_rows) > 0) { ex_rec = json_parse(rr_rows[0].channel_json ?? "{}"); }
+                    if (type(ex_rec) != "RECORD") { ex_rec = rec; }
+                }
+            }
+        }
+    }
+    if (cmd_err == "" && (ctype == "archive" || ctype == "restore")) {
+        // REAL only with no open tasks (Electron pauses them on archive —
+        // no pump in Photon v1); running-task archive refusal is subsumed.
+        let ch_orows = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_tasks WHERE channel_id = " + sql_str(cid) + " AND json_extract(task_json, '$.state') NOT IN ('completed', 'cancelled') LIMIT 1");
+        if (len(ch_orows) > 0) {
+            cmd_err = "agent:channels:command " + ctype + " with open tasks is not available in the Photon port (v2)";
+        } else {
+            let rec2 = ex_rec;
+            rec2["archived"] = ctype == "archive";
+            rec2["revision"] = ex_rev + 1;
+            try { photon.openbot.channel_save(json_stringify(rec2), opid); } catch (e) { cmd_err = "agent:channels:command " + ctype + " write failed in the Photon port"; }
+            if (cmd_err == "") {
+                let rr_rows2 = photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+                if (len(rr_rows2) > 0) { ex_rec = json_parse(rr_rows2[0].channel_json ?? "{}"); }
+                if (type(ex_rec) != "RECORD") { ex_rec = rec2; }
+            }
+        }
+    }
+    if (cmd_err == "" && ctype == "read") {
+        let through_raw = get(p, "throughSequence");
+        if (type(through_raw) != "INTEGER" || through_raw < 0) {
+            cmd_err = "agent:channels:command read requires throughSequence";
+        } else {
+            try { photon.openbot.channel_mark_read(cid, through_raw, opid); } catch (e) { cmd_err = "agent:channels:command read write failed in the Photon port"; }
+            if (cmd_err == "") {
+                let rr_rows3 = photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+                if (len(rr_rows3) > 0) { ex_rec = json_parse(rr_rows3[0].channel_json ?? "{}"); }
+            }
+        }
+    }
+    if (cmd_err != "") {
+        {error: cmd_err}
+    } else {
+        ex_rec
+    }
+// @@ agent:channels:delete  REPLACE honest stub (main.as:6323-6324)
 } else if (channel == "agent:channels:delete") {
-    {error: "agent:channels:delete not available in the Photon port (local mode)"}
+    // REAL via photon.openbot.channel_delete (spec E2-report §5): one tx
+    // deleting channel events/receipts, all projection_channel_* rows,
+    // context threads+attachments — Electron ChannelStore.delete order.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "STRING") { p } else if (type(p) == "RECORD") { get(p, "channelId") } else { null };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let del_err = "";
+    if (cid == "") { del_err = "agent:channels:delete requires channelId"; }
+    if (del_err == "") {
+        let del_rows = photon.sqlite.query(DB, "SELECT channel_id FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+        if (len(del_rows) == 0) { del_err = "agent:channels:delete unknown channel: " + cid; }
+    }
+    if (del_err == "") {
+        try { photon.openbot.channel_delete(cid); } catch (e) { del_err = "agent:channels:delete write failed in the Photon port"; }
+    }
+    if (del_err != "") {
+        {error: del_err}
+    } else {
+        null
+    }
+// @@ agent:channels:delete-message  REPLACE honest stub (main.as:6325-6326)
 } else if (channel == "agent:channels:delete-message") {
-    {error: "agent:channels:delete-message not available in the Photon port (local mode)"}
+    // REAL via photon.openbot.channel_delete_message (spec §5): tombstone
+    // (deleted:true, text cleared) + channel revision+1 channel.changed
+    // event + prior channel events rewritten (Electron 192627-192916).
+    // Projection-only tombstone would leave text in event payloads — hence
+    // the daemon host fn, not db_write.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "RECORD") { get(p, "channelId") } else { null };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let mid0 = if (type(p) == "RECORD") { get(p, "messageId") } else { null };
+    let mid = if (is_string(mid0)) { sanitize_id(mid0) } else { "" };
+    let dm_err = "";
+    if (cid == "") { dm_err = "agent:channels:delete-message requires channelId"; }
+    if (dm_err == "" && mid == "") { dm_err = "agent:channels:delete-message requires messageId"; }
+    let dm_entry = null;
+    if (dm_err == "") {
+        let dm_rows = photon.sqlite.query(DB, "SELECT message_json FROM projection_channel_messages WHERE channel_id = " + sql_str(cid) + " AND message_id = " + sql_str(mid) + " AND COALESCE(json_extract(message_json, '$.deleted'), 0) != 1 LIMIT 1");
+        if (len(dm_rows) == 0) {
+            dm_err = "agent:channels:delete-message unknown message: " + mid;
+        } else {
+            dm_entry = json_parse(dm_rows[0].message_json ?? "{}");
+        }
+    }
+    if (dm_err == "" && type(dm_entry) == "RECORD") {
+        let dm_msg = get(dm_entry, "message");
+        if (type(dm_msg) == "RECORD" && get(dm_msg, "status") == "streaming") { dm_err = "agent:channels:delete-message message is busy"; }
+    }
+    if (dm_err == "") {
+        let dm_taskid = if (type(dm_entry) == "RECORD") { get(dm_entry, "taskId") } else { null };
+        let dm_tsql = "SELECT 1 FROM projection_channel_tasks WHERE channel_id = " + sql_str(cid) + " AND json_extract(task_json, '$.state') NOT IN ('completed', 'cancelled') AND (json_extract(task_json, '$.requestMessageId') = " + sql_str(mid);
+        if (is_string(dm_taskid)) { dm_tsql = dm_tsql + " OR json_extract(task_json, '$.id') = " + sql_str(dm_taskid); }
+        dm_tsql = dm_tsql + " OR json_extract(task_json, '$.sourceMessageIds') LIKE " + sql_str("%\"" + mid + "\"%") + ") LIMIT 1";
+        let dm_trows = photon.sqlite.query(DB, dm_tsql);
+        if (len(dm_trows) > 0) { dm_err = "agent:channels:delete-message message is busy (open task)"; }
+    }
+    if (dm_err == "") {
+        try { photon.openbot.channel_delete_message(cid, mid); } catch (e) { dm_err = "agent:channels:delete-message write failed in the Photon port"; }
+    }
+    if (dm_err != "") {
+        {error: dm_err}
+    } else {
+        null
+    }
+// @@ agent:channels:set-image  REPLACE honest stub (main.as:6327-6328)
 } else if (channel == "agent:channels:set-image") {
-    {error: "agent:channels:set-image not available in the Photon port (local mode)"}
+    // Subset REAL: image==null (clear) via channel_save (imageUrl=null,
+    // revision+1). Non-null image honest: Electron writes an avatar file +
+    // serves it by URL (ChannelImages) — no Photon image store/serving yet.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "RECORD") { get(p, "channelId") } else { null };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let img_raw = if (type(p) == "RECORD" && has(p, "image")) { get(p, "image") } else { null };
+    let si_err = "";
+    if (cid == "") { si_err = "agent:channels:set-image requires channelId"; }
+    if (si_err == "" && img_raw != null) { si_err = "agent:channels:set-image with image data not available in the Photon port (local mode)"; }
+    let si_rows = if (si_err == "") { photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1") } else { [] };
+    if (si_err == "" && len(si_rows) == 0) { si_err = "agent:channels:set-image unknown channel: " + cid; }
+    let si_rec = null;
+    if (si_err == "") {
+        si_rec = json_parse(si_rows[0].channel_json ?? "{}");
+        if (type(si_rec) != "RECORD") { si_err = "agent:channels:set-image corrupt channel record: " + cid; }
+    }
+    if (si_err == "") {
+        let si_rev = if (type(get(si_rec, "revision")) == "INTEGER") { get(si_rec, "revision") } else { 0 };
+        si_rec["imageUrl"] = null;
+        si_rec["revision"] = si_rev + 1;
+        seed_random(now_ms());
+        let si_op = sanitize_id("setimage-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        try { photon.openbot.channel_save(json_stringify(si_rec), si_op); } catch (e) { si_err = "agent:channels:set-image write failed in the Photon port"; }
+        if (si_err == "") {
+            let si_rr = photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+            if (len(si_rr) > 0) { si_rec = json_parse(si_rr[0].channel_json ?? "{}"); }
+            if (type(si_rec) != "RECORD") { si_err = "agent:channels:set-image write failed in the Photon port"; }
+        }
+    }
+    if (si_err != "") {
+        {error: si_err}
+    } else {
+        si_rec
+    }
+// @@ agent:channels:clear-context  REPLACE honest stub (main.as:6329-6330)
 } else if (channel == "agent:channels:clear-context") {
-    {error: "agent:channels:clear-context not available in the Photon port (local mode)"}
+    // Guarded no-op subset ONLY (Electron ChannelService.clearContext
+    // 192490): archived/busy refusals, then `if (!last) return` — with no
+    // shown messages Electron does nothing (threads not even ended).
+    // With messages it appends a context-reset marker + summary and ends
+    // every context thread's session — honest error until v2 send engine.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "STRING") { p } else if (type(p) == "RECORD") { get(p, "channelId") } else { null };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let cc_err = "";
+    if (cid == "") { cc_err = "agent:channels:clear-context requires channelId"; }
+    let cc_rows = if (cc_err == "") { photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1") } else { [] };
+    if (cc_err == "" && len(cc_rows) == 0) { cc_err = "agent:channels:clear-context unknown channel: " + cid; }
+    if (cc_err == "") {
+        let cc_rec = json_parse(cc_rows[0].channel_json ?? "{}");
+        if (type(cc_rec) == "RECORD" && get(cc_rec, "archived") == true) { cc_err = "agent:channels:clear-context channel is archived"; }
+    }
+    if (cc_err == "") {
+        let cc_brows = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_tasks WHERE channel_id = " + sql_str(cid) + " AND json_extract(task_json, '$.state') IN ('queued', 'running', 'waiting') LIMIT 1");
+        if (len(cc_brows) > 0) { cc_err = "agent:channels:clear-context channel is busy"; }
+    }
+    if (cc_err == "") {
+        let cc_srows = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_contexts AS c JOIN projection_threads AS t ON t.thread_id = c.thread_id WHERE c.channel_id = " + sql_str(cid) + " AND t.active_turn_id IS NOT NULL AND t.active_turn_id != '' LIMIT 1");
+        if (len(cc_srows) > 0) { cc_err = "agent:channels:clear-context channel is busy"; }
+    }
+    if (cc_err == "") {
+        let cc_mrows = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_messages WHERE channel_id = " + sql_str(cid) + " AND COALESCE(json_extract(message_json, '$.deleted'), 0) != 1 LIMIT 1");
+        if (len(cc_mrows) > 0) { cc_err = "agent:channels:clear-context context reset not available in the Photon port (local mode; channel engine is v2)"; }
+    }
+    if (cc_err != "") {
+        {error: cc_err}
+    } else {
+        null
+    }
+// @@ agent:channels:delete-history  REPLACE honest stub (main.as:6331-6332)
 } else if (channel == "agent:channels:delete-history") {
-    {error: "agent:channels:delete-history not available in the Photon port (local mode)"}
+    // Guarded no-op subset ONLY (Electron ChannelService.deleteHistory
+    // 192547 + store.deleteHistory 191917): archived/busy refusals, then
+    // through==0 returns false and (with no contexts) mailbox-copy deletion
+    // and member-thread forget are no-ops. Otherwise honest error: full
+    // delete tombstones every shown message, bumps summary, scrubs prior
+    // events, deletes mailbox copies and context-thread histories.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid0 = if (type(p) == "STRING") { p } else if (type(p) == "RECORD") { get(p, "channelId") } else { null };
+    let cid = if (is_string(cid0)) { sanitize_id(cid0) } else { "" };
+    let dh_err = "";
+    if (cid == "") { dh_err = "agent:channels:delete-history requires channelId"; }
+    let dh_rows = if (dh_err == "") { photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1") } else { [] };
+    if (dh_err == "" && len(dh_rows) == 0) { dh_err = "agent:channels:delete-history unknown channel: " + cid; }
+    if (dh_err == "") {
+        let dh_rec = json_parse(dh_rows[0].channel_json ?? "{}");
+        if (type(dh_rec) == "RECORD" && get(dh_rec, "archived") == true) { dh_err = "agent:channels:delete-history channel is archived"; }
+    }
+    if (dh_err == "") {
+        let dh_brows = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_tasks WHERE channel_id = " + sql_str(cid) + " AND json_extract(task_json, '$.state') IN ('queued', 'running', 'waiting') LIMIT 1");
+        if (len(dh_brows) > 0) { dh_err = "agent:channels:delete-history channel is busy"; }
+    }
+    if (dh_err == "") {
+        let dh_srows = photon.sqlite.query(DB, "SELECT 1 FROM projection_channel_contexts AS c JOIN projection_threads AS t ON t.thread_id = c.thread_id WHERE c.channel_id = " + sql_str(cid) + " AND t.active_turn_id IS NOT NULL AND t.active_turn_id != '' LIMIT 1");
+        if (len(dh_srows) > 0) { dh_err = "agent:channels:delete-history channel is busy"; }
+    }
+    if (dh_err == "") {
+        let dh_mrows = photon.sqlite.query(DB, "SELECT COALESCE(MAX(sequence), 0) AS mx FROM projection_channel_messages WHERE channel_id = " + sql_str(cid));
+        let dh_max = if (len(dh_mrows) > 0 && type(dh_mrows[0].mx) == "INTEGER") { dh_mrows[0].mx } else { 0 };
+        let dh_crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_channel_contexts WHERE channel_id = " + sql_str(cid));
+        let dh_ctx = if (len(dh_crows) > 0 && type(dh_crows[0].c) == "INTEGER") { dh_crows[0].c } else { 0 };
+        if (dh_max > 0 || dh_ctx > 0) { dh_err = "agent:channels:delete-history history deletion not available in the Photon port (local mode; channel engine is v2)"; }
+    }
+    if (dh_err != "") {
+        {error: dh_err}
+    } else {
+        null
+    }
 } else if (channel == "agent:channels:compact-context") {
     {error: "agent:channels:compact-context not available in the Photon port (local mode)"}
 } else if (channel == "agent:channels:compact-availability") {
