@@ -93,6 +93,12 @@ except Exception:
 _set_app_identity(browser_win)
 browser_view = WebKit2.WebView()
 browser_view.set_visible(False)
+# Dark page background matching the panel (#0b0e14): an unloaded
+# overlay otherwise flashes a big WHITE block over the chat.
+try:
+    browser_view.set_background_color(Gdk.RGBA(0.043, 0.055, 0.078, 1.0))
+except Exception:
+    pass
 browser_win.add(browser_view)
 browser_state = {"visible": False, "url": "", "rect": None}
 # Last main_view allocation a rect was measured against (for the
@@ -252,17 +258,18 @@ def on_script_message(_manager, message):
         return
     if kind == "rect":
         rect = _valid_rect(data.get("rect"))
-        url = data.get("url") or ""
-        if rect is not None:
-            # Fresh JS measurement against the current allocation:
-            # reset the size-allocate delta baseline to match.
+        url = normalize_url(data.get("url") or "")
+        if rect is not None and (url or browser_state["url"]):
+            # Show only when a page is actually being browsed. The
+            # panel rect exists (forced layout) even on the empty
+            # "Open a page" state — showing the still-blank native
+            # view then blocks half the screen with white.
             _record_main_alloc()
             ensure_browser_visible(rect)
         else:
-            # Rect-null / malformed: panel gone — hide on the edge
-            # (previously a null rect left a stale overlay up).
+            # Rect-null/malformed, or panel in its empty state with
+            # no URL loaded yet: hide on the edge.
             hide_browser()
-        url = normalize_url(url)
         if url and url != browser_state["url"] and not url.lower().startswith("about:"):
             browser_state["url"] = url
             browser_view.load_uri(url)
