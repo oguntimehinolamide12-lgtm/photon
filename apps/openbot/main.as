@@ -48,6 +48,376 @@ let sanitize_id = fn(s) {
 
 let sql_str = fn(s) { "'" + replace(s, "'", "''") + "'" };
 
+// HELPERS — insert after sql_str (line 49). Uses DB, sanitize_id, sql_str.
+// ---------------------------------------------------------------------
+
+let wf_is_num = fn(v) { type(v) == "INTEGER" || type(v) == "FLOAT" };
+let wf_is_int = fn(v) {
+    if (type(v) == "INTEGER") { true } else if (type(v) == "FLOAT") { v == floor(v) } else { false }
+};
+// Preload isTitle: bounded string <=160 and trim().length > 0.
+let wf_valid_title = fn(t) { type(t) == "STRING" && len(t) >= 1 && len(t) <= 160 && len(trim(t)) > 0 };
+// Identifier-safe generated ids (<=28 chars, charset [A-Za-z0-9-]).
+let wf_new_id = fn(prefix) { prefix + "-" + str(now_ms()) + "-" + str(random_int(100000, 999999999)) };
+
+let wf_map_summary = fn(row) {
+    // row: workflow_id, title, updated_at, paused, step_count, last_status, last_at
+    // Preload isWorkflowSummary: steps = revision-style int (renderer stepCount:
+    // nodes excluding text/note/shape), lastRun null | {status, at},
+    // paused undefined | true ONLY (false is rejected -> omit the key).
+    let s = {id: row.workflow_id, title: row.title, steps: row.step_count ?? 0, updatedAt: row.updated_at, lastRun: null};
+    if (row.last_status != null) { s.lastRun = {status: row.last_status, at: row.last_at}; }
+    if (row.paused == 1) { s.paused = true; }
+    s
+};
+
+let wf_summaries = fn(where_sql) {
+    let rows = photon.sqlite.query(DB, "SELECT w.workflow_id, w.title, w.updated_at, w.paused, (SELECT COUNT(*) FROM workflow_nodes n WHERE n.workflow_id = w.workflow_id AND n.kind NOT IN ('text', 'note', 'shape')) AS step_count, (SELECT r.status FROM workflow_runs r WHERE r.workflow_id = w.workflow_id ORDER BY r.started_at DESC, r.number DESC LIMIT 1) AS last_status, (SELECT r.started_at FROM workflow_runs r WHERE r.workflow_id = w.workflow_id ORDER BY r.started_at DESC, r.number DESC LIMIT 1) AS last_at FROM workflows w" + where_sql + " ORDER BY w.updated_at DESC, w.workflow_id ASC");
+    map(rows, fn(row) { wf_map_summary(row); })
+};
+
+let wf_summary_for = fn(wid) {
+    let list = wf_summaries(" WHERE w.workflow_id = " + sql_str(wid));
+    if (len(list) > 0) { list[0] } else { null }
+};
+
+let wf_node_from_row = fn(row) {
+    // Preload isWorkflowNode: {id, kind, at{x,y}, fields, size?, locked?, schedule?}
+    // size subfields and locked/schedule keys must be OMITTED when absent
+    // (explicit nulls fail isNodeSize/isBoolean guards).
+    let n = {id: row.node_id, kind: row.kind, at: {x: row.x, y: row.y}, fields: json_parse(row.fields_json ?? "{}")};
+    let size = {};
+    if (row.width != null) { size.width = row.width; }
+    if (row.height != null) { size.height = row.height; }
+    if (row.font != null) { size.font = row.font; }
+    if (len(size) > 0) { n.size = size; }
+    if (row.locked == 1) { n.locked = true; }
+    if (row.schedule_json != null) { n.schedule = json_parse(row.schedule_json); }
+    n
+};
+
+let wf_edge_from_row = fn(row) {
+    // Preload isWorkflowEdge: branch undefined | yes | no (omit when NULL).
+    let e = {id: row.edge_id, from: row.from_node_id, to: row.to_node_id, type: row.port_type};
+    if (row.branch != null) { e.branch = row.branch; }
+    e
+};
+
+let wf_graph_for = fn(wid, strokes_json) {
+    let nrows = photon.sqlite.query(DB, "SELECT node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json FROM workflow_nodes WHERE workflow_id = " + sql_str(wid) + " ORDER BY position ASC, node_id ASC");
+    let erows = photon.sqlite.query(DB, "SELECT edge_id, from_node_id, to_node_id, port_type, branch FROM workflow_edges WHERE workflow_id = " + sql_str(wid) + " ORDER BY position ASC, edge_id ASC");
+    let strokes = json_parse(strokes_json ?? "[]");
+    let nodes = map(nrows, fn(r) { wf_node_from_row(r); });
+    let edges = map(erows, fn(r) { wf_edge_from_row(r); });
+    {nodes: nodes, edges: edges, strokes: strokes}
+};
+
+let wf_detail_for = fn(wid) {
+    // Preload isWorkflowDetail: {summary, graph, revision, triggers[]};
+    // needsNewerApp/format/hostFormat omitted (all optional in the guard).
+    let rows = photon.sqlite.query(DB, "SELECT workflow_id, title, graph_revision, strokes_json, created_at, updated_at, paused FROM workflows WHERE workflow_id = " + sql_str(wid));
+    if (len(rows) == 0) {
+        null
+    } else {
+        let w = rows[0];
+        let summaries = wf_summaries(" WHERE w.workflow_id = " + sql_str(wid));
+        let trows = photon.sqlite.query(DB, "SELECT t.node_id AS node_id, t.kind AS kind, t.next_due_at AS next_due_at, h.url AS url FROM workflow_triggers t LEFT JOIN workflow_trigger_webhooks h ON h.workflow_id = t.workflow_id AND h.node_id = t.node_id WHERE t.workflow_id = " + sql_str(wid) + " ORDER BY t.node_id ASC");
+        let triggers = map(trows, fn(r) { {nodeId: r.node_id, type: r.kind, nextDueAt: r.next_due_at, webhookUrl: r.url} });
+        {summary: summaries[0], graph: wf_graph_for(wid, w.strokes_json), revision: w.graph_revision, triggers: triggers}
+    }
+};
+
+let wf_time_ok = fn(s) {
+    // Preload isRoutineTime: /^([01]\d|2[0-3]):[0-5]\d$/
+    let ok = type(s) == "STRING" && len(s) == 5 && slice(s, 2, 1) == ":";
+    if (ok) {
+        let hh = slice(s, 0, 2);
+        let mm = slice(s, 3, 2);
+        let digits = "0123456789";
+        ok = contains(digits, slice(hh, 0, 1)) && contains(digits, slice(hh, 1, 1)) && contains(digits, slice(mm, 0, 1)) && contains(digits, slice(mm, 1, 1));
+        if (ok) {
+            let h = parse_int(hh);
+            let m = parse_int(mm);
+            ok = h >= 0 && h <= 23 && m >= 0 && m <= 59;
+        }
+    }
+    ok
+};
+
+let wf_date_ok = fn(s) {
+    // isRoutineDate shape (YYYY-MM-DD, month 1-12, day 1-31, digits/dashes).
+    // Full calendar validity (e.g. Feb 30) is NOT checked here; the stored
+    // schedule only reaches the renderer guard, which also cannot be
+    // reproduced exactly without a date engine. See B-report.md.
+    let ok = type(s) == "STRING" && len(s) == 10 && slice(s, 4, 1) == "-" && slice(s, 7, 1) == "-";
+    if (ok) {
+        let digits = "0123456789";
+        let parts = [slice(s, 0, 4), slice(s, 5, 2), slice(s, 8, 2)];
+        for (part in parts) {
+            let i = 0;
+            while (i < len(part)) {
+                if (!contains(digits, slice(part, i, 1))) { ok = false; }
+                i = i + 1;
+            }
+        }
+        if (ok) {
+            let mo = parse_int(slice(s, 5, 2));
+            let dy = parse_int(slice(s, 8, 2));
+            ok = mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31;
+        }
+    }
+    ok
+};
+
+let wf_schedule_ok = fn(s) {
+    // Preload isRoutineSchedule (only kinds/fields the guard inspects).
+    // "interval" anchorAt Date.parse validity cannot be checked in
+    // AlloyScript; any non-empty string passes here (documented gap).
+    let ok = type(s) == "RECORD";
+    if (ok) {
+        let k = get(s, "kind");
+        if (k == "hourly") {
+            ok = wf_is_int(get(s, "minute")) && get(s, "minute") >= 0 && get(s, "minute") <= 59;
+        } else if (k == "daily" || k == "weekdays") {
+            ok = wf_time_ok(get(s, "time"));
+        } else if (k == "weekly") {
+            ok = wf_is_int(get(s, "weekday")) && get(s, "weekday") >= 0 && get(s, "weekday") <= 6 && wf_time_ok(get(s, "time"));
+        } else if (k == "monthly") {
+            ok = wf_is_int(get(s, "day")) && get(s, "day") >= 1 && get(s, "day") <= 31 && wf_time_ok(get(s, "time"));
+        } else if (k == "interval") {
+            ok = wf_is_int(get(s, "amount")) && get(s, "amount") >= 1 && get(s, "amount") <= 100000 && (get(s, "unit") == "minutes" || get(s, "unit") == "hours" || get(s, "unit") == "days") && type(get(s, "anchorAt")) == "STRING" && len(get(s, "anchorAt")) > 0;
+        } else if (k == "custom") {
+            ok = type(get(s, "expression")) == "STRING" && len(get(s, "expression")) > 0 && len(get(s, "expression")) <= 255;
+        } else if (k == "once") {
+            ok = wf_date_ok(get(s, "date")) && wf_time_ok(get(s, "time"));
+        } else if (k == "advanced") {
+            let months = get(s, "months");
+            ok = type(months) == "ARRAY" && len(months) > 0;
+            if (ok) {
+                for (mo in months) {
+                    if (!wf_is_int(mo) || mo < 1 || mo > 12) { ok = false; }
+                }
+            }
+            if (ok) {
+                let days = get(s, "days");
+                let dok = false;
+                if (type(days) == "RECORD") {
+                    let dk = get(days, "kind");
+                    if (dk == "every-day") {
+                        dok = true;
+                    } else if (dk == "days-of-week" || dk == "days-of-month") {
+                        let lo = if (dk == "days-of-week") { 0 } else { 1 };
+                        let hi = if (dk == "days-of-week") { 6 } else { 31 };
+                        let dlist = get(days, "days");
+                        dok = type(dlist) == "ARRAY";
+                        if (dok) {
+                            for (d in dlist) {
+                                if (!wf_is_int(d) || d < lo || d > hi) { dok = false; }
+                            }
+                        }
+                    }
+                }
+                let tsel = get(s, "time");
+                let tok = false;
+                if (type(tsel) == "RECORD") {
+                    let tk = get(tsel, "kind");
+                    if (tk == "at-time") {
+                        tok = wf_time_ok(get(tsel, "time"));
+                    } else if (tk == "every") {
+                        tok = wf_is_int(get(tsel, "amount")) && get(tsel, "amount") >= 1 && get(tsel, "amount") <= 100000 && (get(tsel, "unit") == "minutes" || get(tsel, "unit") == "hours");
+                    }
+                }
+                ok = dok && tok;
+            }
+        } else {
+            ok = false;
+        }
+    }
+    ok
+};
+
+let wf_graph_ok = fn(g) {
+    // Preload isWorkflowGraph + isWorkflowNode/isWorkflowEdge/isStroke/isFields.
+    // Limits: nodes<=200 edges<=400 strokes<=500 strokePoints<=2000
+    // fields<=32 fieldName<=64 fieldText<=20000 coords |x|,|y|<=1e6 sizes (0,1e5].
+    let ok = type(g) == "RECORD" && type(get(g, "nodes")) == "ARRAY" && type(get(g, "edges")) == "ARRAY" && type(get(g, "strokes")) == "ARRAY";
+    if (ok) {
+        let nodes = g.nodes;
+        let edges = g.edges;
+        let strokes = g.strokes;
+        ok = len(nodes) <= 200 && len(edges) <= 400 && len(strokes) <= 500;
+        if (ok) {
+            let node_ids = [];
+            for (n in nodes) {
+                if (ok) {
+                    if (type(n) != "RECORD") {
+                        ok = false;
+                    } else {
+                        let nid = get(n, "id");
+                        ok = type(nid) == "STRING" && len(nid) > 0 && len(nid) <= 128 && !(nid in node_ids);
+                        if (ok) { node_ids = push(node_ids, nid); }
+                        ok = ok && get(n, "kind") in ["text", "prompt", "asset", "llm", "agent", "image", "trigger", "condition", "approval", "output", "note", "shape"];
+                        let at = get(n, "at");
+                        ok = ok && type(at) == "RECORD" && wf_is_num(get(at, "x")) && abs(get(at, "x")) <= 1000000 && wf_is_num(get(at, "y")) && abs(get(at, "y")) <= 1000000;
+                        if (ok && has(n, "size")) {
+                            let sz = get(n, "size");
+                            ok = type(sz) == "RECORD";
+                            if (ok) {
+                                for (sk in ["width", "height", "font"]) {
+                                    if (has(sz, sk)) {
+                                        let sv = get(sz, sk);
+                                        if (!wf_is_num(sv) || sv <= 0 || sv > 100000) { ok = false; }
+                                    }
+                                }
+                            }
+                        }
+                        if (ok && has(n, "locked")) {
+                            ok = type(get(n, "locked")) == "BOOLEAN";
+                        }
+                        if (ok) {
+                            let fields = get(n, "fields");
+                            ok = type(fields) == "RECORD" && len(fields) <= 32;
+                            if (ok) {
+                                for (fk in fields) {
+                                    let fv = get(fields, fk);
+                                    let vok = type(fv) == "BOOLEAN" || wf_is_num(fv) || (type(fv) == "STRING" && len(fv) <= 20000);
+                                    if (len(fk) == 0 || len(fk) > 64 || !vok) { ok = false; }
+                                }
+                            }
+                        }
+                        if (ok && has(n, "schedule")) {
+                            ok = get(n, "kind") == "trigger" && wf_schedule_ok(get(n, "schedule"));
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                let edge_ids = [];
+                for (e in edges) {
+                    if (ok) {
+                        if (type(e) != "RECORD") {
+                            ok = false;
+                        } else {
+                            let eid = get(e, "id");
+                            ok = type(eid) == "STRING" && len(eid) > 0 && len(eid) <= 128 && !(eid in edge_ids);
+                            if (ok) { edge_ids = push(edge_ids, eid); }
+                            ok = ok && type(get(e, "from")) == "STRING" && get(e, "from") in node_ids;
+                            ok = ok && type(get(e, "to")) == "STRING" && get(e, "to") in node_ids;
+                            ok = ok && get(e, "from") != get(e, "to");
+                            ok = ok && get(e, "type") in ["text", "image", "file"];
+                            if (ok && has(e, "branch")) {
+                                ok = get(e, "branch") in ["yes", "no"];
+                            }
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                let stroke_ids = [];
+                for (st in strokes) {
+                    if (ok) {
+                        if (type(st) != "RECORD") {
+                            ok = false;
+                        } else {
+                            let sid = get(st, "id");
+                            ok = type(sid) == "STRING" && len(sid) > 0 && len(sid) <= 128 && !(sid in stroke_ids);
+                            if (ok) { stroke_ids = push(stroke_ids, sid); }
+                            ok = ok && type(get(st, "brush")) == "STRING" && len(get(st, "brush")) > 0 && len(get(st, "brush")) <= 128;
+                            ok = ok && type(get(st, "color")) == "STRING" && len(get(st, "color")) > 0 && len(get(st, "color")) <= 128;
+                            ok = ok && wf_is_num(get(st, "width")) && get(st, "width") > 0 && get(st, "width") <= 100000;
+                            let pts = get(st, "points");
+                            ok = ok && type(pts) == "ARRAY" && len(pts) <= 2000;
+                            if (ok) {
+                                for (pt in pts) {
+                                    if (type(pt) != "RECORD" || !wf_is_num(get(pt, "x")) || abs(get(pt, "x")) > 1000000 || !wf_is_num(get(pt, "y")) || abs(get(pt, "y")) > 1000000) { ok = false; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ok
+};
+
+let wf_write_graph = fn(wid, g) {
+    // Replace nodes/edges for wid (positions = array indices) and upsert
+    // workflow_triggers rows for manual/schedule/webhook trigger nodes
+    // (next_due_at preserved on conflict; webhook rows untouched).
+    // Caller must have validated g with wf_graph_ok. Deletes run
+    // edges-first so FK references never dangle mid-sequence.
+    photon.sqlite.write(DB, "DELETE FROM workflow_edges WHERE workflow_id = ?", [wid]);
+    photon.sqlite.write(DB, "DELETE FROM workflow_nodes WHERE workflow_id = ?", [wid]);
+    let pos = 0;
+    for (n in g.nodes) {
+        let size = get(n, "size");
+        let has_size = type(size) == "RECORD";
+        let fields = get(n, "fields");
+        let agent_id = if (type(get(fields, "agentId")) == "STRING") { get(fields, "agentId") } else { null };
+        photon.sqlite.write(DB, "INSERT INTO workflow_nodes(workflow_id, node_id, position, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [wid, n.id, pos, n.kind, agent_id, get(get(n, "at"), "x"), get(get(n, "at"), "y"),
+             if (has_size) { get(size, "width") } else { null },
+             if (has_size) { get(size, "height") } else { null },
+             if (has_size) { get(size, "font") } else { null },
+             if (get(n, "locked") == true) { 1 } else { 0 },
+             json_stringify(fields),
+             if (has(n, "schedule")) { json_stringify(get(n, "schedule")) } else { null }]);
+        if (n.kind == "trigger") {
+            let ttype = get(fields, "trigger");
+            if (ttype == "manual" || ttype == "schedule" || ttype == "webhook") {
+                let tz = if (type(get(fields, "timezone")) == "STRING") { get(fields, "timezone") } else { null };
+                photon.sqlite.write(DB, "INSERT INTO workflow_triggers(workflow_id, node_id, kind, timezone, schedule_json, next_due_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(workflow_id, node_id) DO UPDATE SET kind = excluded.kind, timezone = excluded.timezone, schedule_json = excluded.schedule_json, updated_at = excluded.updated_at",
+                    [wid, n.id, ttype, tz, if (has(n, "schedule")) { json_stringify(get(n, "schedule")) } else { null }]);
+            }
+        }
+        pos = pos + 1;
+    }
+    pos = 0;
+    for (e in g.edges) {
+        photon.sqlite.write(DB, "INSERT INTO workflow_edges(workflow_id, edge_id, position, from_node_id, to_node_id, port_type, branch) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [wid, e.id, pos, e.from, e.to, e.type, get(e, "branch")]);
+        pos = pos + 1;
+    }
+    true
+};
+
+let wf_insert_version = fn(wid, revision, kind) {
+    // Snapshot the graph as re-read from the normalized tables so the
+    // stored graph_json round-trips isWorkflowGraph exactly.
+    let rows = photon.sqlite.query(DB, "SELECT strokes_json FROM workflows WHERE workflow_id = " + sql_str(wid));
+    let graph = if (len(rows) > 0) { wf_graph_for(wid, rows[0].strokes_json) } else { {nodes: [], edges: [], strokes: []} };
+    photon.sqlite.write(DB, "INSERT INTO workflow_versions(version_id, workflow_id, graph_revision, kind, graph_json, created_at) VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        [wf_new_id("ver"), wid, revision, kind, json_stringify(graph)]);
+    true
+};
+
+let wf_run_from_row = fn(row) {
+    // Preload isWorkflowRun: {id, workflowId, number, triggerNodeId, source, status, error, startedAt, endedAt}
+    {id: row.run_id, workflowId: row.workflow_id, number: row.number, triggerNodeId: row.trigger_node_id, source: row.source, status: row.status, error: row.error, startedAt: row.started_at, endedAt: row.ended_at}
+};
+
+let wf_step_from_row = fn(row) {
+    // Preload isWorkflowStep: waiting omitted (guard: undefined | boolean).
+    {id: row.step_id, workflowId: row.workflow_id, runId: row.run_id, nodeId: row.node_id, attempt: row.attempt, agentId: row.agent_id, status: row.status, output: row.output, branch: row.branch, error: row.error, startedAt: row.started_at, endedAt: row.ended_at}
+};
+
+let wf_steps_for_run = fn(run_id) {
+    let rows = photon.sqlite.query(DB, "SELECT step_id, workflow_id, run_id, node_id, attempt, agent_id, status, output, branch, error, started_at, ended_at FROM workflow_steps WHERE run_id = " + sql_str(run_id) + " ORDER BY created_at ASC, attempt ASC, step_id ASC");
+    map(rows, fn(r) { wf_step_from_row(r); })
+};
+
+// === END HELPERS ===
+
+// ---------------------------------------------------------------------
+// BRANCHES — each block replaces the cited current stub branch.
+// ---------------------------------------------------------------------
+
+// REPLACE (main.as ~501):
+// } else if (channel == "workflows:list") {
+//     []
+// } else if  -- keep the following "} else if" tail of the next branch.
+
 // Mirrors preload isAgentModel: /^[A-Za-z0-9][A-Za-z0-9._:/[\],=-]*$/, len<=160.
 let valid_model_id = fn(s) {
     if (type(s) != "STRING" || len(s) == 0 || len(s) > 160) {
@@ -499,7 +869,14 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     write_own("email", {enabled: v});
     {enabled: v}
 } else if (channel == "workflows:list") {
-    []
+    wf_summaries("")
+// -> next branch follows unchanged (workflows:list consumed no payload)
+
+// REPLACE (main.as ~1299-1302):
+// } else if (channel == "workflows:delete") {
+//     null
+// } else if (channel == "workflows:versions") {
+//     []
 } else if (channel == "storage:get-dashboard") {
     null
 } else if (channel == "agent:routine-calendar") {
@@ -953,7 +1330,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent-dock:drag") {
     null
 } else if (channel == "computer-use:get-state") {
-    []
+    {status: "driver-missing", permissions: [], message: "Computer use driver is not available in the Photon port"}
 } else if (channel == "computer-use:open-permission-pane") {
     []
 } else if (channel == "computer-use:close-permission-help") {
@@ -1281,13 +1658,81 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:respond-to-browser-takeover") {
     null
 } else if (channel == "agent:get-memory-selection") {
-    null
+    // Real read: selections joined from agent_memory_selections (payload =
+    // agentId string). decodeOptionalMemorySelection allows null; we return
+    // the real state. usedBytes = sum of essential memory text lengths,
+    // budgetBytes is pinned to 8192 by isAgentMemorySelectionState.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let em_srows = if (aid == "") { [] } else { photon.sqlite.query(DB, "SELECT m.memory_id AS mid, COALESCE(s.inclusion, 'searchable') AS inc, COALESCE(s.user_controlled, 0) AS uc, COALESCE(s.revision, 0) AS rev FROM projection_agent_memories m LEFT JOIN agent_memory_selections s ON s.memory_id = m.memory_id WHERE m.agent_id = " + sql_str(aid) + " ORDER BY m.created_at, m.memory_id") };
+    let em_sel = [];
+    for (em_srow in em_srows) {
+        em_sel = push(em_sel, {memoryId: em_srow.mid, inclusion: em_srow.inc, userControlled: em_srow.uc == 1, revision: em_srow.rev});
+    }
+    let em_urows = if (aid == "") { [] } else { photon.sqlite.query(DB, "SELECT COALESCE(SUM(LENGTH(m.text)), 0) AS used_bytes FROM projection_agent_memories m JOIN agent_memory_selections s ON s.memory_id = m.memory_id WHERE m.agent_id = " + sql_str(aid) + " AND s.inclusion = 'essential'") };
+    let em_used = if (len(em_urows) > 0) { em_urows[0].used_bytes ?? 0 } else { 0 };
+    {selections: em_sel, usedBytes: em_used, budgetBytes: 8192}
+// @@ agent:create-memory  REPLACE honest stub (main.as:1725-1726)
 } else if (channel == "agent:list-memories") {
-    []
+    // Real read: projection_agent_memories for the agent (payload = agentId
+    // string, renderer agentMemoriesPort.list). decodeMemories/isAgentMemory:
+    // site must be OMITTED when null (guard allows undefined, not null).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let em_rows = if (aid == "") { [] } else { photon.sqlite.query(DB, "SELECT memory_id, agent_id, text, origin, source_turn_id, created_at, updated_at, site FROM projection_agent_memories WHERE agent_id = " + sql_str(aid) + " ORDER BY updated_at DESC, memory_id") };
+    let em_out = [];
+    for (em_row in em_rows) {
+        let em_rec = {id: em_row.memory_id, agentId: em_row.agent_id, text: em_row.text, origin: em_row.origin, sourceTurnId: em_row.source_turn_id, createdAt: em_row.created_at, updatedAt: em_row.updated_at};
+        if (em_row.site != null) { em_rec["site"] = em_row.site; }
+        em_out = push(em_out, em_rec);
+    }
+    em_out
+// @@ agent:get-memory-selection  REPLACE fake-null stub (main.as:1283-1284)
 } else if (channel == "agent:delete-memory") {
-    null
+    // Payload {agentId, memoryId}; decoder is decodeVoid (null). Idempotent:
+    // deleting an already-gone memory is the desired end state, still null.
+    // Selection row cascades via FK; FTS cleaned by agent_memory_delete trigger.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let mid = if (type(p) == "RECORD") { sanitize_id(get(p, "memoryId") ?? "") } else { "" };
+    let em_err = "";
+    if (aid == "") { em_err = "agent:delete-memory requires agentId"; }
+    if (em_err == "") {
+        if (mid == "") { em_err = "agent:delete-memory requires memoryId"; }
+    }
+    if (em_err == "") {
+        try {
+            photon.openbot.db_write("DELETE FROM projection_agent_memories WHERE memory_id = ?1 AND agent_id = ?2", [mid, aid]);
+        } catch (e) { em_err = "agent:delete-memory write failed in the Photon port"; }
+    }
+    if (em_err != "") {
+        {error: em_err}
+    } else {
+        null
+    }
+// @@ agent:clear-memories  REPLACE fake-null stub (main.as:1289-1290)
 } else if (channel == "agent:clear-memories") {
-    null
+    // Payload = agentId string (renderer agentMemoriesPort.clear calls it
+    // only behind the Clear-all ConfirmDialog). Decoder is decodeVoid.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let em_err = "";
+    if (aid == "") { em_err = "agent:clear-memories requires agentId"; }
+    if (em_err == "") {
+        try {
+            photon.openbot.db_write("DELETE FROM projection_agent_memories WHERE agent_id = ?1", [aid]);
+        } catch (e) { em_err = "agent:clear-memories write failed in the Photon port"; }
+    }
+    if (em_err != "") {
+        {error: em_err}
+    } else {
+        null
+    }
+// @@ agent:channel-memories:list  REPLACE fake-empty stub (main.as:5140-5141) [BONUS]
 } else if (channel == "shared:list-tables") {
     []
 } else if (channel == "shared:delete-table") {
@@ -1297,15 +1742,49 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:list-routine-runs") {
     []
 } else if (channel == "workflows:delete") {
-    null
+    // Payload: workflowId STRING (renderer api().delete(workflowId, serverId)).
+    // Guard: decodeVoid (null). FK cascades clear nodes/edges/versions/runs/steps.
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let wid = "";
+    if (type(p) == "STRING") { wid = sanitize_id(p); } else if (type(p) == "RECORD") { wid = sanitize_id(get(p, "workflowId") ?? ""); }
+    if (len(wid) == 0 || len(wid) > 128) {
+        {error: "workflows:delete invalid workflowId"}
+    } else {
+        let affected = -1;
+        try { affected = photon.sqlite.write(DB, "DELETE FROM workflows WHERE workflow_id = ?", [wid]); } catch (e) { affected = -1; }
+        if (affected == 1) { null } else { {error: "workflows:delete workflow not found: " + wid} }
+    }
 } else if (channel == "workflows:versions") {
-    []
+    // Payload: workflowId STRING. Guard: [{id, at, kind(auto|restore|run), revision}]
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let wid = "";
+    if (type(p) == "STRING") { wid = sanitize_id(p); } else if (type(p) == "RECORD") { wid = sanitize_id(get(p, "workflowId") ?? ""); }
+    if (len(wid) == 0) {
+        []
+    } else {
+        let rows = photon.sqlite.query(DB, "SELECT version_id, kind, graph_revision, created_at FROM workflow_versions WHERE workflow_id = " + sql_str(wid) + " ORDER BY created_at DESC, version_id DESC");
+        map(rows, fn(r) { {id: r.version_id, at: r.created_at, kind: r.kind, revision: r.graph_revision} })
+    }
+
+// REPLACE (main.as ~1303-1308) OPTIONAL honesty fix (currently fake-success null;
+// execution engine out of scope -> honest error instead):
+// } else if (channel == "workflows:stop-step") {
+//     null
+// } else if (channel == "workflows:stop-run") {
+//     null
+// } else if (channel == "workflows:decide") {
+//     null
 } else if (channel == "workflows:stop-step") {
-    null
+    {error: "workflows:stop-step not available in the Photon port (local mode: execution engine out of scope)"}
 } else if (channel == "workflows:stop-run") {
-    null
+    {error: "workflows:stop-run not available in the Photon port (local mode: execution engine out of scope)"}
 } else if (channel == "workflows:decide") {
-    null
+    {error: "workflows:decide not available in the Photon port (local mode: execution engine out of scope)"}
+// NOTE: workflows:set-spot stub (null) intentionally left unchanged.
+
+// REPLACE (main.as ~1737-1776 block). New implementations first...
 } else if (channel == "workflows:set-spot") {
     null
 } else if (channel == "routine-results:resend") {
@@ -1399,7 +1878,35 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent-import:discard-hermes") {
     null
 } else if (channel == "instance-transfer:summary") {
-    []
+    // Pure read. The old [] stub FAILED decodeInstanceTransferSummary
+    // (expects {agents:[...]}). Agents/counts from projection_agents +
+    // per-agent routine/memory counts in the DB; skillCount counts entries
+    // in <workspacePath>/skills (fs.list, 0 when unavailable). fileCount/
+    // fileBytes are 0: the transfer-scoped file set definition lives in the
+    // unavailable main process (shallow fs.list cannot walk workspaces
+    // truthfully) — export itself stays honest-error, so no silent loss.
+    let it_rows = photon.sqlite.query(DB, "SELECT agent_id, agent_json FROM projection_agents ORDER BY sort_order LIMIT 500");
+    let it_out = [];
+    for (it_row in it_rows) {
+        let aj = {};
+        try { aj = json_parse(it_row.agent_json ?? "{}"); } catch (e) { aj = {}; }
+        if (!(type(aj) == "RECORD")) { aj = {}; }
+        let aid2 = it_row.agent_id ?? "";
+        let rc_rows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agent_routines WHERE agent_id = " + sql_str(aid2));
+        let rc = if (len(rc_rows) > 0) { rc_rows[0].c ?? 0 } else { 0 };
+        let mc_rows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_agent_memories WHERE agent_id = " + sql_str(aid2));
+        let mc = if (len(mc_rows) > 0) { mc_rows[0].c ?? 0 } else { 0 };
+        let wp = get(aj, "workspacePath") ?? "";
+        let sc = 0;
+        if (is_string(wp) && len(wp) > 0) {
+            let sk_entries = [];
+            try { sk_entries = photon.fs.list(wp + "/skills"); } catch (e) { sk_entries = []; }
+            sc = len(sk_entries);
+        }
+        it_out = push(it_out, {id: aid2, name: slice(get(aj, "name") ?? "", 0, 80), title: slice(get(aj, "title") ?? "", 0, 120), avatarSeed: get(aj, "avatarSeed") ?? "", avatarHue: get(aj, "avatarHue") ?? null, avatarUrl: get(aj, "avatarUrl") ?? null, skillCount: sc, routineCount: rc, memoryCount: mc, fileCount: 0, fileBytes: 0});
+    }
+    {agents: it_out}
+// @@ hosted-sites:choose-directory  REPLACE honest stub (main.as:2004-2005)
 } else if (channel == "instance-transfer:show-export") {
     null
 } else if (channel == "instance-transfer:choose") {
@@ -1431,9 +1938,56 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "voice:get-model-statuses") {
     []
 } else if (channel == "app:save-setup") {
-    {error: "app:save-setup not available in the Photon port (local mode)"}
+    // Real local equivalent: merge into CFG openbot-setup-v2.json (the file
+    // app:get-setup-state already reads) and return its decoded shape
+    // (decodeAppSetupState: completed/preferredProvider/preferredModel).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cur = read_json_file(CFG + "openbot-setup-v2.json");
+    let provider = if (type(p) == "RECORD" && has(p, "preferredProvider")) { get(p, "preferredProvider") } else { get(cur, "preferredProvider") ?? null };
+    let model = if (type(p) == "RECORD" && has(p, "preferredModel")) { get(p, "preferredModel") } else { get(cur, "preferredModel") ?? null };
+    let providers = ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"];
+    let su_err = "";
+    if (provider != null) {
+        if (!(provider in providers)) { su_err = "app:save-setup invalid preferredProvider"; }
+    }
+    if (su_err == "") {
+        if (model != null) {
+            if (!(is_string(model) && valid_model_id(model))) { su_err = "app:save-setup invalid preferredModel"; }
+        }
+    }
+    if (su_err != "") {
+        {error: su_err}
+    } else {
+        let completed_at = get(cur, "completedAt") ?? null;
+        if (completed_at == null) {
+            if (provider != null) {
+                let nrows = photon.sqlite.query(DB, "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS now_iso");
+                completed_at = if (len(nrows) > 0) { nrows[0].now_iso ?? null } else { null };
+            }
+        }
+        let rec = {version: 2};
+        if (provider != null) { rec["preferredProvider"] = provider; }
+        if (model != null) { rec["preferredModel"] = model; }
+        if (completed_at != null) { rec["completedAt"] = completed_at; }
+        write_pref(CFG + "openbot-setup-v2.json", rec);
+        {completed: completed_at != null, preferredProvider: provider, preferredModel: model}
+    }
+// @@ agent:list-memories  REPLACE fake-empty stub (main.as:1285-1286, was [])
 } else if (channel == "app:set-remote-network-route") {
-    {error: "app:set-remote-network-route not available in the Photon port (local mode)"}
+    // Payload {route:"openbot"|"private"} (renderer onSetRemoteNetworkRoute).
+    // Pure-local preference (port-local own-pref, like other settings here);
+    // tailscaleConnected stays false — the port does no Tailscale routing.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let route = if (type(p) == "RECORD") { get(p, "route") ?? "" } else { "" };
+    if (!(route == "openbot" || route == "private")) {
+        {error: "app:set-remote-network-route invalid route: " + str(route)}
+    } else {
+        write_own("remote-network-route", {route: route});
+        {route: route, tailscaleConnected: false}
+    }
+// @@ app:get-remote-network-route  REPLACE hardcoded stub (main.as:1851-1852)
 } else if (channel == "app:connect-provider") {
     {error: "app:connect-provider not available in the Photon port (local mode)"}
 } else if (channel == "app:connect-provider-mainland-china") {
@@ -1523,7 +2077,23 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "provider-detection:discover-models") {
     {error: "provider-detection:discover-models not available in the Photon port (local mode)"}
 } else if (channel == "provider-detection:set-settings") {
-    {error: "provider-detection:set-settings not available in the Photon port (local mode)"}
+    // Payload = full settings record (renderer desktopProviderDetectionCalls
+    // .setSettings). Port-local own-pref; discover-models itself stays
+    // honest-error (network scan), so this only persists the settings.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let p_rec = if (type(p) == "RECORD") { p } else { {} };
+    let cur = read_own("provider-detection");
+    let merged = merge({enabled: true, addresses: [], folders: [], hiddenIds: []}, cur, p_rec);
+    let en_raw = get(merged, "enabled");
+    let en = if (type(en_raw) == "BOOLEAN") { en_raw } else { true };
+    let addrs = get(merged, "addresses") ?? [];
+    let folds = get(merged, "folders") ?? [];
+    let hids = get(merged, "hiddenIds") ?? [];
+    let cleaned = {enabled: en, addresses: if (is_array(addrs)) { slice(map(filter(addrs, fn(x) { is_string(x); }), fn(x) { slice(x, 0, 2048); }), 0, 16) } else { [] }, folders: if (is_array(folds)) { slice(map(filter(folds, fn(x) { is_string(x); }), fn(x) { slice(x, 0, 2048); }), 0, 16) } else { [] }, hiddenIds: if (is_array(hids)) { slice(map(filter(hids, fn(x) { is_string(x); }), fn(x) { slice(x, 0, 2048); }), 0, 64) } else { [] }};
+    write_own("provider-detection", cleaned);
+    cleaned
+// @@ provider-admin:set-host-default-provider  REPLACE honest stub (main.as:1553-1554)
 } else if (channel == "acp-registry:install") {
     {error: "acp-registry:install not available in the Photon port (local mode)"}
 } else if (channel == "custom-agents:save") {
@@ -1551,7 +2121,39 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "provider-admin:account-code-login-status") {
     {error: "provider-admin:account-code-login-status not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:set-host-default-provider") {
-    {error: "provider-admin:set-host-default-provider not available in the Photon port (local mode)"}
+    // Payload {preferredProvider, preferredModel} (scoped; renderer
+    // hostDefaultProvider.save). The existing host-default GET already reads
+    // preferredProvider/preferredModel from openbot-setup-v2.json, so this
+    // writes those two keys there (preserving version/completedAt) and
+    // returns decodeHostDefaultProviderFromMain's exact two-key shape.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let provider = if (type(p) == "RECORD" && has(p, "preferredProvider")) { get(p, "preferredProvider") } else { null };
+    let model = if (type(p) == "RECORD" && has(p, "preferredModel")) { get(p, "preferredModel") } else { null };
+    let providers = ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"];
+    let hd_err = "";
+    if (provider != null) {
+        if (!(provider in providers)) { hd_err = "provider-admin:set-host-default-provider invalid preferredProvider"; }
+    }
+    if (hd_err == "") {
+        if (model != null) {
+            if (!(is_string(model) && valid_model_id(model))) { hd_err = "provider-admin:set-host-default-provider invalid preferredModel"; }
+        }
+    }
+    if (hd_err != "") {
+        {error: hd_err}
+    } else {
+        let cur = read_json_file(CFG + "openbot-setup-v2.json");
+        let rec = {};
+        for (hd_k in cur) {
+            if (hd_k != "preferredProvider" && hd_k != "preferredModel") { rec[hd_k] = get(cur, hd_k); }
+        }
+        if (provider != null) { rec["preferredProvider"] = provider; }
+        if (model != null) { rec["preferredModel"] = model; }
+        if (!(has(rec, "version"))) { rec["version"] = 2; }
+        write_pref(CFG + "openbot-setup-v2.json", rec);
+        {preferredProvider: provider, preferredModel: model}
+    }
 } else if (channel == "provider-admin:reset-usage") {
     {error: "provider-admin:reset-usage not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:relay-sign-in-status") {
@@ -1721,11 +2323,152 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:read-media-approval") {
     {error: "agent:read-media-approval not available in the Photon port (local mode)"}
 } else if (channel == "agent:set-memory-inclusion") {
-    {error: "agent:set-memory-inclusion not available in the Photon port (local mode)"}
+    // Payload {agentId, changes:[{memoryId, inclusion, expectedRevision}]}
+    // (renderer agentMemoriesPort.selection.set). inclusion "automatic" is
+    // the renderer's let-agent-decide action: back to searchable +
+    // user_controlled=0. Revision is optimistic-concurrency checked against
+    // a pre-read; the UPSERT also guards on revision in its WHERE clause.
+    // Returns the refreshed decodeMemorySelection state.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let changes_raw = if (type(p) == "RECORD") { get(p, "changes") ?? [] } else { [] };
+    let changes = if (is_array(changes_raw)) { changes_raw } else { [] };
+    let em_err = "";
+    if (aid == "") { em_err = "agent:set-memory-inclusion requires agentId"; }
+    for (em_chg in changes) {
+        if (em_err == "") {
+            let mid = if (type(em_chg) == "RECORD") { sanitize_id(get(em_chg, "memoryId") ?? "") } else { "" };
+            let inc_raw = if (type(em_chg) == "RECORD") { get(em_chg, "inclusion") ?? "" } else { "" };
+            let exp_rev = if (type(em_chg) == "RECORD") { get(em_chg, "expectedRevision") ?? -1 } else { -1 };
+            let crows = photon.sqlite.query(DB, "SELECT m.memory_id AS mid, m.text AS txt, COALESCE(s.inclusion, 'searchable') AS inc, COALESCE(s.revision, 0) AS rev FROM projection_agent_memories m LEFT JOIN agent_memory_selections s ON s.memory_id = m.memory_id WHERE m.memory_id = " + sql_str(mid) + " AND m.agent_id = " + sql_str(aid) + " LIMIT 1");
+            if (len(crows) == 0) {
+                em_err = "agent:set-memory-inclusion unknown memory for this agent: " + mid;
+            } else if (!(inc_raw == "essential" || inc_raw == "searchable" || inc_raw == "automatic")) {
+                em_err = "agent:set-memory-inclusion invalid inclusion: " + str(inc_raw);
+            } else if (!(type(exp_rev) == "INTEGER" && exp_rev == crows[0].rev)) {
+                em_err = "agent:set-memory-inclusion revision conflict for memory " + mid;
+            } else {
+                let inc = if (inc_raw == "automatic") { "searchable" } else { inc_raw };
+                let uc = if (inc_raw == "automatic") { 0 } else { 1 };
+                let budget_err = "";
+                if (inc == "essential") {
+                    if (crows[0].inc != "essential") {
+                        let urows = photon.sqlite.query(DB, "SELECT COALESCE(SUM(LENGTH(m.text)), 0) AS used_bytes FROM projection_agent_memories m JOIN agent_memory_selections s ON s.memory_id = m.memory_id WHERE m.agent_id = " + sql_str(aid) + " AND s.inclusion = 'essential'");
+                        let used_now = if (len(urows) > 0) { urows[0].used_bytes ?? 0 } else { 0 };
+                        if (used_now + len(crows[0].txt ?? "") > 8192) { budget_err = "agent:set-memory-inclusion essential memory budget exceeded (8192 bytes)"; }
+                    }
+                }
+                if (budget_err != "") {
+                    em_err = budget_err;
+                } else {
+                    try {
+                        photon.openbot.db_write("INSERT INTO agent_memory_selections(memory_id,inclusion,user_controlled,revision) VALUES (?1,?2,?3,?4+1) ON CONFLICT(memory_id) DO UPDATE SET inclusion = excluded.inclusion, user_controlled = ?3, revision = agent_memory_selections.revision + 1 WHERE agent_memory_selections.revision = ?4", [mid, inc, uc, exp_rev]);
+                    } catch (e) { em_err = "agent:set-memory-inclusion write failed in the Photon port"; }
+                }
+            }
+        }
+    }
+    if (em_err != "") {
+        {error: em_err}
+    } else {
+        let em_srows = photon.sqlite.query(DB, "SELECT m.memory_id AS mid, COALESCE(s.inclusion, 'searchable') AS inc, COALESCE(s.user_controlled, 0) AS uc, COALESCE(s.revision, 0) AS rev FROM projection_agent_memories m LEFT JOIN agent_memory_selections s ON s.memory_id = m.memory_id WHERE m.agent_id = " + sql_str(aid) + " ORDER BY m.created_at, m.memory_id");
+        let em_sel = [];
+        for (em_srow in em_srows) {
+            em_sel = push(em_sel, {memoryId: em_srow.mid, inclusion: em_srow.inc, userControlled: em_srow.uc == 1, revision: em_srow.rev});
+        }
+        let em_urows = photon.sqlite.query(DB, "SELECT COALESCE(SUM(LENGTH(m.text)), 0) AS used_bytes FROM projection_agent_memories m JOIN agent_memory_selections s ON s.memory_id = m.memory_id WHERE m.agent_id = " + sql_str(aid) + " AND s.inclusion = 'essential'");
+        let em_used = if (len(em_urows) > 0) { em_urows[0].used_bytes ?? 0 } else { 0 };
+        {selections: em_sel, usedBytes: em_used, budgetBytes: 8192}
+    }
+// @@ agent:delete-memory  REPLACE fake-null stub (main.as:1287-1288)
 } else if (channel == "agent:create-memory") {
-    {error: "agent:create-memory not available in the Photon port (local mode)"}
+    // Payload {agentId, text} (renderer agentMemoriesPort.create). One
+    // INSERT; DB triggers create the selection row (searchable/0/0) and the
+    // FTS entry. Returns decodeMemory shape read back from the DB.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let text_raw = if (type(p) == "RECORD") { get(p, "text") } else { null };
+    let text = if (is_string(text_raw)) { trim(text_raw) } else { "" };
+    let em_err = "";
+    if (aid == "") { em_err = "agent:create-memory requires agentId"; }
+    if (em_err == "") {
+        if (text == "") { em_err = "agent:create-memory requires text"; }
+    }
+    if (em_err == "") {
+        if (len(text) > 500) { em_err = "agent:create-memory text too long (max 500)"; }
+    }
+    if (em_err == "") {
+        let arows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents WHERE agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(arows) == 0) { em_err = "agent:create-memory unknown agent: " + aid; }
+    }
+    if (em_err == "") {
+        let drows = photon.sqlite.query(DB, "SELECT memory_id FROM projection_agent_memories WHERE agent_id = " + sql_str(aid) + " AND normalized_text = " + sql_str(text) + " LIMIT 1");
+        if (len(drows) > 0) { em_err = "agent:create-memory duplicate memory text for this agent"; }
+    }
+    let mid = "";
+    if (em_err == "") {
+        seed_random(now_ms());
+        mid = sanitize_id("manual-" + str(now_ms()) + "-" + str(random_int(100000, 999999)) + "-" + str(random_int(100000, 999999)));
+        try {
+            photon.openbot.db_write("INSERT INTO projection_agent_memories(memory_id,agent_id,text,normalized_text,origin,source_turn_id,created_at,updated_at,last_event_sequence,site) VALUES (?1,?2,?3,?3,'manual',NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),(SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),NULL)", [mid, aid, text]);
+        } catch (e) { em_err = "agent:create-memory write failed in the Photon port"; }
+    }
+    if (em_err != "") {
+        {error: em_err}
+    } else {
+        let rrows = photon.sqlite.query(DB, "SELECT memory_id, agent_id, text, origin, source_turn_id, created_at, updated_at, site FROM projection_agent_memories WHERE memory_id = " + sql_str(mid) + " LIMIT 1");
+        let rrow = rrows[0];
+        let em_rec = {id: rrow.memory_id, agentId: rrow.agent_id, text: rrow.text, origin: rrow.origin, sourceTurnId: rrow.source_turn_id, createdAt: rrow.created_at, updatedAt: rrow.updated_at};
+        if (rrow.site != null) { em_rec["site"] = rrow.site; }
+        em_rec
+    }
+// @@ agent:update-memory  REPLACE honest stub (main.as:1727-1728)
 } else if (channel == "agent:update-memory") {
-    {error: "agent:update-memory not available in the Photon port (local mode)"}
+    // Payload {agentId, memoryId, text} (renderer agentMemoriesPort.update).
+    // UPDATE fires agent_memory_update trigger (FTS refresh + selection
+    // revision+1), matching app behaviour.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let mid = if (type(p) == "RECORD") { sanitize_id(get(p, "memoryId") ?? "") } else { "" };
+    let text_raw = if (type(p) == "RECORD") { get(p, "text") } else { null };
+    let text = if (is_string(text_raw)) { trim(text_raw) } else { "" };
+    let em_err = "";
+    if (aid == "") { em_err = "agent:update-memory requires agentId"; }
+    if (em_err == "") {
+        if (mid == "") { em_err = "agent:update-memory requires memoryId"; }
+    }
+    if (em_err == "") {
+        if (text == "") { em_err = "agent:update-memory requires text"; }
+    }
+    if (em_err == "") {
+        if (len(text) > 500) { em_err = "agent:update-memory text too long (max 500)"; }
+    }
+    if (em_err == "") {
+        let erows = photon.sqlite.query(DB, "SELECT memory_id FROM projection_agent_memories WHERE memory_id = " + sql_str(mid) + " AND agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(erows) == 0) { em_err = "agent:update-memory unknown memory for this agent: " + mid; }
+    }
+    if (em_err == "") {
+        let drows = photon.sqlite.query(DB, "SELECT memory_id FROM projection_agent_memories WHERE agent_id = " + sql_str(aid) + " AND normalized_text = " + sql_str(text) + " AND memory_id <> " + sql_str(mid) + " LIMIT 1");
+        if (len(drows) > 0) { em_err = "agent:update-memory duplicate memory text for this agent"; }
+    }
+    if (em_err == "") {
+        try {
+            photon.openbot.db_write("UPDATE projection_agent_memories SET text = ?1, normalized_text = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), last_event_sequence = (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events) WHERE memory_id = ?2 AND agent_id = ?3", [text, mid, aid]);
+        } catch (e) { em_err = "agent:update-memory write failed in the Photon port"; }
+    }
+    if (em_err != "") {
+        {error: em_err}
+    } else {
+        let rrows = photon.sqlite.query(DB, "SELECT memory_id, agent_id, text, origin, source_turn_id, created_at, updated_at, site FROM projection_agent_memories WHERE memory_id = " + sql_str(mid) + " LIMIT 1");
+        let rrow = rrows[0];
+        let em_rec = {id: rrow.memory_id, agentId: rrow.agent_id, text: rrow.text, origin: rrow.origin, sourceTurnId: rrow.source_turn_id, createdAt: rrow.created_at, updatedAt: rrow.updated_at};
+        if (rrow.site != null) { em_rec["site"] = rrow.site; }
+        em_rec
+    }
+// @@ agent:set-memory-inclusion  REPLACE honest stub (main.as:1723-1724)
 } else if (channel == "agent:create-routine") {
     {error: "agent:create-routine not available in the Photon port (local mode)"}
 } else if (channel == "agent:update-routine") {
@@ -1735,19 +2478,314 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:automation-run-command") {
     {error: "agent:automation-run-command not available in the Photon port (local mode)"}
 } else if (channel == "workflows:get") {
-    {error: "workflows:get not available in the Photon port (local mode)"}
+    // Payload: workflowId STRING. Guard: isWorkflowDetail.
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let wid = "";
+    if (type(p) == "STRING") { wid = sanitize_id(p); } else if (type(p) == "RECORD") { wid = sanitize_id(get(p, "workflowId") ?? ""); }
+    let detail = null;
+    if (len(wid) > 0 && len(wid) <= 128) { detail = wf_detail_for(wid); }
+    if (detail == null) { {error: "workflows:get workflow not found: " + wid} } else { detail }
 } else if (channel == "workflows:create") {
-    {error: "workflows:create not available in the Photon port (local mode)"}
+    // Payload: {title, graph?, paused?} (renderer: new {title}; duplicate
+    // {title, graph, paused:true}; import {title, graph, paused:true}).
+    // Guard: isWorkflowDetail. New revision 0; no initial version row.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let title = get(prec, "title");
+    if (!wf_valid_title(title)) {
+        {error: "workflows:create invalid title"}
+    } else {
+        let has_graph = has(prec, "graph") && get(prec, "graph") != null;
+        let graph = if (has_graph) { get(prec, "graph") } else { {nodes: [], edges: [], strokes: []} };
+        if (type(graph) != "RECORD" || !wf_graph_ok(graph)) {
+            {error: "workflows:create invalid graph"}
+        } else {
+            let wid = wf_new_id("wf");
+            let paused_flag = if (get(prec, "paused") == true) { 1 } else { 0 };
+            let created = null;
+            try {
+                photon.sqlite.write(DB, "INSERT INTO workflows(workflow_id, title, graph_revision, strokes_json, next_run_number, created_at, updated_at, paused) VALUES (?, ?, 0, ?, 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?)",
+                    [wid, title, json_stringify(graph.strokes), paused_flag]);
+                if (len(graph.nodes) > 0 || len(graph.edges) > 0) { wf_write_graph(wid, graph); }
+                created = wf_detail_for(wid);
+            } catch (e) { created = null; }
+            if (created == null) { {error: "workflows:create failed"} } else { created }
+        }
+    }
 } else if (channel == "workflows:rename") {
-    {error: "workflows:rename not available in the Photon port (local mode)"}
+    // Payload: {workflowId, title}. Guard: isWorkflowSummary.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let title = get(prec, "title");
+    if (len(wid) == 0 || len(wid) > 128 || !wf_valid_title(title)) {
+        {error: "workflows:rename invalid workflowId or title"}
+    } else {
+        let affected = -1;
+        try { affected = photon.sqlite.write(DB, "UPDATE workflows SET title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE workflow_id = ?", [title, wid]); } catch (e) { affected = -1; }
+        let summary = if (affected == 1) { wf_summary_for(wid) } else { null };
+        if (summary == null) { {error: "workflows:rename workflow not found: " + wid} } else { summary }
+    }
 } else if (channel == "workflows:export-file") {
-    {error: "workflows:export-file not available in the Photon port (local mode)"}
+    // Payload = workflowId string (renderer desktopWorkflowHost.exportFile).
+    // Builds the portable envelope decodeWorkflowFile accepts (format
+    // openbot.workflow v1): graph from workflows/workflow_nodes/workflow_edges,
+    // agent/channel references resolved by display name from the DB. No save
+    // dialog in the Photon port: writes CFG photon-workflow-export-<id>.json
+    // (config-confined photon.fs.write works unprivileged) and returns the
+    // decodeWorkflowFileSaveResult shape {saved, problem}. Problems that the
+    // guard cannot express (connection/place/account remapping) stay honest
+    // errors instead of writing an unimportable file.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let wid_raw = if (type(p) == "STRING") { p } else if (type(p) == "RECORD") { get(p, "workflowId") ?? get(p, "id") ?? "" } else { "" };
+    let wid = if (is_string(wid_raw)) { sanitize_id(wid_raw) } else { "" };
+    if (wid == "") {
+        {error: "workflows:export-file requires a workflowId"}
+    } else {
+        let wf_rows = photon.sqlite.query(DB, "SELECT workflow_id, title, strokes_json FROM workflows WHERE workflow_id = " + sql_str(wid) + " LIMIT 1");
+        if (len(wf_rows) == 0) {
+            {error: "workflows:export-file workflow not found: " + wid}
+        } else {
+            let wf = wf_rows[0];
+            let title = if (is_string(wf.title)) { wf.title } else { "" };
+            let ex_err = "";
+            let strokes = [];
+            try { strokes = json_parse(wf.strokes_json ?? "[]"); } catch (e) { ex_err = "workflows:export-file invalid strokes_json"; }
+            if (!(is_array(strokes))) { strokes = []; }
+            let node_rows = photon.sqlite.query(DB, "SELECT node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json FROM workflow_nodes WHERE workflow_id = " + sql_str(wid) + " ORDER BY position LIMIT 200");
+            let ex_nodes = [];
+            for (nr in node_rows) {
+                let fields = {};
+                try { fields = json_parse(nr.fields_json ?? "{}"); } catch (e) { fields = {}; }
+                if (!(type(fields) == "RECORD")) { fields = {}; }
+                if (nr.kind == "agent") {
+                    if (is_string(nr.agent_id)) {
+                        if (len(nr.agent_id) > 0) {
+                            let fa = get(fields, "agentId");
+                            if (!(is_string(fa) && len(fa) > 0)) { fields["agentId"] = nr.agent_id; }
+                        }
+                    }
+                }
+                let node = {id: nr.node_id, kind: nr.kind, at: {x: nr.x ?? 0, y: nr.y ?? 0}, fields: fields};
+                if (nr.locked == 1) { node["locked"] = true; }
+                let size = {};
+                if (nr.width != null) {
+                    if (nr.width > 0) { size["width"] = nr.width; }
+                }
+                if (nr.height != null) {
+                    if (nr.height > 0) { size["height"] = nr.height; }
+                }
+                if (nr.font != null) {
+                    if (nr.font > 0) { size["font"] = nr.font; }
+                }
+                if (len(size) > 0) { node["size"] = size; }
+                if (nr.kind == "trigger") {
+                    if (nr.schedule_json != null) {
+                        let sched = {};
+                        try { sched = json_parse(nr.schedule_json); } catch (e) { sched = {}; }
+                        node["schedule"] = sched;
+                    }
+                }
+                ex_nodes = push(ex_nodes, node);
+            }
+            let edge_rows = photon.sqlite.query(DB, "SELECT edge_id, from_node_id, to_node_id, port_type, branch FROM workflow_edges WHERE workflow_id = " + sql_str(wid) + " ORDER BY position LIMIT 400");
+            let ex_edges = [];
+            for (er in edge_rows) {
+                let edge = {id: er.edge_id, from: er.from_node_id, to: er.to_node_id, type: er.port_type};
+                if (er.branch != null) { edge["branch"] = er.branch; }
+                ex_edges = push(ex_edges, edge);
+            }
+            let references = {};
+            let secret_fields = [];
+            let ex_problem = null;
+            for (nd in ex_nodes) {
+                if (ex_err == "") {
+                    if (ex_problem == null) {
+                        let f = nd.fields;
+                        let step_name = get(f, "stepName") ?? "";
+                        let step = if (is_string(step_name) && len(trim(step_name)) > 0) { slice(trim(step_name), 0, 255) } else { slice(nd.kind ?? "", 0, 255) };
+                        for (fk in f) {
+                            let fv = get(f, fk);
+                            if (is_string(fv)) {
+                                if (len(fv) > 0) {
+                                    if (contains(fk, "secret") || contains(fk, "password") || contains(fk, "token") || contains(fk, "apiKey")) {
+                                        secret_fields = push(secret_fields, {node: slice(nd.id ?? "", 0, 255), step: step, field: slice(fk, 0, 255)});
+                                    }
+                                }
+                            }
+                        }
+                        let file_id = get(f, "fileId");
+                        let conn_id = get(f, "connectionId");
+                        let place_id = get(f, "placeId");
+                        let acct = get(f, "account");
+                        let has_conn = (is_string(conn_id) && len(conn_id) > 0 && conn_id != "trigger") || (is_string(place_id) && len(place_id) > 0 && place_id != "trigger") || (is_string(acct) && len(acct) > 0 && acct != "trigger");
+                        if (is_string(file_id) && len(file_id) > 0) {
+                            ex_problem = {kind: "asset-missing", node: slice(nd.id ?? "", 0, 255), step: step};
+                        } else if (has_conn) {
+                            ex_err = "workflows:export-file node " + str(nd.id ?? "") + " uses a connection/place/account this port cannot remap on export";
+                        } else {
+                            let aid_ref = get(f, "agentId");
+                            if (is_string(aid_ref) && len(aid_ref) > 0 && aid_ref != "trigger") {
+                                if (!(aid_ref in references)) {
+                                    let arows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.name') AS nm, json_extract(agent_json, '$.title') AS ti FROM projection_agents WHERE agent_id = " + sql_str(aid_ref) + " LIMIT 1");
+                                    let anm = if (len(arows) > 0 && is_string(arows[0].nm)) { trim(arows[0].nm) } else { "" };
+                                    if (anm == "") {
+                                        ex_err = "workflows:export-file unknown agent reference " + aid_ref;
+                                    } else {
+                                        let ref_rec = {kind: "agent", name: slice(anm, 0, 255)};
+                                        if (is_string(arows[0].ti)) {
+                                            if (len(trim(arows[0].ti)) > 0) { ref_rec["title"] = slice(trim(arows[0].ti), 0, 255); }
+                                        }
+                                        references[aid_ref] = ref_rec;
+                                    }
+                                }
+                            }
+                            let cid_ref = get(f, "channelId");
+                            if (ex_err == "") {
+                                if (is_string(cid_ref) && len(cid_ref) > 0 && cid_ref != "trigger") {
+                                    if (!(cid_ref in references)) {
+                                        let crows = photon.sqlite.query(DB, "SELECT json_extract(channel_json, '$.name') AS nm FROM projection_channels WHERE channel_id = " + sql_str(cid_ref) + " LIMIT 1");
+                                        let cnm = if (len(crows) > 0 && is_string(crows[0].nm)) { trim(crows[0].nm) } else { "" };
+                                        if (cnm == "") {
+                                            ex_err = "workflows:export-file unknown channel reference " + cid_ref;
+                                        } else {
+                                            references[cid_ref] = {kind: "channel", name: slice(cnm, 0, 255)};
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (len(secret_fields) > 0) {
+                if (ex_problem == null) {
+                    if (ex_err == "") { ex_problem = {kind: "secret", fields: secret_fields}; }
+                }
+            }
+            let graph = {nodes: ex_nodes, edges: ex_edges, strokes: strokes};
+            if (ex_err != "") {
+                {error: ex_err}
+            } else if (ex_problem != null) {
+                {saved: false, problem: ex_problem}
+            } else if (!(is_string(title) && len(trim(title)) > 0)) {
+                {error: "workflows:export-file workflow has no title"}
+            } else if (len(json_stringify(graph)) > 1048576) {
+                {saved: false, problem: {kind: "too-large"}}
+            } else {
+                let envelope = {format: "openbot.workflow", version: 1, graphFormat: 1, minAppVersion: "0.84.0", title: slice(trim(title), 0, 160), graph: graph, references: references, links: [], assets: {}};
+                let ex_werr = "";
+                try { photon.fs.write(CFG + "photon-workflow-export-" + wid + ".json", json_stringify(envelope)); } catch (e) { ex_werr = "workflows:export-file cannot write export file in the Photon port"; }
+                if (ex_werr != "") {
+                    {error: ex_werr}
+                } else {
+                    {saved: true, problem: null}
+                }
+            }
+        }
+    }
+// @@ routine-results:destination  REPLACE honest stub (main.as:1830-1831)
 } else if (channel == "workflows:save-graph") {
-    {error: "workflows:save-graph not available in the Photon port (local mode)"}
+    // Payload: {workflowId, baseRevision, graph}.
+    // Guard: {ok:true, revision} | {ok:false, conflict: detail}.
+    // CAS: revision bump is conditional on graph_revision = baseRevision;
+    // a lost race returns the current detail as conflict (renderer merges).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let base_raw = get(prec, "baseRevision");
+    let graph = get(prec, "graph");
+    if (len(wid) == 0 || len(wid) > 128) {
+        {error: "workflows:save-graph invalid workflowId"}
+    } else if (!wf_is_int(base_raw) || base_raw < 0) {
+        {error: "workflows:save-graph invalid baseRevision"}
+    } else if (!wf_graph_ok(graph)) {
+        {error: "workflows:save-graph invalid graph"}
+    } else {
+        let base_rev = int(base_raw);
+        let rows = photon.sqlite.query(DB, "SELECT graph_revision FROM workflows WHERE workflow_id = " + sql_str(wid));
+        if (len(rows) == 0) {
+            {error: "workflows:save-graph workflow not found: " + wid}
+        } else if (rows[0].graph_revision != base_rev) {
+            {ok: false, conflict: wf_detail_for(wid)}
+        } else {
+            let new_rev = base_rev + 1;
+            let done = false;
+            try {
+                let affected = photon.sqlite.write(DB, "UPDATE workflows SET graph_revision = ?, strokes_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE workflow_id = ? AND graph_revision = ?",
+                    [new_rev, json_stringify(graph.strokes), wid, base_rev]);
+                if (affected == 1) {
+                    wf_write_graph(wid, graph);
+                    wf_insert_version(wid, new_rev, "auto");
+                    done = true;
+                }
+            } catch (e) { done = false; }
+            if (done) {
+                {ok: true, revision: new_rev}
+            } else {
+                let conflict = wf_detail_for(wid);
+                if (conflict == null) { {error: "workflows:save-graph failed"} } else { {ok: false, conflict: conflict} }
+            }
+        }
+    }
 } else if (channel == "workflows:version-graph") {
-    {error: "workflows:version-graph not available in the Photon port (local mode)"}
+    // Payload: {workflowId, versionId}. Guard: isWorkflowGraph (stored graph_json).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let vid = sanitize_id(get(prec, "versionId") ?? "");
+    let rows = if (len(wid) > 0 && len(vid) > 0) { photon.sqlite.query(DB, "SELECT graph_json FROM workflow_versions WHERE workflow_id = " + sql_str(wid) + " AND version_id = " + sql_str(vid) + " LIMIT 1") } else { [] };
+    if (len(rows) == 0) {
+        {error: "workflows:version-graph version not found: " + vid}
+    } else {
+        json_parse(rows[0].graph_json)
+    }
 } else if (channel == "workflows:restore-version") {
-    {error: "workflows:restore-version not available in the Photon port (local mode)"}
+    // Payload: {workflowId, versionId}. Guard: isWorkflowDetail.
+    // Restores the version graph as a new revision + 'restore' version row.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let vid = sanitize_id(get(prec, "versionId") ?? "");
+    let wrows = if (len(wid) > 0) { photon.sqlite.query(DB, "SELECT graph_revision FROM workflows WHERE workflow_id = " + sql_str(wid)) } else { [] };
+    let vrows = if (len(wid) > 0 && len(vid) > 0) { photon.sqlite.query(DB, "SELECT graph_json FROM workflow_versions WHERE workflow_id = " + sql_str(wid) + " AND version_id = " + sql_str(vid) + " LIMIT 1") } else { [] };
+    if (len(wrows) == 0) {
+        {error: "workflows:restore-version workflow not found: " + wid}
+    } else if (len(vrows) == 0) {
+        {error: "workflows:restore-version version not found: " + vid}
+    } else {
+        let graph = null;
+        try { graph = json_parse(vrows[0].graph_json); } catch (e) { graph = null; }
+        if (!wf_graph_ok(graph)) {
+            {error: "workflows:restore-version invalid stored graph"}
+        } else {
+            let cur_rev = wrows[0].graph_revision;
+            let new_rev = cur_rev + 1;
+            let done = false;
+            try {
+                let affected = photon.sqlite.write(DB, "UPDATE workflows SET graph_revision = ?, strokes_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE workflow_id = ? AND graph_revision = ?",
+                    [new_rev, json_stringify(graph.strokes), wid, cur_rev]);
+                if (affected == 1) {
+                    wf_write_graph(wid, graph);
+                    wf_insert_version(wid, new_rev, "restore");
+                    done = true;
+                }
+            } catch (e) { done = false; }
+            if (done) {
+                let detail = wf_detail_for(wid);
+                if (detail == null) { {error: "workflows:restore-version failed"} } else { detail }
+            } else {
+                {error: "workflows:restore-version failed"}
+            }
+        }
+    }
 } else if (channel == "workflows:start-run") {
     {error: "workflows:start-run not available in the Photon port (local mode)"}
 } else if (channel == "workflows:run-step") {
@@ -1755,11 +2793,55 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "workflows:retry-step") {
     {error: "workflows:retry-step not available in the Photon port (local mode)"}
 } else if (channel == "workflows:runs") {
-    {error: "workflows:runs not available in the Photon port (local mode)"}
+    // Payload: {workflowId, limit} (renderer sends cumulative limit
+    // 20/40/60...; no cursor parameter exists). Guard: isWorkflowRunPage.
+    // nextBefore = started_at of the oldest returned run when more exist
+    // (renderer only null-checks it). Solo steps capped at 50 (runs-page limit).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let lim_raw = get(prec, "limit");
+    let lim = if (wf_is_int(lim_raw) && lim_raw >= 1 && lim_raw <= 1000) { int(lim_raw) } else { 20 };
+    let rows = if (len(wid) > 0) { photon.sqlite.query(DB, "SELECT run_id, workflow_id, number, trigger_node_id, source, status, error, started_at, ended_at FROM workflow_runs WHERE workflow_id = " + sql_str(wid) + " ORDER BY started_at DESC, number DESC LIMIT " + str(lim + 1)) } else { [] };
+    let has_more = len(rows) > lim;
+    let runs = [];
+    let ri = 0;
+    while (ri < lim && ri < len(rows)) {
+        runs = push(runs, {run: wf_run_from_row(rows[ri]), steps: wf_steps_for_run(rows[ri].run_id)});
+        ri = ri + 1;
+    }
+    let solo_rows = if (len(wid) > 0) { photon.sqlite.query(DB, "SELECT step_id, workflow_id, run_id, node_id, attempt, agent_id, status, output, branch, error, started_at, ended_at FROM workflow_steps WHERE workflow_id = " + sql_str(wid) + " AND run_id IS NULL ORDER BY created_at DESC, step_id ASC LIMIT 50") } else { [] };
+    let next_before = if (has_more && lim > 0) { rows[lim - 1].started_at } else { null };
+    {runs: runs, soloSteps: map(solo_rows, fn(r) { wf_step_from_row(r); }), nextBefore: next_before}
 } else if (channel == "workflows:run") {
-    {error: "workflows:run not available in the Photon port (local mode)"}
+    // Payload: runId STRING. Guard: isWorkflowRunDetail.
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let rid = "";
+    if (type(p) == "STRING") { rid = sanitize_id(p); } else if (type(p) == "RECORD") { rid = sanitize_id(get(p, "runId") ?? ""); }
+    let rows = if (len(rid) > 0) { photon.sqlite.query(DB, "SELECT run_id, workflow_id, number, trigger_node_id, source, status, error, started_at, ended_at FROM workflow_runs WHERE run_id = " + sql_str(rid) + " LIMIT 1") } else { [] };
+    if (len(rows) == 0) {
+        {error: "workflows:run run not found: " + rid}
+    } else {
+        {run: wf_run_from_row(rows[0]), steps: wf_steps_for_run(rid)}
+    }
 } else if (channel == "workflows:step-settings") {
-    {error: "workflows:step-settings not available in the Photon port (local mode)"}
+    // Payload: stepId STRING. Guard: {settings: null|fields, sources: null|[...]}
+    // Direct projection of workflow_steps.settings_json / sources_json.
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let sid = "";
+    if (type(p) == "STRING") { sid = sanitize_id(p); } else if (type(p) == "RECORD") { sid = sanitize_id(get(p, "stepId") ?? ""); }
+    let rows = if (len(sid) > 0) { photon.sqlite.query(DB, "SELECT settings_json, sources_json FROM workflow_steps WHERE step_id = " + sql_str(sid) + " LIMIT 1") } else { [] };
+    if (len(rows) == 0) {
+        {error: "workflows:step-settings step not found: " + sid}
+    } else {
+        let settings_raw = rows[0].settings_json;
+        let sources_raw = rows[0].sources_json;
+        {settings: if (settings_raw == null) { null } else { json_parse(settings_raw) },
+         sources: if (sources_raw == null) { null } else { json_parse(sources_raw) }}
+    }
 } else if (channel == "workflows:rotate-webhook-secret") {
     {error: "workflows:rotate-webhook-secret not available in the Photon port (local mode)"}
 } else if (channel == "workflows:github-options") {
@@ -1827,11 +2909,109 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "email:suggest") {
     {error: "email:suggest not available in the Photon port (local mode)"}
 } else if (channel == "routine-results:destination") {
-    {error: "routine-results:destination not available in the Photon port (local mode)"}
+    // Payload {agentId, routineId}; decoder is nullable destination.
+    // Real read from routine_result_destinations joined to its routine.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let rid = if (type(p) == "RECORD") { sanitize_id(get(p, "routineId") ?? "") } else { "" };
+    if (aid == "" || rid == "") {
+        null
+    } else {
+        let drows = photon.sqlite.query(DB, "SELECT d.connection_id, d.platform, d.connection_name, d.place_id, d.place_name FROM routine_result_destinations d JOIN projection_agent_routines r ON r.routine_id = d.routine_id WHERE d.routine_id = " + sql_str(rid) + " AND r.agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(drows) == 0) {
+            null
+        } else {
+            let drow = drows[0];
+            {connectionId: drow.connection_id, platform: drow.platform, connectionName: drow.connection_name, placeId: drow.place_id, placeName: drow.place_name}
+        }
+    }
+// @@ routine-results:set-destination  REPLACE honest stub (main.as:1832-1833)
 } else if (channel == "routine-results:set-destination") {
-    {error: "routine-results:set-destination not available in the Photon port (local mode)"}
+    // Payload {agentId, routineId, destination|null}; decoder returns the
+    // nullable destination. Null clears the row. FK to
+    // projection_messaging_connections is enforced by the DB write.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let rid = if (type(p) == "RECORD") { sanitize_id(get(p, "routineId") ?? "") } else { "" };
+    let dest = if (type(p) == "RECORD") { get(p, "destination") ?? null } else { null };
+    let rt_err = "";
+    if (aid == "") { rt_err = "routine-results:set-destination requires agentId"; }
+    if (rt_err == "") {
+        if (rid == "") { rt_err = "routine-results:set-destination requires routineId"; }
+    }
+    if (rt_err == "") {
+        let rrows = photon.sqlite.query(DB, "SELECT routine_id FROM projection_agent_routines WHERE routine_id = " + sql_str(rid) + " AND agent_id = " + sql_str(aid) + " LIMIT 1");
+        if (len(rrows) == 0) { rt_err = "routine-results:set-destination unknown routine for this agent: " + rid; }
+    }
+    if (rt_err != "") {
+        {error: rt_err}
+    } else if (dest == null) {
+        let rt_werr = "";
+        try {
+            photon.openbot.db_write("DELETE FROM routine_result_destinations WHERE routine_id = ?1", [rid]);
+        } catch (e) { rt_werr = "routine-results:set-destination write failed in the Photon port"; }
+        if (rt_werr != "") {
+            {error: rt_werr}
+        } else {
+            null
+        }
+    } else if (!(type(dest) == "RECORD")) {
+        {error: "routine-results:set-destination destination must be a record or null"}
+    } else {
+        let cid = get(dest, "connectionId") ?? "";
+        let platform = get(dest, "platform") ?? "";
+        let cname = get(dest, "connectionName") ?? "";
+        let pid = get(dest, "placeId") ?? "";
+        let pname = get(dest, "placeName") ?? "";
+        let platforms = ["slack", "discord", "telegram", "whatsapp"];
+        let rt_verr = "";
+        if (!(is_string(cid) && len(cid) > 0 && len(cid) <= 128)) { rt_verr = "routine-results:set-destination invalid connectionId"; }
+        if (rt_verr == "") {
+            if (!(is_string(platform) && platform in platforms)) { rt_verr = "routine-results:set-destination invalid platform"; }
+        }
+        if (rt_verr == "") {
+            if (!(is_string(cname) && len(cname) <= 256)) { rt_verr = "routine-results:set-destination invalid connectionName"; }
+        }
+        if (rt_verr == "") {
+            if (!(is_string(pid) && len(pid) > 0 && len(pid) <= 128)) { rt_verr = "routine-results:set-destination invalid placeId"; }
+        }
+        if (rt_verr == "") {
+            if (!(is_string(pname) && len(pname) <= 256)) { rt_verr = "routine-results:set-destination invalid placeName"; }
+        }
+        if (rt_verr != "") {
+            {error: rt_verr}
+        } else {
+            let rt_werr2 = "";
+            try {
+                photon.openbot.db_write("INSERT INTO routine_result_destinations(routine_id,connection_id,platform,connection_name,place_id,place_name,updated_at) VALUES (?1,?2,?3,?4,?5,?6,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(routine_id) DO UPDATE SET connection_id = excluded.connection_id, platform = excluded.platform, connection_name = excluded.connection_name, place_id = excluded.place_id, place_name = excluded.place_name, updated_at = excluded.updated_at", [rid, cid, platform, cname, pid, pname]);
+            } catch (e) { rt_werr2 = "routine-results:set-destination write failed in the Photon port (unknown connection?)"; }
+            if (rt_werr2 != "") {
+                {error: rt_werr2}
+            } else {
+                {connectionId: cid, platform: platform, connectionName: cname, placeId: pid, placeName: pname}
+            }
+        }
+    }
+// @@ routine-results:deliveries  REPLACE honest stub (main.as:1834-1835)
 } else if (channel == "routine-results:deliveries") {
-    {error: "routine-results:deliveries not available in the Photon port (local mode)"}
+    // Payload {agentId, routineId} (unscoped request). Real read from
+    // routine_result_deliveries; DB-only status 'quiet' and non-guard
+    // reasons are excluded/coerced so decodeRoutineResultDeliveries holds.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let rid = if (type(p) == "RECORD") { sanitize_id(get(p, "routineId") ?? "") } else { "" };
+    let rt_rows = if (aid == "" || rid == "") { [] } else { photon.sqlite.query(DB, "SELECT run_id, status, reason, attempts, connection_id, platform, connection_name, place_id, place_name, updated_at, sent_at FROM routine_result_deliveries WHERE routine_id = " + sql_str(rid) + " AND agent_id = " + sql_str(aid) + " AND status IN ('pending','sending','sent','failed','uncertain') ORDER BY updated_at DESC, run_id DESC LIMIT 50") };
+    let rt_out = [];
+    let rt_reasons = ["expired", "connection-gone", "refused", "send-failed", "restart", "stopped"];
+    for (rt_row in rt_rows) {
+        let rt_reason = if (rt_row.reason in rt_reasons) { rt_row.reason } else { null };
+        rt_out = push(rt_out, {runId: rt_row.run_id, status: rt_row.status, reason: rt_reason, attempts: rt_row.attempts, destination: {connectionId: rt_row.connection_id, platform: rt_row.platform, connectionName: rt_row.connection_name, placeId: rt_row.place_id, placeName: rt_row.place_name}, updatedAt: rt_row.updated_at, sentAt: rt_row.sent_at});
+    }
+    rt_out
+// @@ instance-transfer:summary  REPLACE fake-empty stub (main.as:1401-1402, was [])
 } else if (channel == "agent:import-attachments") {
     {error: "agent:import-attachments not available in the Photon port (local mode)"}
 } else if (channel == "browser:picture-in-picture-open") {
@@ -1849,7 +3029,11 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "remote-desktop:connect") {
     {error: "remote-desktop:connect not available in the Photon port (local mode)"}
 } else if (channel == "app:get-remote-network-route") {
-    {route: "openbot", tailscaleConnected: false}
+    // Pair of the set above (was hardcoded {route:"openbot"}).
+    let pref = read_own("remote-network-route");
+    let route = get(pref, "route") ?? "openbot";
+    {route: if (route == "private") { "private" } else { "openbot" }, tailscaleConnected: false}
+// @@ provider-detection:get-settings  REPLACE hardcoded stub (main.as:1871-1872)
 } else if (channel == "provider-runtimes:check-for-updates") {
     {revision: 0, providers: {codex: runtime_ready, claude: runtime_ready, grok: runtime_ready, opencode: runtime_ready, antigravity: runtime_ready, cursor: runtime_ready, cline: runtime_ready, kimi: runtime_ready, pi: runtime_ready, muse: runtime_ready, devin: runtime_ready, copilot: runtime_ready, mistral: runtime_ready}, toolRuntimes: {bun: runtime_ready}}
 } else if (channel == "voice:get-model-status") {
@@ -1869,7 +3053,18 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent-dock:list-displays") {
     []
 } else if (channel == "provider-detection:get-settings") {
-    {enabled: true, addresses: [], folders: [], hiddenIds: []}
+    // Pair of the set below (was hardcoded {enabled:true,...}). Defaults
+    // preserve the previous hardcoded behaviour when nothing is stored.
+    // Limits from PROVIDER_DETECTION_LIMITS: entries 16, entryLength 2048,
+    // hidden 64 (isProviderDetectionSettings).
+    let pref = read_own("provider-detection");
+    let en_raw = get(pref, "enabled");
+    let en = if (type(en_raw) == "BOOLEAN") { en_raw } else { true };
+    let addrs = get(pref, "addresses") ?? [];
+    let folds = get(pref, "folders") ?? [];
+    let hids = get(pref, "hiddenIds") ?? [];
+    {enabled: en, addresses: if (is_array(addrs)) { slice(map(filter(addrs, fn(x) { is_string(x); }), fn(x) { slice(x, 0, 2048); }), 0, 16) } else { [] }, folders: if (is_array(folds)) { slice(map(filter(folds, fn(x) { is_string(x); }), fn(x) { slice(x, 0, 2048); }), 0, 16) } else { [] }, hiddenIds: if (is_array(hids)) { slice(map(filter(hids, fn(x) { is_string(x); }), fn(x) { slice(x, 0, 2048); }), 0, 64) } else { [] }}
+// @@ provider-detection:set-settings  REPLACE honest stub (main.as:1526-1527)
 } else if (channel == "provider-admin:get-runtimes") {
     {revision: 0, providers: {codex: runtime_ready, claude: runtime_ready, grok: runtime_ready, opencode: runtime_ready, antigravity: runtime_ready, cursor: runtime_ready, cline: runtime_ready, kimi: runtime_ready, pi: runtime_ready, muse: runtime_ready, devin: runtime_ready, copilot: runtime_ready, mistral: runtime_ready}, toolRuntimes: {bun: runtime_ready}}
 } else if (channel == "provider-admin:check-runtime-updates") {
@@ -2002,7 +3197,11 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let p = arg_payload(raw);
     {agentId: sanitize_id(get(p, "agentId") ?? ""), sectionId: null}
 } else if (channel == "hosted-sites:choose-directory") {
-    {error: "hosted-sites:choose-directory not available in the Photon port (local mode)"}
+    // Dialog-only leftover: no native directory dialog in the Photon port.
+    // decodeNullablePath accepts null, which is exactly the dialog-cancel
+    // result in the real app — truthful cancelled pattern (Phase-1 B style).
+    null
+// @@ app:set-remote-network-route  REPLACE honest stub (main.as:1436-1437)
 } else if (channel == "voice:model-status") {
     {modelId: "parakeet-tdt-0.6b-v3", phase: "missing", progress: null, message: null}
 } else if (channel == "voice:stream-transcript") {
@@ -5138,17 +6337,133 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 
 // --- agent:channel-memories:* ---
 } else if (channel == "agent:channel-memories:list") {
-    []
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "channelId") ?? "") };
+    let cm_rows = if (cid == "") { [] } else { photon.sqlite.query(DB, "SELECT memory_id, channel_id, text, origin, source_turn_id, created_at, updated_at FROM projection_channel_memories WHERE channel_id = " + sql_str(cid) + " ORDER BY updated_at DESC, memory_id") };
+    let cm_out = [];
+    for (cm_row in cm_rows) {
+        cm_out = push(cm_out, {id: cm_row.memory_id, channelId: cm_row.channel_id, text: cm_row.text, origin: cm_row.origin, sourceTurnId: cm_row.source_turn_id, createdAt: cm_row.created_at, updatedAt: cm_row.updated_at});
+    }
+    cm_out
+// @@ agent:channel-memories:create  REPLACE honest stub (main.as:5142-5143) [BONUS]
 } else if (channel == "agent:channel-memories:create") {
-    {error: "agent:channel-memories:create not available in the Photon port (local mode)"}
+    // Payload {channelId, text} (renderer channelMemoriesPort.create).
+    // projection_channel_memories has no FTS/selection triggers (verified).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "RECORD") { sanitize_id(get(p, "channelId") ?? "") } else { "" };
+    let text_raw = if (type(p) == "RECORD") { get(p, "text") } else { null };
+    let text = if (is_string(text_raw)) { trim(text_raw) } else { "" };
+    let cm_err = "";
+    if (cid == "") { cm_err = "agent:channel-memories:create requires channelId"; }
+    if (cm_err == "") {
+        if (text == "") { cm_err = "agent:channel-memories:create requires text"; }
+    }
+    if (cm_err == "") {
+        if (len(text) > 500) { cm_err = "agent:channel-memories:create text too long (max 500)"; }
+    }
+    if (cm_err == "") {
+        let crows = photon.sqlite.query(DB, "SELECT channel_id FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+        if (len(crows) == 0) { cm_err = "agent:channel-memories:create unknown channel: " + cid; }
+    }
+    if (cm_err == "") {
+        let drows = photon.sqlite.query(DB, "SELECT memory_id FROM projection_channel_memories WHERE channel_id = " + sql_str(cid) + " AND normalized_text = " + sql_str(text) + " LIMIT 1");
+        if (len(drows) > 0) { cm_err = "agent:channel-memories:create duplicate memory text for this channel"; }
+    }
+    let mid = "";
+    if (cm_err == "") {
+        seed_random(now_ms());
+        mid = sanitize_id("manual-" + str(now_ms()) + "-" + str(random_int(100000, 999999)) + "-" + str(random_int(100000, 999999)));
+        try {
+            photon.openbot.db_write("INSERT INTO projection_channel_memories(memory_id,channel_id,text,normalized_text,origin,source_turn_id,created_at,updated_at,last_event_sequence) VALUES (?1,?2,?3,?3,'manual',NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),(SELECT COALESCE(MAX(sequence),0) FROM orchestration_events))", [mid, cid, text]);
+        } catch (e) { cm_err = "agent:channel-memories:create write failed in the Photon port"; }
+    }
+    if (cm_err != "") {
+        {error: cm_err}
+    } else {
+        let rrows = photon.sqlite.query(DB, "SELECT memory_id, channel_id, text, origin, source_turn_id, created_at, updated_at FROM projection_channel_memories WHERE memory_id = " + sql_str(mid) + " LIMIT 1");
+        let rrow = rrows[0];
+        {id: rrow.memory_id, channelId: rrow.channel_id, text: rrow.text, origin: rrow.origin, sourceTurnId: rrow.source_turn_id, createdAt: rrow.created_at, updatedAt: rrow.updated_at}
+    }
+// @@ agent:channel-memories:update  REPLACE honest stub (main.as:5144-5145) [BONUS]
 } else if (channel == "agent:channel-memories:update") {
-    {error: "agent:channel-memories:update not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "RECORD") { sanitize_id(get(p, "channelId") ?? "") } else { "" };
+    let mid = if (type(p) == "RECORD") { sanitize_id(get(p, "memoryId") ?? "") } else { "" };
+    let text_raw = if (type(p) == "RECORD") { get(p, "text") } else { null };
+    let text = if (is_string(text_raw)) { trim(text_raw) } else { "" };
+    let cm_err = "";
+    if (cid == "") { cm_err = "agent:channel-memories:update requires channelId"; }
+    if (cm_err == "") {
+        if (mid == "") { cm_err = "agent:channel-memories:update requires memoryId"; }
+    }
+    if (cm_err == "") {
+        if (text == "") { cm_err = "agent:channel-memories:update requires text"; }
+    }
+    if (cm_err == "") {
+        if (len(text) > 500) { cm_err = "agent:channel-memories:update text too long (max 500)"; }
+    }
+    if (cm_err == "") {
+        let erows = photon.sqlite.query(DB, "SELECT memory_id FROM projection_channel_memories WHERE memory_id = " + sql_str(mid) + " AND channel_id = " + sql_str(cid) + " LIMIT 1");
+        if (len(erows) == 0) { cm_err = "agent:channel-memories:update unknown memory for this channel: " + mid; }
+    }
+    if (cm_err == "") {
+        let drows = photon.sqlite.query(DB, "SELECT memory_id FROM projection_channel_memories WHERE channel_id = " + sql_str(cid) + " AND normalized_text = " + sql_str(text) + " AND memory_id <> " + sql_str(mid) + " LIMIT 1");
+        if (len(drows) > 0) { cm_err = "agent:channel-memories:update duplicate memory text for this channel"; }
+    }
+    if (cm_err == "") {
+        try {
+            photon.openbot.db_write("UPDATE projection_channel_memories SET text = ?1, normalized_text = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), last_event_sequence = (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events) WHERE memory_id = ?2 AND channel_id = ?3", [text, mid, cid]);
+        } catch (e) { cm_err = "agent:channel-memories:update write failed in the Photon port"; }
+    }
+    if (cm_err != "") {
+        {error: cm_err}
+    } else {
+        let rrows = photon.sqlite.query(DB, "SELECT memory_id, channel_id, text, origin, source_turn_id, created_at, updated_at FROM projection_channel_memories WHERE memory_id = " + sql_str(mid) + " LIMIT 1");
+        let rrow = rrows[0];
+        {id: rrow.memory_id, channelId: rrow.channel_id, text: rrow.text, origin: rrow.origin, sourceTurnId: rrow.source_turn_id, createdAt: rrow.created_at, updatedAt: rrow.updated_at}
+    }
+// @@ agent:channel-memories:delete  REPLACE honest stub (main.as:5146-5147) [BONUS]
 } else if (channel == "agent:channel-memories:delete") {
-    {error: "agent:channel-memories:delete not available in the Photon port (local mode)"}
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "RECORD") { sanitize_id(get(p, "channelId") ?? "") } else { "" };
+    let mid = if (type(p) == "RECORD") { sanitize_id(get(p, "memoryId") ?? "") } else { "" };
+    let cm_err = "";
+    if (cid == "") { cm_err = "agent:channel-memories:delete requires channelId"; }
+    if (cm_err == "") {
+        if (mid == "") { cm_err = "agent:channel-memories:delete requires memoryId"; }
+    }
+    if (cm_err == "") {
+        try {
+            photon.openbot.db_write("DELETE FROM projection_channel_memories WHERE memory_id = ?1 AND channel_id = ?2", [mid, cid]);
+        } catch (e) { cm_err = "agent:channel-memories:delete write failed in the Photon port"; }
+    }
+    if (cm_err != "") {
+        {error: cm_err}
+    } else {
+        null
+    }
+// @@ agent:channel-memories:clear  REPLACE honest stub (main.as:5148-5149) [BONUS]
 } else if (channel == "agent:channel-memories:clear") {
-    {error: "agent:channel-memories:clear not available in the Photon port (local mode)"}
-
-// --- agent:channel-routines:* ---
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "channelId") ?? "") };
+    let cm_err = "";
+    if (cid == "") { cm_err = "agent:channel-memories:clear requires channelId"; }
+    if (cm_err == "") {
+        try {
+            photon.openbot.db_write("DELETE FROM projection_channel_memories WHERE channel_id = ?1", [cid]);
+        } catch (e) { cm_err = "agent:channel-memories:clear write failed in the Photon port"; }
+    }
+    if (cm_err != "") {
+        {error: cm_err}
+    } else {
+        null
+    }
+// @@ workflows:export-file  REPLACE honest stub (main.as:1743-1744)
 } else if (channel == "agent:channel-routines:list") {
     []
 } else if (channel == "agent:channel-routines:create") {
@@ -5334,7 +6649,23 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 
 // --- workflows:setPaused ---
 } else if (channel == "workflows:setPaused") {
-    {error: "workflows:setPaused not available in the Photon port (local mode)"}
+    // Payload: {workflowId, paused:boolean}. Guard: isWorkflowSummary
+    // (paused key present ONLY when true).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let paused_raw = get(prec, "paused");
+    if (len(wid) == 0 || len(wid) > 128 || type(paused_raw) != "BOOLEAN") {
+        {error: "workflows:setPaused invalid workflowId or paused"}
+    } else {
+        let affected = -1;
+        try { affected = photon.sqlite.write(DB, "UPDATE workflows SET paused = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE workflow_id = ?", [if (paused_raw) { 1 } else { 0 }, wid]); } catch (e) { affected = -1; }
+        let summary = if (affected == 1) { wf_summary_for(wid) } else { null };
+        if (summary == null) { {error: "workflows:setPaused workflow not found: " + wid} } else { summary }
+    }
+    // (no closing brace here: the following "} else {" unimplemented arm
+    //  in main.as closes this branch, per chain convention)
 } else {
     {error: "unimplemented channel: " + channel}
 };
