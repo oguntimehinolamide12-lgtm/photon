@@ -190,25 +190,35 @@
       // Reload fallback is scheduled independently of the page
       // fetch: previously it lived inside the fetch .then(), so
       // any fetch failure (or a throw on page.messages) disabled
-      // the only self-heal. It re-checks after a successful page
-      // dispatch too, giving the renderer time to paint.
-      var fallbackTimer = null;
-      var scheduleVisibilityCheck = function (delay) {
-        if (fallbackTimer) clearTimeout(fallbackTimer);
-        fallbackTimer = setTimeout(function () {
-          var firstLine = "";
-          var lines = sentText.split("\n");
-          for (var i = 0; i < lines.length; i++) {
-            if (lines[i].trim()) { firstLine = lines[i].trim(); break; }
-          }
-          var needle = firstLine.slice(0, 40);
-          if (needle && document.body && document.body.innerText.indexOf(needle) < 0) {
-            window.__photonTrace.push("send-visibility-reload");
-            window.location.reload();
-          }
-        }, delay);
+      // the only self-heal.
+      //
+      // Staged grace (Phase 1.1): the page event is re-dispatched
+      // at +2.5s and +6s (a dispatch that races store readiness
+      // can be missed; re-applying the same page is idempotent),
+      // and the reload only fires at +12s if the text still isn't
+      // painted. The old single 1.8s check reloaded the page
+      // while a slow-but-correct paint was still in flight,
+      // losing scroll/selection ("no sign of life").
+      var sentNeedle = (function () {
+        var lines = sentText.split("\n");
+        for (var i = 0; i < lines.length; i++) {
+          if (lines[i].trim()) return lines[i].trim().slice(0, 40);
+        }
+        return "";
+      })();
+      var isVisible = function () {
+        return !!(
+          sentNeedle &&
+          document.body &&
+          document.body.innerText.indexOf(sentNeedle) >= 0
+        );
       };
-      scheduleVisibilityCheck(1800);
+      setTimeout(function () {
+        if (!isVisible()) {
+          window.__photonTrace.push("send-visibility-reload");
+          window.location.reload();
+        }
+      }, 12000);
       if (!agentId) return;
       var invalidatedSent = false;
       var sendInvalidated = function (revision) {
@@ -233,10 +243,12 @@
       // messages. Note conversation-invalidated alone does NOT
       // paint in the renderer (it only refreshes read state);
       // the page event (applyConversationPage) is load-bearing.
-      invoke("agent:read-conversation-page", {
-        serverId: scoped.serverId,
-        payload: { agentId: agentId, limit: 50 },
-      }).then(function (page) {
+      var fetchAndDispatchPage = function () {
+        if (isVisible()) return;
+        invoke("agent:read-conversation-page", {
+          serverId: scoped.serverId,
+          payload: { agentId: agentId, limit: 50 },
+        }).then(function (page) {
         var count = page && Array.isArray(page.messages) ? page.messages.length : -1;
         window.__photonTrace.push("page-fetch:" + count);
         var dispatched = false;
@@ -277,11 +289,17 @@
           // event was dropped — rely on the reload fallback.
           dispatched = window.__photonBridgeErrors.length === errorsBefore;
         }
-        if (dispatched) scheduleVisibilityCheck(1800);
-      }).catch(function (e) {
-        window.__photonBridgeErrors.push("page-fetch: " + ((e && e.message) || e));
-        // Fallback timer already scheduled above remains armed.
-      });
+        if (!dispatched) {
+          window.__photonTrace.push("page-dispatch-dropped");
+        }
+        }).catch(function (e) {
+          window.__photonBridgeErrors.push("page-fetch: " + ((e && e.message) || e));
+          // Reload timer above remains armed regardless.
+        });
+      };
+      fetchAndDispatchPage();
+      setTimeout(fetchAndDispatchPage, 2500);
+      setTimeout(fetchAndDispatchPage, 6000);
     }
     // Mark-read sync: decodeAgentSyncChangedEvent requires
     // {serverId: string, name: string} on channel

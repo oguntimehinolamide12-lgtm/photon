@@ -4242,12 +4242,33 @@ fn browser_tab_open(
     if url.len() > 8192 {
         return Err("browser tab url too long".to_string());
     }
+    let owner_thread_s = owner_thread.map(|s| s.to_string()).filter(|s| !s.is_empty());
+    let owner_agent_s = owner_agent.map(|s| s.to_string()).filter(|s| !s.is_empty());
+    // Idempotent open: the renderer restores persisted tabs via
+    // browser:open on every page load. Without dedupe each load
+    // minted fresh tabs for the same (url, owner) until the cap
+    // rejected all opens ("browser pages stopped opening").
+    // Reuse the existing tab for the same url+owner instead.
+    {
+        let tabs = ctx.browser_tabs.lock().unwrap();
+        if let Some(existing) = tabs.iter().find(|t| {
+            t.url == url
+                && t.owner_thread == owner_thread_s
+                && t.owner_agent == owner_agent_s
+        }) {
+            let record = browser_tab_record(existing);
+            let id = existing.id.clone();
+            drop(tabs);
+            *ctx.browser_active.lock().unwrap() = Some(id);
+            return Ok(record);
+        }
+    }
     let tab = BrowserTab {
         id: uuid4_string().unwrap_or_else(|_| "tab-1".to_string()),
         title: browser_tab_title(url),
         url: url.to_string(),
-        owner_thread: owner_thread.map(|s| s.to_string()).filter(|s| !s.is_empty()),
-        owner_agent: owner_agent.map(|s| s.to_string()).filter(|s| !s.is_empty()),
+        owner_thread: owner_thread_s,
+        owner_agent: owner_agent_s,
     };
     let record = browser_tab_record(&tab);
     let id = tab.id.clone();
