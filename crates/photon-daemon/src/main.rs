@@ -2438,6 +2438,7 @@ fn make_host(
                 || name == "photon.openbot.db_write"
                 || name == "photon.openbot.instance_export"
                 || name == "photon.openbot.channel_save"
+                || name == "photon.openbot.agent_update"
                 || name == "photon.openbot.channel_mark_read"
                 || name == "photon.openbot.channel_delete_message"
                 || name == "photon.openbot.channel_delete"
@@ -2689,6 +2690,14 @@ fn make_host(
                     openbot_channel_save(channel_json, operation_id)
                 }
                 _ => Err("photon.openbot.channel_save(channelJson, operationId)".to_string()),
+            },
+            "photon.openbot.agent_update" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(patch_json), O::Str(operation_id)] => {
+                    openbot_agent_update(agent_id, patch_json, operation_id)
+                }
+                _ => Err(
+                    "photon.openbot.agent_update(agentId, patchJson, operationId)".to_string(),
+                ),
             },
             "photon.openbot.channel_mark_read" => match args.as_slice() {
                 [O::Str(channel_id), O::Int(through), O::Str(operation_id)] => {
@@ -10259,6 +10268,778 @@ fn openbot_channel_save(
         )
         .map_err(|e| e.to_string())?;
         Ok(json_value_to_object(&record))
+    })
+}
+
+// ── agent:update (Electron IPC agent:update → AgentStore.updateAgent →
+// AgentRoster.replaceAgents). Electron semantics (0.84.0 main):
+//   command_id  `agents:${eventType}:${randomUUID()}` — here the uuid slot
+//               is the caller's operationId (replay key, channel_save-style).
+//   event       aggregate_type/id = 'agents'/'agents', event_type
+//               'agent.updated' (IPC path: initiatingAgentId is undefined,
+//               so store never emits 'agent.model-changed' here), payload
+//               = full roster snapshot {"agents":[...]} (no modelChange).
+//   receipt     Electron stores result_json "null" (its in-memory roster is
+//               the return value); we store the updated agent_json so a
+//               replay can return it without a projection read race.
+//   projection  writeChangedAgents: only rows whose JSON/sort_order changed
+//               are rewritten (agent_json/thread_id/model/updated_at/
+//               sort_order/last_event_sequence), then pruneRosterEvents
+//               deletes older 'agents' events except 'agent.model-changed'
+//               plus their receipts. Untouched agents keep their stored
+//               agent_json string byte-for-byte.
+// Patch semantics mirror AgentStore.updateAgent field-for-field (see
+// agent_apply_patch); service-level effects (listed-model check, idle /
+// pendingRuntime queueing, session handover) are NOT replicated — the
+// Photon port has no Electron runtime to hand over to, and the send path
+// reads provider/model from projection_agents at send time.
+
+const AGENT_UPDATE_PROVIDERS: [&str; 18] = [
+    "codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse",
+    "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot",
+    "mistral",
+];
+const AGENT_UPDATE_EFFORTS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+const AGENT_UPDATE_HUES: [i64; 10] = [0, 30, 55, 100, 150, 185, 215, 245, 280, 320];
+const AGENT_UPDATE_LIVE_VOICES: [&str; 25] = [
+    "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove", "aube",
+    "bubbie", "haetsal", "hanul", "himari", "leher", "miko", "neer", "porto", "rindo", "rio",
+    "rivage", "selva", "sonna", "tinta", "viola",
+];
+const AGENT_UPDATE_SPEECH_VOICES: [&str; 10] = [
+    "F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5",
+];
+const AGENT_UPDATE_FIELDS: [&str; 26] = [
+    "name",
+    "title",
+    "description",
+    "notifications",
+    "provider",
+    "model",
+    "reasoningEffort",
+    "access",
+    "computerUse",
+    "allowAutomation",
+    "allowNewChat",
+    "memory",
+    "quickAcknowledgement",
+    "fastMode",
+    "ultrafast",
+    "providerAccountId",
+    "busyMessageMode",
+    "taskLimit",
+    "backupModels",
+    "leaveUsageLimit",
+    "avatarSeed",
+    "avatarHue",
+    "avatarColor",
+    "chatColor",
+    "liveVoice",
+    "spokenVoice",
+];
+
+fn agent_update_num_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
+}
+
+fn agent_update_is_model(s: &str) -> bool {
+    // Preload isAgentModel: len 1..=160, /^[A-Za-z0-9][A-Za-z0-9._:/[\],=-]*$/
+    let n = s.chars().count();
+    if n == 0 || n > 160 {
+        return false;
+    }
+    for (i, ch) in s.chars().enumerate() {
+        let ok = if i == 0 {
+            ch.is_ascii_alphanumeric()
+        } else {
+            ch.is_ascii_alphanumeric() || "._:/[],=-".contains(ch)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn agent_update_is_provider_account(s: &str) -> bool {
+    // Preload PROVIDER_ACCOUNT_ID: /^(?:default|a[0-9a-f]{16})$/
+    if s == "default" {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() == 17
+        && b[0] == b'a'
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+fn agent_update_is_avatar_color(s: &str) -> bool {
+    // Preload AVATAR_COLOR_PATTERN: /^#[0-9a-f]{6}$/
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[0] == b'#'
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+fn agent_update_is_avatar_seed(s: &str) -> bool {
+    // Preload AVATAR_SEED_PATTERN: /^[a-z0-9:-]{1,128}$/
+    let n = s.chars().count();
+    n >= 1
+        && n <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == ':' || c == '-')
+}
+
+fn agent_update_nearest_hue(color: &str) -> Option<i64> {
+    // Chunk nearestAvatarHue (NEUTRAL_SATURATION = 0.15).
+    let r = u8::from_str_radix(&color[1..3], 16).ok()? as f64 / 255.0;
+    let g = u8::from_str_radix(&color[3..5], 16).ok()? as f64 / 255.0;
+    let b = u8::from_str_radix(&color[5..7], 16).ok()? as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let lightness = (max + min) / 2.0;
+    let saturation = if delta == 0.0 {
+        0.0
+    } else {
+        delta / (1.0 - (2.0 * lightness - 1.0).abs())
+    };
+    if saturation < 0.15 {
+        return None;
+    }
+    let angle = (if max == r {
+        (((g - b) / delta) + 6.0) % 6.0
+    } else if max == g {
+        ((b - r) / delta) + 2.0
+    } else {
+        ((r - g) / delta) + 4.0
+    }) * 60.0;
+    let mut nearest = AGENT_UPDATE_HUES[0];
+    let mut best = f64::INFINITY;
+    for hue in AGENT_UPDATE_HUES {
+        let d = (angle - hue as f64).abs().min(360.0 - (angle - hue as f64).abs());
+        if d < best {
+            best = d;
+            nearest = hue;
+        }
+    }
+    Some(nearest)
+}
+
+fn agent_apply_patch(
+    next: &mut serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    // Mirrors AgentStore.updateAgent (main index.js) in store order.
+    // `next` starts as a clone of the stored agent; only patch-present
+    // (non-undefined) fields are applied. Null deletes where the store
+    // deletes. Lengths are INPUT_LIMITS (agentName 80 / agentTitle 120 /
+    // agentDescription 2000), measured on the trimmed string like
+    // requiredText/limitedText.
+    let old_provider = next.get("provider").cloned().unwrap_or(Value::Null);
+    let old_model = next.get("model").cloned().unwrap_or(Value::Null);
+    let old_account = next.get("providerAccountId").cloned().unwrap_or(Value::Null);
+    let old_fast = next.get("fastMode").cloned().unwrap_or(Value::Null);
+
+    let get_str = |k: &str| -> Result<String, String> {
+        patch
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| format!("agent_update: invalid {}", k))
+    };
+    let get_bool = |k: &str| -> Result<bool, String> {
+        patch
+            .get(k)
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| format!("agent_update: invalid {}", k))
+    };
+
+    if patch.contains_key("name") {
+        let t = get_str("name")?.trim().to_string();
+        if t.is_empty() {
+            return Err("agent_update: Agent name is required.".to_string());
+        }
+        if t.chars().count() > 80 {
+            return Err("agent_update: Agent name is too long.".to_string());
+        }
+        next.insert("name".to_string(), Value::String(t));
+    }
+    if patch.contains_key("title") {
+        let t = get_str("title")?.trim().to_string();
+        if t.chars().count() > 120 {
+            return Err("agent_update: Agent title is too long.".to_string());
+        }
+        next.insert("title".to_string(), Value::String(t));
+    }
+    if patch.contains_key("description") {
+        let t = get_str("description")?.trim().to_string();
+        if t.chars().count() > 2000 {
+            return Err("agent_update: Agent description is too long.".to_string());
+        }
+        next.insert("description".to_string(), Value::String(t));
+    }
+    if patch.contains_key("notifications") {
+        let b = get_bool("notifications")?;
+        next.insert("notifications".to_string(), Value::Bool(b));
+    }
+    if patch.contains_key("provider") {
+        let s = get_str("provider")?;
+        if !AGENT_UPDATE_PROVIDERS.contains(&s.as_str()) {
+            return Err("agent_update: Invalid agent provider.".to_string());
+        }
+        next.insert("provider".to_string(), Value::String(s));
+    }
+    if patch.contains_key("model") {
+        let s = get_str("model")?;
+        if !agent_update_is_model(&s) {
+            return Err("agent_update: Invalid agent model.".to_string());
+        }
+        next.insert("model".to_string(), Value::String(s));
+    }
+    if patch.contains_key("reasoningEffort") {
+        let s = get_str("reasoningEffort")?;
+        if !AGENT_UPDATE_EFFORTS.contains(&s.as_str()) {
+            return Err("agent_update: Invalid reasoning effort.".to_string());
+        }
+        next.insert("reasoningEffort".to_string(), Value::String(s));
+    }
+    if patch.contains_key("access") {
+        let s = get_str("access")?;
+        if s != "full" && s != "workspace" {
+            return Err("agent_update: Invalid agent access.".to_string());
+        }
+        next.insert("access".to_string(), Value::String(s));
+    }
+    if patch.contains_key("computerUse") {
+        let b = get_bool("computerUse")?;
+        next.insert("computerUse".to_string(), Value::Bool(b));
+    }
+    // Nullable booleans: null deletes the stored key (store semantics).
+    for field in ["allowAutomation", "allowNewChat", "quickAcknowledgement"] {
+        if patch.contains_key(field) {
+            match patch.get(field) {
+                Some(Value::Null) => {
+                    next.shift_remove(field);
+                }
+                Some(Value::Bool(b)) => {
+                    next.insert(field.to_string(), Value::Bool(*b));
+                }
+                _ => return Err(format!("agent_update: invalid {}", field)),
+            }
+        }
+    }
+    if patch.contains_key("memory") {
+        let b = get_bool("memory")?;
+        if b {
+            next.shift_remove("memory");
+        } else {
+            next.insert("memory".to_string(), Value::Bool(false));
+        }
+    }
+    // fastMode / ultrafast (store order, incl. provider-change clear).
+    let provider_now = next.get("provider").cloned().unwrap_or(Value::Null);
+    let provider_changed = provider_now != old_provider;
+    if patch.contains_key("fastMode") {
+        let b = get_bool("fastMode")?;
+        next.insert("fastMode".to_string(), Value::Bool(b));
+    } else if patch.contains_key("provider") && provider_changed {
+        if next.get("fastMode") == Some(&Value::Bool(true)) {
+            next.insert("fastMode".to_string(), Value::Bool(false));
+        }
+    }
+    if patch.contains_key("ultrafast")
+        && (!patch.get("ultrafast").map(|v| v.is_boolean()).unwrap_or(false)
+            || !patch.contains_key("fastMode"))
+    {
+        return Err("agent_update: Invalid fast mode value.".to_string());
+    }
+    if patch.contains_key("fastMode") {
+        let fast = patch.get("fastMode").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ultra = patch
+            .get("ultrafast")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if fast && ultra {
+            next.insert("ultrafast".to_string(), Value::Bool(true));
+        } else {
+            next.shift_remove("ultrafast");
+        }
+    }
+    if next.get("fastMode") != Some(&Value::Bool(true)) {
+        next.shift_remove("ultrafast");
+    }
+    let _ = old_fast;
+    // providerAccountId (store: null / "default" / provider-changed-unset
+    // all delete the stored key).
+    if patch.contains_key("providerAccountId") {
+        match patch.get("providerAccountId") {
+            Some(Value::Null) => {
+                next.shift_remove("providerAccountId");
+            }
+            Some(Value::String(s)) if s == "default" => {
+                next.shift_remove("providerAccountId");
+            }
+            Some(Value::String(s)) => {
+                if !agent_update_is_provider_account(s) {
+                    return Err("agent_update: Invalid provider account.".to_string());
+                }
+                next.insert("providerAccountId".to_string(), Value::String(s.clone()));
+            }
+            _ => return Err("agent_update: invalid providerAccountId".to_string()),
+        }
+    } else if patch.contains_key("provider") && provider_changed {
+        next.shift_remove("providerAccountId");
+    }
+    if patch.contains_key("busyMessageMode") {
+        match patch.get("busyMessageMode") {
+            Some(Value::Null) => {
+                next.shift_remove("busyMessageMode");
+            }
+            Some(Value::String(s)) if s == "queue" || s == "steer" => {
+                next.insert("busyMessageMode".to_string(), Value::String(s.clone()));
+            }
+            _ => return Err("agent_update: Invalid busy message mode.".to_string()),
+        }
+    }
+    if patch.contains_key("taskLimit") {
+        match patch.get("taskLimit") {
+            Some(Value::Null) => {
+                next.shift_remove("taskLimit");
+            }
+            Some(v) => match agent_update_num_i64(v) {
+                Some(n) if (1..=4).contains(&n) => {
+                    next.insert("taskLimit".to_string(), json!(n));
+                }
+                _ => return Err("agent_update: Invalid task limit.".to_string()),
+            },
+            None => return Err("agent_update: Invalid task limit.".to_string()),
+        }
+    }
+    if patch.contains_key("backupModels") {
+        match patch.get("backupModels") {
+            Some(Value::Null) => {
+                next.shift_remove("backupModels");
+            }
+            Some(Value::Object(bm)) => {
+                for k in bm.keys() {
+                    if k != "automatic" && k != "order" {
+                        return Err(format!("agent_update: unknown backupModels field {}", k));
+                    }
+                }
+                let automatic = bm
+                    .get("automatic")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                let order = bm
+                    .get("order")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                if order.len() > 8 {
+                    return Err("agent_update: Invalid backup models.".to_string());
+                }
+                let mut out_order: Vec<Value> = Vec::new();
+                for entry in order {
+                    let eobj = entry
+                        .as_object()
+                        .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                    for k in eobj.keys() {
+                        if !["provider", "model", "providerAccountId", "reasoningEffort"]
+                            .contains(&k.as_str())
+                        {
+                            return Err(format!(
+                                "agent_update: unknown backupModels entry field {}",
+                                k
+                            ));
+                        }
+                    }
+                    let prov = eobj
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                    if !AGENT_UPDATE_PROVIDERS.contains(&prov) {
+                        return Err("agent_update: Invalid backup models.".to_string());
+                    }
+                    let model = eobj
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                    if !agent_update_is_model(model) {
+                        return Err("agent_update: Invalid backup models.".to_string());
+                    }
+                    let mut e = serde_json::Map::new();
+                    e.insert("provider".to_string(), Value::String(prov.to_string()));
+                    e.insert("model".to_string(), Value::String(model.to_string()));
+                    if let Some(pai) = eobj.get("providerAccountId") {
+                        let s = pai
+                            .as_str()
+                            .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                        if !agent_update_is_provider_account(s) {
+                            return Err("agent_update: Invalid backup models.".to_string());
+                        }
+                        e.insert("providerAccountId".to_string(), Value::String(s.to_string()));
+                    }
+                    if let Some(eff) = eobj.get("reasoningEffort") {
+                        let s = eff
+                            .as_str()
+                            .ok_or_else(|| "agent_update: Invalid backup models.".to_string())?;
+                        if !AGENT_UPDATE_EFFORTS.contains(&s) {
+                            return Err("agent_update: Invalid backup models.".to_string());
+                        }
+                        e.insert("reasoningEffort".to_string(), Value::String(s.to_string()));
+                    }
+                    out_order.push(Value::Object(e));
+                }
+                next.insert(
+                    "backupModels".to_string(),
+                    json!({"automatic": automatic, "order": out_order}),
+                );
+            }
+            _ => return Err("agent_update: Invalid backup models.".to_string()),
+        }
+    }
+    if patch.contains_key("leaveUsageLimit") {
+        // IPC-only service flag (parseUpdateAgent accepts it); the store
+        // does not persist it. Validated, otherwise a no-op here.
+        let _ = get_bool("leaveUsageLimit")?;
+    }
+    if patch.contains_key("avatarSeed") {
+        let s = get_str("avatarSeed")?;
+        if !agent_update_is_avatar_seed(&s) {
+            return Err("agent_update: Invalid avatar seed.".to_string());
+        }
+        next.insert("avatarSeed".to_string(), Value::String(s));
+    }
+    // avatarHue/avatarColor combined (store applyAvatarColor).
+    let has_hue = patch.contains_key("avatarHue");
+    let has_color = patch.contains_key("avatarColor");
+    if has_hue || has_color {
+        let hue_in: Option<Option<i64>> = if has_hue {
+            match patch.get("avatarHue") {
+                Some(Value::Null) => Some(None),
+                Some(v) => match agent_update_num_i64(v) {
+                    Some(n) if AGENT_UPDATE_HUES.contains(&n) => Some(Some(n)),
+                    _ => return Err("agent_update: Invalid avatar hue.".to_string()),
+                },
+                None => return Err("agent_update: Invalid avatar hue.".to_string()),
+            }
+        } else {
+            None
+        };
+        let color_in: Option<Option<String>> = if has_color {
+            match patch.get("avatarColor") {
+                Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => {
+                    if !agent_update_is_avatar_color(s) {
+                        return Err("agent_update: Invalid avatar color.".to_string());
+                    }
+                    Some(Some(s.clone()))
+                }
+                _ => return Err("agent_update: Invalid avatar color.".to_string()),
+            }
+        } else {
+            None
+        };
+        let current_hue = next.get("avatarHue").cloned().unwrap_or(Value::Null);
+        let effective_hue: Value = match hue_in {
+            Some(Some(n)) => json!(n),
+            Some(None) => Value::Null,
+            None => current_hue.clone(),
+        };
+        let hue_changed = effective_hue != current_hue;
+        match color_in {
+            Some(Some(c)) => {
+                next.insert("avatarColor".to_string(), Value::String(c.clone()));
+                match agent_update_nearest_hue(&c) {
+                    Some(n) => {
+                        next.insert("avatarHue".to_string(), json!(n));
+                    }
+                    None => {
+                        next.insert("avatarHue".to_string(), Value::Null);
+                    }
+                }
+            }
+            other => {
+                next.insert("avatarHue".to_string(), effective_hue);
+                if matches!(other, Some(None)) || hue_changed {
+                    next.shift_remove("avatarColor");
+                }
+            }
+        }
+    }
+    if patch.contains_key("chatColor") {
+        match patch.get("chatColor") {
+            Some(Value::Null) => {
+                next.shift_remove("chatColor");
+            }
+            Some(Value::String(s)) => {
+                if !agent_update_is_avatar_color(s) {
+                    return Err("agent_update: Invalid chat color.".to_string());
+                }
+                next.insert("chatColor".to_string(), Value::String(s.clone()));
+            }
+            _ => return Err("agent_update: Invalid chat color.".to_string()),
+        }
+    }
+    if patch.contains_key("liveVoice") {
+        match patch.get("liveVoice") {
+            Some(Value::Null) => {
+                next.shift_remove("liveVoice");
+            }
+            Some(Value::String(s)) if AGENT_UPDATE_LIVE_VOICES.contains(&s.as_str()) => {
+                next.insert("liveVoice".to_string(), Value::String(s.clone()));
+            }
+            _ => return Err("agent_update: Invalid live voice.".to_string()),
+        }
+    }
+    if patch.contains_key("spokenVoice") {
+        match patch.get("spokenVoice") {
+            Some(Value::Null) => {
+                next.shift_remove("spokenVoice");
+            }
+            Some(Value::String(s)) if AGENT_UPDATE_SPEECH_VOICES.contains(&s.as_str()) => {
+                next.insert("spokenVoice".to_string(), Value::String(s.clone()));
+            }
+            _ => return Err("agent_update: Invalid spoken voice.".to_string()),
+        }
+    }
+    // Store auto-deletes on provider/model/account change when the patch
+    // does not carry the field (usageLimitReturn/pendingRuntime can never
+    // be in an IPC patch; pinnedAccountId only via internal callers).
+    let new_provider = next.get("provider").cloned().unwrap_or(Value::Null);
+    let new_model = next.get("model").cloned().unwrap_or(Value::Null);
+    let new_account = next.get("providerAccountId").cloned().unwrap_or(Value::Null);
+    let account_changed = new_account != old_account;
+    if new_provider != old_provider || new_model != old_model || account_changed {
+        next.shift_remove("usageLimitReturn");
+    }
+    if new_provider != old_provider || account_changed {
+        next.shift_remove("pendingRuntime");
+        let pinned = next.get("pinnedAccountId").cloned().unwrap_or(Value::Null);
+        let effective_account = if new_account.is_null() {
+            Value::String("default".to_string())
+        } else {
+            new_account.clone()
+        };
+        if !pinned.is_null() && effective_account != pinned {
+            next.shift_remove("pinnedAccountId");
+        }
+    }
+    Ok(())
+}
+
+fn openbot_agent_update(
+    agent_id: &str,
+    patch_json: &str,
+    operation_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    if agent_id.is_empty() || agent_id.len() > 128 {
+        return Err("agent_update: invalid agentId".to_string());
+    }
+    if operation_id.is_empty() || operation_id.len() > 256 {
+        return Err("agent_update: invalid operationId".to_string());
+    }
+    channel_tx(|conn| {
+        let patch: Value = serde_json::from_str(patch_json)
+            .map_err(|e| format!("agent_update: bad json: {}", e))?;
+        let patch_obj = patch
+            .as_object()
+            .ok_or_else(|| "agent_update: patch must be an object".to_string())?;
+        for k in patch_obj.keys() {
+            if !AGENT_UPDATE_FIELDS.contains(&k.as_str()) {
+                return Err(format!("agent_update: unknown field {}", k));
+            }
+        }
+        let cmd = format!("agents:agent.updated:{}", operation_id);
+        if let Some(result_json) = channel_receipt_result(conn, &cmd)? {
+            let v: Value =
+                serde_json::from_str(&result_json).map_err(|e| e.to_string())?;
+            return Ok(json_value_to_object(&v));
+        }
+        // Full roster in stored order (Electron listAgents order).
+        let mut stmt = conn
+            .prepare(
+                "SELECT agent_id, agent_json, sort_order FROM projection_agents \
+                 ORDER BY sort_order, agent_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        let mut roster: Vec<Value> = Vec::new();
+        let mut target_idx: Option<usize> = None;
+        for (i, (id, agent_json, _sort)) in rows.iter().enumerate() {
+            if id == agent_id {
+                target_idx = Some(i);
+            }
+            let v: Value = serde_json::from_str(agent_json)
+                .map_err(|e| format!("agent_update: stored agent {} json: {}", id, e))?;
+            roster.push(v);
+        }
+        let idx = target_idx
+            .ok_or_else(|| format!("agent_update: unknown agent: {}", agent_id))?;
+        let mut next_map = roster[idx]
+            .as_object()
+            .ok_or_else(|| "agent_update: stored agent must be an object".to_string())?
+            .clone();
+        agent_apply_patch(&mut next_map, patch_obj)?;
+        let (_, occurred) = channel_now();
+        next_map.insert("updatedAt".to_string(), Value::String(occurred.clone()));
+        let updated_agent = Value::Object(next_map.clone());
+        let updated_json = serde_json::to_string(&updated_agent).map_err(|e| e.to_string())?;
+        roster[idx] = updated_agent;
+        let payload = json!({"agents": roster}).to_string();
+        // Event (Electron dispatch inserts events before projecting).
+        let seq = {
+            let event_id = uuid4_string()?;
+            conn.execute(
+                "INSERT INTO orchestration_events \
+                 (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) \
+                 VALUES (?1, ?2, 'agents', 'agents', 'agent.updated', ?3, ?4)",
+                params![event_id, cmd, occurred, payload],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        };
+        // writeChangedAgents: rewrite only changed/missing rows.
+        let stored: HashMap<String, (i64, String)> = rows
+            .iter()
+            .map(|(id, agent_json, sort)| (id.clone(), (*sort, agent_json.clone())))
+            .collect();
+        // Re-parse the payload roster so projection writes use exactly the
+        // values serialized into the event.
+        let roster_now: Vec<Value> = serde_json::from_str::<Value>(&payload)
+            .map_err(|e| e.to_string())?
+            .get("agents")
+            .and_then(|v| v.as_array().cloned())
+            .ok_or_else(|| "agent_update: roster rebuild failed".to_string())?;
+        for (index, agent) in roster_now.iter().enumerate() {
+            let aobj = agent
+                .as_object()
+                .ok_or_else(|| "agent_update: stored agent must be an object".to_string())?;
+            let aid = aobj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "agent_update: stored agent missing id".to_string())?
+                .to_string();
+            let agent_json = serde_json::to_string(agent).map_err(|e| e.to_string())?;
+            let changed = match stored.get(&aid) {
+                None => true,
+                Some((sort, old_json)) => *sort != index as i64 || *old_json != agent_json,
+            };
+            if !changed {
+                continue;
+            }
+            let thread_id: Option<String> = match aobj.get("threadId") {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let model = aobj
+                .get("model")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "agent_update: stored agent missing model".to_string())?
+                .to_string();
+            let updated_at: Option<String> = match aobj.get("updatedAt") {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            if stored.contains_key(&aid) {
+                conn.execute(
+                    "UPDATE projection_agents SET thread_id = ?1, model = ?2, \
+                     updated_at = ?3, sort_order = ?4, agent_json = ?5, \
+                     last_event_sequence = ?6 WHERE agent_id = ?7",
+                    params![
+                        thread_id,
+                        model,
+                        updated_at,
+                        index as i64,
+                        agent_json,
+                        seq,
+                        aid
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "INSERT INTO projection_agents \
+                     (agent_id, thread_id, model, updated_at, sort_order, agent_json, last_event_sequence) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        aid,
+                        thread_id,
+                        model,
+                        updated_at,
+                        index as i64,
+                        agent_json,
+                        seq
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if let Some(tid) = &thread_id {
+                let title = aobj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let when = updated_at.clone().unwrap_or_else(|| occurred.clone());
+                conn.execute(
+                    "INSERT INTO projection_threads \
+                     (thread_id, agent_id, title, active_turn_id, created_at, updated_at, last_event_sequence) \
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6) \
+                     ON CONFLICT(thread_id) DO UPDATE SET \
+                       agent_id = excluded.agent_id, title = excluded.title, \
+                       updated_at = excluded.updated_at, \
+                       last_event_sequence = MAX(projection_threads.last_event_sequence, excluded.last_event_sequence)",
+                    params![tid, aid, title, when, when, seq],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        // pruneRosterEvents: older 'agents' events except model-changed,
+        // plus receipts orphaned by the deletion.
+        let pruned_cmds: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "DELETE FROM orchestration_events \
+                     WHERE aggregate_type = 'agents' AND aggregate_id = 'agents' \
+                       AND sequence < ?1 AND event_type <> 'agent.model-changed' \
+                     RETURNING command_id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![seq], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
+        };
+        for old_cmd in &pruned_cmds {
+            conn.execute(
+                "DELETE FROM orchestration_command_receipts WHERE command_id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE command_id = ?1)",
+                params![old_cmd],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        insert_channel_receipt(conn, &cmd, &occurred, seq, &updated_json)?;
+        Ok(json_value_to_object(&Value::Object(next_map)))
     })
 }
 

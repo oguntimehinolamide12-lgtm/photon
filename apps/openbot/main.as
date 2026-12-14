@@ -2494,7 +2494,82 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:duplicate") {
     {error: "agent:duplicate not available in the Photon port (local mode)"}
 } else if (channel == "agent:update") {
-    {error: "agent:update not available in the Photon port (local mode)"}
+    // REAL via photon.openbot.agent_update (Electron IPC agent:update ->
+    // parseUpdateAgent -> AgentStore.updateAgent -> replaceAgents dispatch:
+    // command agents:agent.updated:<uuid>, aggregate agents/agents, payload
+    // {agents:[full roster]}, projection writeChangedAgents + roster prune.
+    // Payload {agentId, ...patch} (renderer agents-context updateAgent);
+    // unknown fields are dropped here (Electron parseUpdateAgent parity —
+    // except `role`, which Electron rejects); the daemon host fn re-validates
+    // strictly. Returns decodeAgent shape (isClientAgentSummary) read back
+    // from projection_agents.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let au_err = "";
+    let au_aid = "";
+    let au_patch = {};
+    if (type(p) != "RECORD") {
+        au_err = "agent:update requires agentId";
+    }
+    if (au_err == "" && type(get(p, "agentId")) == "STRING") {
+        au_aid = sanitize_id(get(p, "agentId"));
+    }
+    if (au_err == "" && au_aid == "") { au_err = "agent:update requires agentId"; }
+    if (au_err == "" && has(p, "role")) { au_err = "agent:update invalid role"; }
+    if (au_err == "") {
+        for (au_sf in ["name", "title", "description", "provider", "model", "reasoningEffort", "access", "avatarSeed"]) {
+            if (has(p, au_sf) && type(get(p, au_sf)) == "STRING") { au_patch[au_sf] = get(p, au_sf); }
+        }
+        for (au_bf in ["notifications", "computerUse", "memory", "fastMode", "ultrafast", "leaveUsageLimit"]) {
+            if (has(p, au_bf) && type(get(p, au_bf)) == "BOOLEAN") { au_patch[au_bf] = get(p, au_bf); }
+        }
+        for (au_nb in ["allowAutomation", "allowNewChat", "quickAcknowledgement"]) {
+            let au_nbv = get(p, au_nb);
+            if (has(p, au_nb) && (au_nbv == null || type(au_nbv) == "BOOLEAN")) { au_patch[au_nb] = au_nbv; }
+        }
+        for (au_ns in ["providerAccountId", "busyMessageMode", "chatColor", "liveVoice", "spokenVoice", "avatarColor"]) {
+            let au_nsv = get(p, au_ns);
+            if (has(p, au_ns) && (au_nsv == null || type(au_nsv) == "STRING")) { au_patch[au_ns] = au_nsv; }
+        }
+        if (has(p, "avatarHue")) {
+            let au_hv = get(p, "avatarHue");
+            if (au_hv == null || wf_is_int(au_hv)) { au_patch["avatarHue"] = au_hv; }
+        }
+        if (has(p, "taskLimit")) {
+            let au_tv = get(p, "taskLimit");
+            if (au_tv == null || wf_is_int(au_tv)) { au_patch["taskLimit"] = au_tv; }
+        }
+        if (has(p, "backupModels")) {
+            let au_bmv = get(p, "backupModels");
+            if (au_bmv == null || type(au_bmv) == "RECORD") { au_patch["backupModels"] = au_bmv; }
+        }
+        if (get(au_patch, "provider") != null && !(get(au_patch, "provider") in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"])) {
+            au_err = "agent:update invalid provider";
+        }
+        if (au_err == "" && get(au_patch, "model") != null && !valid_model_id(get(au_patch, "model"))) {
+            au_err = "agent:update invalid model";
+        }
+    }
+    if (au_err == "") {
+        let au_arows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents WHERE agent_id = " + sql_str(au_aid) + " LIMIT 1");
+        if (len(au_arows) == 0) { au_err = "agent:update unknown agent: " + au_aid; }
+    }
+    let au_rec = null;
+    if (au_err == "") {
+        seed_random(now_ms());
+        let au_op = sanitize_id("agentupdate-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        try { photon.openbot.agent_update(au_aid, json_stringify(au_patch), au_op); } catch (e) { au_err = "agent:update write failed in the Photon port"; }
+        if (au_err == "") {
+            let au_rr = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(au_aid) + " LIMIT 1");
+            if (len(au_rr) > 0) { au_rec = json_parse(au_rr[0].agent_json ?? "{}"); }
+            if (type(au_rec) != "RECORD") { au_err = "agent:update write failed in the Photon port"; }
+        }
+    }
+    if (au_err != "") {
+        {error: au_err}
+    } else {
+        au_rec
+    }
 } else if (channel == "agent:set-avatar") {
     {error: "agent:set-avatar not available in the Photon port (local mode)"}
 } else if (channel == "agent:read-conversation") {
