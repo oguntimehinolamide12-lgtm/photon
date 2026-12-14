@@ -14,8 +14,8 @@
 //!   photon eval '<code>'  run AlloyScript and print its output
 
 use photon_agent::{
-    fake_acp_script, kill_process_group, spec_for, start as agent_start, AcpDriver, AgentDriver,
-    AgentEvent, PtyDriver,
+    fake_acp_script, kill_process_group, parse_opencode_line, spec_for, start as agent_start,
+    AcpDriver, AgentDriver, AgentEvent, OutputParser, PtyDriver,
 };
 use std::sync::mpsc::{Receiver, Sender};
 use photon_core::{SessionState, SessionStore as CoreSessionStore};
@@ -624,6 +624,7 @@ fn serve() {
         browser_live: Mutex::new(None),
     });
     spawn_scheduler(Arc::clone(&ctx));
+    spawn_openbot_turn_engine(Arc::clone(&ctx));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind photon daemon");
     println!(
         "{} {} (protocol v{}) listening on http://127.0.0.1:{} (token in data dir daemon.json)",
@@ -2237,7 +2238,8 @@ fn make_host(
             && app_name.as_deref() != Some("openbot")
             && (name.starts_with("photon.terminal.")
                 || name == "photon.openbot.read_instructions"
-                || name == "photon.openbot.write_instructions")
+                || name == "photon.openbot.write_instructions"
+                || name == "photon.openbot.db_write")
         {
             return Err(
                 "photon.terminal.* requires a privileged context or the openbot app bridge"
@@ -2442,6 +2444,28 @@ fn make_host(
                     sqlite_query(path, sql)
                 }
                 _ => Err("photon.sqlite.query(path, sql)".to_string()),
+            },
+            "photon.sqlite.write" => match args.as_slice() {
+                [O::Str(path), O::Str(sql), O::Array(params)] => {
+                    if !privileged && app_name.as_deref() != Some("openbot") {
+                        return Err(
+                            "photon.sqlite.write requires a privileged context or the openbot app bridge"
+                                .to_string(),
+                        );
+                    }
+                    if !privileged && path != &openbot_db_path() {
+                        return Err(
+                            "photon.sqlite.write denied for arbitrary paths in unprivileged context (OpenBot DB only)"
+                                .to_string(),
+                        );
+                    }
+                    sqlite_write(path, sql, params)
+                }
+                _ => Err("photon.sqlite.write(path, sql, paramsArray)".to_string()),
+            },
+            "photon.openbot.db_write" => match args.as_slice() {
+                [O::Str(sql), O::Array(params)] => openbot_db_write(sql, params),
+                _ => Err("photon.openbot.db_write(sql, paramsArray)".to_string()),
             },
             "photon.browser.search" => match args.as_slice() {
                 [O::Str(query)] => browser_search(query, &ctx),
@@ -4188,6 +4212,1099 @@ fn openbot_send_inner(
     Ok(alloyscript::Object::Record(rec))
 }
 
+// ─────────────────────── OpenBot turn engine (Phase 2) ───────────────────────
+// When the Electron app is stopped, drain queued deliveries headlessly:
+// claim (atomic queued→running) → turn row + early streaming assistant
+// row → provider run → completed/failed delivery+turn. Every assistant
+// insert/update also writes a conversation.snapshot-updated orchestration
+// event (mirroring openbot_send_inner) inside the same tx; its real global
+// sequence advances both orchestration_events (daemon SSE baseline) and
+// projection_threads.last_event_sequence (page revision).
+
+fn turn_engine_enabled() -> bool {
+    match std::env::var("PHOTON_OPENBOT_TURN_ENGINE") {
+        Ok(v) => !v.trim().eq_ignore_ascii_case("off"),
+        Err(_) => true,
+    }
+}
+
+fn turn_engine_force() -> bool {
+    std::env::var("PHOTON_OPENBOT_TURN_ENGINE_FORCE").as_deref() == Ok("1")
+}
+
+fn spawn_openbot_turn_engine(ctx: Arc<Ctx>) {
+    if !turn_engine_enabled() {
+        eprintln!("[turn-engine] disabled (PHOTON_OPENBOT_TURN_ENGINE=off)");
+        return;
+    }
+    eprintln!(
+        "[turn-engine] polling started (1s, one turn at a time, timeout 600s, force={})",
+        turn_engine_force()
+    );
+    std::thread::spawn(move || openbot_turn_engine_loop(ctx));
+}
+
+fn openbot_turn_engine_loop(ctx: Arc<Ctx>) {
+    let mut gate_logged = false;
+    let mut last_err = String::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if openbot_process_running() && !turn_engine_force() {
+            continue;
+        }
+        if let Err(e) = openbot_write_gate() {
+            if !gate_logged {
+                eprintln!("[turn-engine] write gate: {}", e);
+                gate_logged = true;
+            }
+            continue;
+        }
+        gate_logged = false;
+        match openbot_turn_engine_once(&ctx) {
+            Ok(_) => last_err.clear(),
+            Err(e) => {
+                if e != last_err {
+                    eprintln!("[turn-engine] error: {}", e);
+                    last_err = e;
+                }
+            }
+        }
+    }
+}
+
+fn cap_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn open_openbot_conn(db_path: &str) -> Result<rusqlite::Connection, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("open db {}: {}", db_path, e))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+struct TurnClaim {
+    delivery_id: String,
+    agent_id: String,
+    agent_obj: Value,
+    provider: String,
+    model: String,
+    thread_id: String,
+    thread_title: String,
+    thread_les: i64,
+    turn_id: String,
+    user_message_id: String,
+    user_text: String,
+    user_ordinal: i64,
+    user_created_at: String,
+    user_group_start: Option<String>,
+    user_group_first: Option<i64>,
+    history: Vec<(bool, String)>,
+}
+
+enum ClaimOutcome {
+    None,
+    Claimed(Box<TurnClaim>),
+    Failed,
+}
+
+fn claim_next_delivery(conn: &rusqlite::Connection) -> Result<ClaimOutcome, String> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    match claim_next_delivery_inner(conn) {
+        Ok(outcome) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn claim_next_delivery_inner(conn: &rusqlite::Connection) -> Result<ClaimOutcome, String> {
+    use rusqlite::params;
+    let schema_version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), -1) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if schema_version != 73 {
+        return Err(format!(
+            "unsupported OpenBot schema version {} (port pinned to 73)",
+            schema_version
+        ));
+    }
+    let candidate: Option<String> = match conn.query_row(
+        "SELECT delivery_id FROM projection_deliveries \
+         WHERE status = 'queued' AND json_extract(delivery_json,'$.planContinuation.queued') IS NOT 1 \
+         ORDER BY created_at ASC, delivery_id ASC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let delivery_id = match candidate {
+        Some(id) => id,
+        None => return Ok(ClaimOutcome::None),
+    };
+    let turn_id = uuid4_string()?;
+    let rows = conn
+        .execute(
+            "UPDATE projection_deliveries SET status = 'running', turn_id = ?1, \
+             delivery_json = json_set(delivery_json,'$.status','running','$.turnId',?1,'$.error',NULL) \
+             WHERE delivery_id = ?2 AND status = 'queued'",
+            params![turn_id, delivery_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if rows != 1 {
+        return Ok(ClaimOutcome::None);
+    }
+    match load_turn_claim(conn, &delivery_id, &turn_id) {
+        Ok(claim) => Ok(ClaimOutcome::Claimed(Box::new(claim))),
+        Err(e) => {
+            let err = cap_chars(&e, 2000);
+            conn.execute(
+                "UPDATE projection_deliveries SET status = 'failed', error = ?1, \
+                 delivery_json = json_set(delivery_json,'$.status','failed','$.turnId',?2,'$.error',?1) \
+                 WHERE delivery_id = ?3",
+                params![err, turn_id, delivery_id],
+            )
+            .map_err(|e| e.to_string())?;
+            eprintln!(
+                "[turn-engine] fail delivery={} (claim load): {}",
+                delivery_id, err
+            );
+            Ok(ClaimOutcome::Failed)
+        }
+    }
+}
+
+fn load_turn_claim(
+    conn: &rusqlite::Connection,
+    delivery_id: &str,
+    turn_id: &str,
+) -> Result<TurnClaim, String> {
+    use rusqlite::params;
+    let (mailbox_id, agent_id): (String, String) = conn
+        .query_row(
+            "SELECT message_id, recipient_agent_id FROM projection_deliveries WHERE delivery_id = ?1",
+            params![delivery_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("delivery {} load: {}", delivery_id, e))?;
+    let (agent_json, model_col, thread_col): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT agent_json, model, thread_id FROM projection_agents WHERE agent_id = ?1",
+            params![agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| format!("agent not found: {}", agent_id))?;
+    let agent_obj: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+    let model = agent_obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or(model_col);
+    let provider_raw = agent_obj
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            model
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("opencode")
+                .to_string()
+        });
+    let provider = provider_raw.trim().to_lowercase();
+    let thread_id = thread_col
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            agent_obj
+                .get("threadId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| format!("openbot-thread-{}", agent_id));
+    let (thread_title, thread_les): (String, i64) = conn
+        .query_row(
+            "SELECT title, last_event_sequence FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| format!("thread not found: {}", thread_id))?;
+    type UserRow = (String, i64, String, Option<String>, Option<i64>, String);
+    let user_row: UserRow = match conn.query_row(
+        "SELECT message_id, ordinal, created_at, group_start, group_first, message_json \
+         FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+        params![thread_id, delivery_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    ) {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => match conn.query_row(
+            "SELECT message_id, ordinal, created_at, group_start, group_first, message_json \
+             FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND json_extract(message_json,'$.delivery.id') = ?2 \
+             ORDER BY ordinal DESC LIMIT 1",
+            params![thread_id, delivery_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        ) {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(format!(
+                    "user thread message not found for delivery {}",
+                    delivery_id
+                ))
+            }
+            Err(e) => return Err(e.to_string()),
+        },
+        Err(e) => return Err(e.to_string()),
+    };
+    let (user_message_id, user_ordinal, user_created_at, user_group_start, user_group_first, user_json) =
+        user_row;
+    let mut user_text = serde_json::from_str::<Value>(&user_json)
+        .ok()
+        .and_then(|v| {
+            v.get("text")
+                .and_then(|t| t.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    if user_text.trim().is_empty() {
+        user_text = match conn.query_row(
+            "SELECT text FROM projection_mailbox_messages WHERE message_id = ?1",
+            params![mailbox_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(t) => t,
+            Err(rusqlite::Error::QueryReturnedNoRows) => String::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+    }
+    if user_text.trim().is_empty() {
+        return Err(format!(
+            "empty user text for delivery {}",
+            delivery_id
+        ));
+    }
+    let mut history_desc: Vec<(bool, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT author, message_json FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND ordinal < ?2 \
+                 AND (author = 'user' OR (author = 'assistant' AND item_type IN ('final_answer','commentary'))) \
+                 ORDER BY ordinal DESC LIMIT 40",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id, user_ordinal], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (author, mj) = row;
+            let text = serde_json::from_str::<Value>(&mj)
+                .ok()
+                .and_then(|v| {
+                    v.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            history_desc.push((author == "user", text));
+        }
+    }
+    let mut total = 0usize;
+    let mut kept: Vec<(bool, String)> = Vec::new();
+    for item in history_desc {
+        if kept.len() >= 20 {
+            break;
+        }
+        let n = item.1.chars().count();
+        if total + n > 60_000 {
+            break;
+        }
+        total += n;
+        kept.push(item);
+    }
+    kept.reverse();
+    Ok(TurnClaim {
+        delivery_id: delivery_id.to_string(),
+        agent_id,
+        agent_obj,
+        provider,
+        model,
+        thread_id,
+        thread_title,
+        thread_les,
+        turn_id: turn_id.to_string(),
+        user_message_id,
+        user_text,
+        user_ordinal,
+        user_created_at,
+        user_group_start,
+        user_group_first,
+        history: kept,
+    })
+}
+
+fn build_turn_prompt(claim: &TurnClaim, agents_md: &str) -> String {
+    let text_field = |key: &str| -> String {
+        claim
+            .agent_obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let mut name = text_field("name");
+    if name.is_empty() {
+        name = claim.thread_title.trim().to_string();
+    }
+    if name.is_empty() {
+        name = claim.agent_id.clone();
+    }
+    let title = text_field("title");
+    let description = text_field("description");
+    let mut identity = format!("You are {}", name);
+    if !title.is_empty() {
+        identity.push_str(&format!(" ({})", title));
+    }
+    identity.push('.');
+    if !description.is_empty() {
+        identity.push(' ');
+        identity.push_str(&description);
+    }
+    identity.push_str("\nRespond helpfully.");
+    let mut parts: Vec<String> = Vec::new();
+    if !agents_md.trim().is_empty() {
+        parts.push(agents_md.trim_end().to_string());
+    }
+    parts.push(identity);
+    let mut lines: Vec<String> = claim
+        .history
+        .iter()
+        .map(|(is_user, t)| {
+            format!(
+                "{}: {}",
+                if *is_user { "User" } else { "Assistant" },
+                t.trim()
+            )
+        })
+        .collect();
+    let final_line = format!("User: {}", claim.user_text.trim());
+    loop {
+        let mut assembled = parts.join("\n\n");
+        if !lines.is_empty() {
+            assembled.push_str("\n\nConversation so far:\n");
+            assembled.push_str(&lines.join("\n"));
+        }
+        assembled.push_str("\n\n");
+        assembled.push_str(&final_line);
+        if assembled.len() <= 110_000 || lines.is_empty() {
+            return assembled;
+        }
+        lines.remove(0);
+    }
+}
+
+fn turn_model_value(provider: &str, model: &str) -> Option<String> {
+    let m = model.trim();
+    if m.is_empty() || m == "auto" || m.chars().count() > 200 {
+        return None;
+    }
+    if provider == "opencode" {
+        // `opencode run --model` expects the full provider/model format.
+        return Some(if m.contains('/') {
+            m.to_string()
+        } else {
+            format!("opencode/{}", m)
+        });
+    }
+    if provider == "fake" {
+        return None;
+    }
+    let prefix = format!("{}/", provider);
+    Some(m.strip_prefix(&prefix).unwrap_or(m).to_string())
+}
+
+fn start_turn_provider(
+    ctx: &Ctx,
+    claim: &TurnClaim,
+    cwd: &std::path::Path,
+    prompt: &str,
+) -> Result<(u32, Receiver<AgentEvent>, bool), String> {
+    let provider = claim.provider.clone();
+    if ctx
+        .custom_providers
+        .iter()
+        .any(|s| s.provider_id == provider)
+    {
+        let is_json = ctx
+            .custom_providers
+            .iter()
+            .find(|s| s.provider_id == provider)
+            .map(|s| s.parser == OutputParser::OpenCodeJson)
+            .unwrap_or(false);
+        let (pid, rx, _input) = start_provider(
+            &provider,
+            &cwd.to_string_lossy(),
+            prompt,
+            &[],
+            &ctx.custom_providers,
+        )?;
+        return Ok((pid, rx, is_json));
+    }
+    let mut spec = spec_for(&provider).ok_or_else(|| format!("unknown provider: {}", provider))?;
+    let is_json = spec.parser == OutputParser::OpenCodeJson;
+    if is_json {
+        // Parse raw JSON lines ourselves via parse_opencode_line so error
+        // events can be separated from answer text.
+        spec.parser = OutputParser::RawLines;
+    }
+    if let Some(m) = turn_model_value(&provider, &claim.model) {
+        let at = spec
+            .args
+            .iter()
+            .rposition(|a| a.contains("{prompt}"))
+            .unwrap_or(spec.args.len());
+        spec.args.insert(at, "--model".to_string());
+        spec.args.insert(at + 1, m);
+    }
+    let (pid, rx) = agent_start(&spec, cwd, prompt, &[])?;
+    Ok((pid, rx, is_json))
+}
+
+fn assistant_message_value(
+    id: &str,
+    turn_id: &str,
+    text: &str,
+    created_at: &str,
+    status: &str,
+    started_at: &str,
+    ended_at: Option<&str>,
+) -> Value {
+    let mut trace = serde_json::Map::new();
+    trace.insert(
+        "startedAt".into(),
+        Value::String(started_at.to_string()),
+    );
+    if let Some(e) = ended_at {
+        trace.insert("endedAt".into(), Value::String(e.to_string()));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), Value::String(id.to_string()));
+    m.insert("turnId".into(), Value::String(turn_id.to_string()));
+    m.insert("author".into(), Value::String("assistant".into()));
+    m.insert("text".into(), Value::String(text.to_string()));
+    m.insert(
+        "createdAt".into(),
+        Value::String(created_at.to_string()),
+    );
+    m.insert("status".into(), Value::String(status.to_string()));
+    m.insert(
+        "itemType".into(),
+        Value::String("final_answer".into()),
+    );
+    m.insert("reactions".into(), Value::Array(vec![]));
+    m.insert("reaction".into(), Value::Null);
+    m.insert("trace".into(), Value::Object(trace));
+    Value::Object(m)
+}
+
+/// Insert one `conversation.snapshot-updated` orchestration event for the
+/// thread aggregate, mirroring openbot_send_inner's conversation dispatch
+/// (event + command receipt + thread activity, same columns/shapes).
+/// Returns the real global sequence; callers must already hold a write tx
+/// and apply it to every projection row they touch in that tx. This is the
+/// sequence the daemon SSE loop polls to emit `conversation-invalidated`,
+/// and the value stored in `projection_threads.last_event_sequence` (the
+/// conversation-page revision), so both advance together per write.
+fn insert_thread_snapshot_event(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    active_turn_id: Option<&str>,
+    message_count: i64,
+    changed: Vec<Value>,
+    removed: Vec<String>,
+    occurred_at: &str,
+) -> Result<i64, String> {
+    use rusqlite::params;
+    let cmd = format!(
+        "conversation:conversation.snapshot-updated:{}",
+        uuid4_string()?
+    );
+    let event_id = uuid4_string()?;
+    let active = match active_turn_id {
+        Some(s) => Value::String(s.to_string()),
+        None => Value::Null,
+    };
+    let detail = json!({"activeTurnId": active.clone(), "messageCount": message_count});
+    let payload = json!({
+        "detail": detail.clone(),
+        "changedMessages": changed,
+        "removedMessageIds": removed,
+        "activeTurnId": active
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO orchestration_events (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) \
+         VALUES (?1, ?2, 'thread', ?3, 'conversation.snapshot-updated', ?4, ?5)",
+        params![event_id, cmd, thread_id, occurred_at, payload],
+    )
+    .map_err(|e| e.to_string())?;
+    let seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO orchestration_command_receipts (command_id, accepted_at, first_sequence, last_sequence, result_json) \
+         VALUES (?1, ?2, ?3, ?3, ?4)",
+        params![cmd, occurred_at, seq, format!("{{\"revision\":{}}}", seq)],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO projection_thread_activities (activity_id, thread_id, turn_id, activity_type, payload_json, created_at, last_event_sequence) \
+         VALUES ('conversation.snapshot-updated:' || ?1, ?2, NULL, 'conversation.snapshot-updated', ?3, ?4, ?1)",
+        params![seq, thread_id, detail.to_string(), occurred_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(seq)
+}
+
+fn thread_message_count_capped(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<i64, String> {
+    use rusqlite::params;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(std::cmp::min(100, count))
+}
+
+fn accumulate_turn_text(
+    buffer: &mut String,
+    line: &str,
+    is_json: bool,
+    errors: &mut Vec<String>,
+) {
+    if is_json {
+        if let Some(text) = parse_opencode_line(line) {
+            if let Some(err) = text.strip_prefix("error: ") {
+                let total: usize = errors.iter().map(|e| e.len()).sum();
+                if total < 4000 {
+                    errors.push(err.to_string());
+                }
+            } else if buffer.is_empty() || !text.starts_with(buffer.as_str()) {
+                buffer.push_str(&text);
+            } else {
+                // Cumulative snapshot rather than a delta chunk.
+                *buffer = text;
+            }
+        }
+    } else {
+        let line = line.trim_end_matches(&['\n', '\r'][..]);
+        if !buffer.is_empty() && !buffer.ends_with('\n') {
+            buffer.push('\n');
+        }
+        buffer.push_str(line);
+    }
+}
+
+fn push_error_tail(tail: &mut String, line: &str) {
+    if !tail.is_empty() {
+        tail.push('\n');
+    }
+    tail.push_str(line);
+    let max = 4000usize;
+    if tail.len() > max {
+        let mut idx = tail.len() - max;
+        while !tail.is_char_boundary(idx) {
+            idx += 1;
+        }
+        tail.drain(..idx);
+    }
+}
+
+fn mark_user_delivery_status(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+    status: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let json: String = match conn.query_row(
+        "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+        params![thread_id, message_id],
+        |r| r.get(0),
+    ) {
+        Ok(j) => j,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+    if let Some(d) = v.get_mut("delivery").and_then(|d| d.as_object_mut()) {
+        d.insert("status".into(), Value::String(status.to_string()));
+        d.insert("position".into(), Value::Null);
+        conn.execute(
+            "UPDATE projection_thread_messages SET message_json = ?1 WHERE thread_id = ?2 AND message_id = ?3",
+            params![v.to_string(), thread_id, message_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn finish_turn_success(
+    conn: &rusqlite::Connection,
+    claim: &TurnClaim,
+    seq: &mut i64,
+    assistant_id: &str,
+    started_at: &str,
+    ended_at: &str,
+    text: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        let value = assistant_message_value(
+            assistant_id,
+            &claim.turn_id,
+            text,
+            started_at,
+            "completed",
+            started_at,
+            Some(ended_at),
+        );
+        let json = value.to_string();
+        let message_count = thread_message_count_capped(conn, &claim.thread_id)?;
+        *seq = insert_thread_snapshot_event(
+            conn,
+            &claim.thread_id,
+            None,
+            message_count,
+            vec![value],
+            vec![],
+            ended_at,
+        )?;
+        conn.execute(
+            "UPDATE projection_thread_messages SET status = 'completed', message_json = ?1, last_event_sequence = ?2 \
+             WHERE thread_id = ?3 AND message_id = ?4",
+            params![json, *seq, claim.thread_id, assistant_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_turns SET status = 'completed', completed_at = ?1, last_event_sequence = ?2 WHERE turn_id = ?3",
+            params![ended_at, *seq, claim.turn_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_deliveries SET status = 'completed', turn_id = ?1, error = NULL, last_event_sequence = ?2, \
+             delivery_json = json_set(delivery_json,'$.status','completed','$.turnId',?1,'$.error',NULL) \
+             WHERE delivery_id = ?3",
+            params![claim.turn_id, *seq, claim.delivery_id],
+        )
+        .map_err(|e| e.to_string())?;
+        mark_user_delivery_status(conn, &claim.thread_id, &claim.user_message_id, "completed")?;
+        conn.execute(
+            "UPDATE projection_threads SET active_turn_id = CASE WHEN active_turn_id = ?1 THEN NULL ELSE active_turn_id END, \
+             updated_at = ?2, last_event_sequence = ?3 WHERE thread_id = ?4",
+            params![claim.turn_id, ended_at, *seq, claim.thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match body {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn finish_turn_failure(
+    conn: &rusqlite::Connection,
+    claim: &TurnClaim,
+    seq: &mut i64,
+    error: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let err = cap_chars(error, 2000);
+    let ended_at = now_iso_ms().1;
+    let assistant_id = format!("{}:assistant", claim.turn_id);
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        // Electron samples carry no failed final_answer row (0/112); the
+        // only failed assistant rows are plan items. Delete the
+        // streaming placeholder instead of marking it failed.
+        conn.execute(
+            "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2 AND author = 'assistant'",
+            params![claim.thread_id, assistant_id],
+        )
+        .map_err(|e| e.to_string())?;
+        mark_user_delivery_status(conn, &claim.thread_id, &claim.user_message_id, "failed")?;
+        let message_count = thread_message_count_capped(conn, &claim.thread_id)?;
+        *seq = insert_thread_snapshot_event(
+            conn,
+            &claim.thread_id,
+            None,
+            message_count,
+            vec![],
+            vec![assistant_id.clone()],
+            &ended_at,
+        )?;
+        conn.execute(
+            "UPDATE projection_turns SET status = 'failed', completed_at = ?1, last_event_sequence = ?2 WHERE turn_id = ?3",
+            params![ended_at, *seq, claim.turn_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_deliveries SET status = 'failed', turn_id = ?1, error = ?2, last_event_sequence = ?3, \
+             delivery_json = json_set(delivery_json,'$.status','failed','$.turnId',?1,'$.error',?2) \
+             WHERE delivery_id = ?4",
+            params![claim.turn_id, err, *seq, claim.delivery_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_threads SET active_turn_id = CASE WHEN active_turn_id = ?1 THEN NULL ELSE active_turn_id END, \
+             updated_at = ?2, last_event_sequence = ?3 WHERE thread_id = ?4",
+            params![claim.turn_id, ended_at, *seq, claim.thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match body {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn run_claimed_turn_inner(
+    ctx: &Arc<Ctx>,
+    conn: &rusqlite::Connection,
+    claim: &TurnClaim,
+    seq: &mut i64,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let workspace = openbot_workspace_for_agent(conn, &claim.agent_id)?;
+    let agents_md = std::fs::read_to_string(workspace.join("AGENTS.md"))
+        .map(|t| cap_chars(&t, 32000))
+        .unwrap_or_default();
+    let prompt = build_turn_prompt(claim, &agents_md);
+    let started_at = now_iso_ms().1;
+    let assistant_id = format!("{}:assistant", claim.turn_id);
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let setup = (|| -> Result<(), String> {
+        let ordinal: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(ordinal),-1)+1 FROM projection_thread_messages WHERE thread_id = ?1",
+                params![claim.thread_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let group_start = claim
+            .user_group_start
+            .clone()
+            .unwrap_or_else(|| claim.user_created_at.clone());
+        let group_first = claim.user_group_first.unwrap_or(claim.user_ordinal);
+        let value = assistant_message_value(
+            &assistant_id,
+            &claim.turn_id,
+            "",
+            &started_at,
+            "streaming",
+            &started_at,
+            None,
+        );
+        let json = value.to_string();
+        let count_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1",
+                params![claim.thread_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let message_count_c = std::cmp::min(100, count_before + 1);
+        *seq = insert_thread_snapshot_event(
+            conn,
+            &claim.thread_id,
+            Some(&claim.turn_id),
+            message_count_c,
+            vec![value],
+            vec![],
+            &started_at,
+        )?;
+        conn.execute(
+            "INSERT INTO projection_turns (turn_id, thread_id, provider_session_id, status, started_at, completed_at, last_event_sequence) \
+             VALUES (?1, ?2, NULL, 'running', ?3, NULL, ?4)",
+            params![claim.turn_id, claim.thread_id, started_at, *seq],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO projection_thread_messages (thread_id, message_id, turn_id, author, status, item_type, created_at, ordinal, message_json, last_event_sequence, group_start, group_first, group_id, turn_rank) \
+             VALUES (?1, ?2, ?3, 'assistant', 'streaming', 'final_answer', ?4, ?5, ?6, ?7, ?8, ?9, ?10, 3)",
+            params![
+                claim.thread_id,
+                assistant_id,
+                claim.turn_id,
+                started_at,
+                ordinal,
+                json,
+                *seq,
+                group_start,
+                group_first,
+                format!("turn:{}", claim.turn_id)
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_thread_messages SET turn_id = ?1, group_id = ?2 \
+             WHERE thread_id = ?3 AND message_id = ?4 AND turn_id IS NULL",
+            params![
+                claim.turn_id,
+                format!("turn:{}", claim.turn_id),
+                claim.thread_id,
+                claim.user_message_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_threads SET active_turn_id = ?1, updated_at = ?2, last_event_sequence = ?3 WHERE thread_id = ?4",
+            params![claim.turn_id, started_at, *seq, claim.thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match setup {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string())?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    eprintln!(
+        "[turn-engine] run delivery={} agent={} turn={} provider={} model={}",
+        claim.delivery_id, claim.agent_id, claim.turn_id, claim.provider, claim.model
+    );
+    let (pid, rx, is_json) = start_turn_provider(ctx, claim, &workspace, &prompt)?;
+    let mut buffer = String::new();
+    let mut err_tail = String::new();
+    let mut provider_errors: Vec<String> = Vec::new();
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    let mut kill_at: Option<std::time::Instant> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut last_write = std::time::Instant::now();
+    let mut dirty = false;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(AgentEvent::Output(line)) => {
+                accumulate_turn_text(&mut buffer, &line, is_json, &mut provider_errors);
+                dirty = true;
+            }
+            Ok(AgentEvent::ErrorLine(line)) => push_error_tail(&mut err_tail, &line),
+            Ok(AgentEvent::Exit(code)) => {
+                exit_code = Some(code);
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = std::time::Instant::now();
+        if kill_at.is_none() && now >= deadline {
+            timed_out = true;
+            kill_at = Some(now);
+            kill_process_group(pid);
+        }
+        if let Some(k) = kill_at {
+            if now.duration_since(k) >= std::time::Duration::from_secs(2) {
+                break;
+            }
+        }
+        if dirty && last_write.elapsed() >= std::time::Duration::from_secs(1) {
+            let ts = now_iso_ms().1;
+            let value = assistant_message_value(
+                &assistant_id,
+                &claim.turn_id,
+                &buffer,
+                &started_at,
+                "streaming",
+                &started_at,
+                None,
+            );
+            let json = value.to_string();
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|e| e.to_string())?;
+            let write = (|| -> Result<i64, String> {
+                let message_count = thread_message_count_capped(conn, &claim.thread_id)?;
+                let event_seq = insert_thread_snapshot_event(
+                    conn,
+                    &claim.thread_id,
+                    Some(&claim.turn_id),
+                    message_count,
+                    vec![value.clone()],
+                    vec![],
+                    &ts,
+                )?;
+                conn.execute(
+                    "UPDATE projection_thread_messages SET message_json = ?1, status = 'streaming', last_event_sequence = ?2 \
+                     WHERE thread_id = ?3 AND message_id = ?4",
+                    params![&json, event_seq, &claim.thread_id, &assistant_id],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE projection_threads SET updated_at = ?1, last_event_sequence = ?2 WHERE thread_id = ?3",
+                    params![&ts, event_seq, &claim.thread_id],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(event_seq)
+            })();
+            match write {
+                Ok(event_seq) => {
+                    conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                    *seq = event_seq;
+                    last_write = std::time::Instant::now();
+                    dirty = false;
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if exit_code.is_some() && !timed_out {
+        // The driver's waiter can report Exit before the stdout reader
+        // has flushed trailing lines; drain briefly.
+        let drain_end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < drain_end {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(AgentEvent::Output(line)) => {
+                    accumulate_turn_text(&mut buffer, &line, is_json, &mut provider_errors)
+                }
+                Ok(AgentEvent::ErrorLine(line)) => push_error_tail(&mut err_tail, &line),
+                Ok(AgentEvent::Exit(_)) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    let ended_at = now_iso_ms().1;
+    let failure: Option<String> = if timed_out {
+        Some("provider timed out after 600s".to_string())
+    } else if !provider_errors.is_empty() {
+        Some(provider_errors.join("\n"))
+    } else if exit_code != Some(0) {
+        let tail = err_tail.trim();
+        if tail.is_empty() {
+            Some(format!("provider exited with code {:?}", exit_code))
+        } else {
+            Some(format!("provider exited with code {:?}: {}", exit_code, tail))
+        }
+    } else if buffer.trim().is_empty() {
+        Some("provider returned empty reply".to_string())
+    } else {
+        None
+    };
+    if let Some(f) = failure {
+        return Err(cap_chars(&f, 2000));
+    }
+    finish_turn_success(
+        conn,
+        claim,
+        seq,
+        &assistant_id,
+        &started_at,
+        &ended_at,
+        &buffer,
+    )?;
+    eprintln!(
+        "[turn-engine] finish delivery={} agent={} turn={} chars={}",
+        claim.delivery_id,
+        claim.agent_id,
+        claim.turn_id,
+        buffer.chars().count()
+    );
+    Ok(())
+}
+
+fn run_claimed_turn(ctx: &Arc<Ctx>, conn: &rusqlite::Connection, claim: TurnClaim) {
+    let mut seq = claim.thread_les;
+    eprintln!(
+        "[turn-engine] claim delivery={} agent={} provider={} model={} thread={} turn={}",
+        claim.delivery_id,
+        claim.agent_id,
+        claim.provider,
+        claim.model,
+        claim.thread_id,
+        claim.turn_id
+    );
+    if let Err(e) = run_claimed_turn_inner(ctx, conn, &claim, &mut seq) {
+        let err = cap_chars(&e, 2000);
+        eprintln!(
+            "[turn-engine] fail delivery={} agent={} turn={}: {}",
+            claim.delivery_id, claim.agent_id, claim.turn_id, err
+        );
+        if let Err(fe) = finish_turn_failure(conn, &claim, &mut seq, &err) {
+            eprintln!(
+                "[turn-engine] fail-finalize delivery={} turn={}: {}",
+                claim.delivery_id, claim.turn_id, fe
+            );
+        }
+    }
+}
+
+fn openbot_turn_engine_once(ctx: &Arc<Ctx>) -> Result<bool, String> {
+    let db_path = openbot_db_path();
+    if !std::path::Path::new(&db_path).exists() {
+        return Err(format!("openbot db not found: {}", db_path));
+    }
+    let conn = open_openbot_conn(&db_path)?;
+    match claim_next_delivery(&conn)? {
+        ClaimOutcome::None => Ok(false),
+        ClaimOutcome::Failed => Ok(true),
+        ClaimOutcome::Claimed(claim) => {
+            run_claimed_turn(ctx, &conn, *claim);
+            Ok(true)
+        }
+    }
+}
+
 fn browser_tab_record(tab: &BrowserTab) -> alloyscript::Object {
     let mut rec: BTreeMap<String, alloyscript::Object> = BTreeMap::new();
     rec.insert("id".into(), alloyscript::Object::Str(tab.id.clone()));
@@ -5623,6 +6740,161 @@ fn browser_live_input_script(input: &Value) -> Result<Option<String>, String> {
             ty
         )),
         other => Err(format!("live input: unknown type {}", other)),
+    }
+}
+
+
+/// Unified bounded DB writes (Phase 2, B+E specs merged): single
+/// INSERT/UPDATE/DELETE statement, allowlisted target tables,
+/// bound params only. Validation rejects multi-statement/comment/
+/// quote smuggling and placeholder/param mismatches. Writes honor
+/// openbot_write_gate() (strict env refuses while Electron runs) —
+/// callers rely on stopped-app coherence + CAS, same posture as
+/// photon.openbot.send/react.
+fn db_write_validate(
+    sql: &str,
+    params: &[alloyscript::Object],
+) -> Result<String, String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 16384 {
+        return Err("db_write: sql must be non-empty and <=16384 chars".to_string());
+    }
+    if trimmed.contains(';')
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains('"')
+        || trimmed.contains('`')
+        || trimmed.contains('[')
+    {
+        return Err("db_write: sql denied characters (; -- /* \" ` [)".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("insert into ")
+        .or_else(|| lower.strip_prefix("update "))
+        .or_else(|| lower.strip_prefix("delete from "))
+        .ok_or_else(|| "db_write: only INSERT/UPDATE/DELETE allowed".to_string())?;
+    let table: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    const ALLOWED: &[&str] = &[
+        "workflows",
+        "workflow_nodes",
+        "workflow_edges",
+        "workflow_versions",
+        "workflow_triggers",
+        "projection_agent_memories",
+        "agent_memory_selections",
+        "projection_channel_memories",
+        "routine_result_destinations",
+    ];
+    if !ALLOWED.contains(&table.as_str()) {
+        return Err(format!("db_write: table {} not allowlisted", table));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut seen = vec![false; params.len() + 1];
+    let mut positional = 0usize;
+    let mut used_any = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'?' {
+            used_any = true;
+            positional += 1;
+            let mut j = i + 1;
+            let mut num = String::new();
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                num.push(bytes[j] as char);
+                j += 1;
+            }
+            let idx = if num.is_empty() {
+                positional
+            } else {
+                num.parse::<usize>().unwrap_or(0)
+            };
+            if idx == 0 || idx > params.len() {
+                return Err("db_write: placeholder index out of range".to_string());
+            }
+            seen[idx] = true;
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    if params.is_empty() && used_any {
+        return Err("db_write: placeholders without params".to_string());
+    }
+    if !params.is_empty() && seen.iter().skip(1).any(|b| !*b) {
+        return Err("db_write: placeholder/param mismatch".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn db_write_params(
+    params: &[alloyscript::Object],
+) -> Result<Vec<rusqlite::types::Value>, String> {
+    use alloyscript::Object as O;
+    params
+        .iter()
+        .map(|p| match p {
+            O::Null => Ok(rusqlite::types::Value::Null),
+            O::Bool(b) => Ok(rusqlite::types::Value::Integer(i64::from(*b))),
+            O::Int(n) => Ok(rusqlite::types::Value::Integer(*n)),
+            O::Float(f) => Ok(rusqlite::types::Value::Real(*f)),
+            O::Str(s) => Ok(rusqlite::types::Value::Text(s.clone())),
+            _ => Err(
+                "db_write: params must be string/int/bool/null/float".to_string(),
+            ),
+        })
+        .collect()
+}
+
+fn sqlite_write(
+    path: &str,
+    sql: &str,
+    params: &[alloyscript::Object],
+) -> Result<alloyscript::Object, String> {
+    openbot_write_gate()?;
+    let sql = db_write_validate(sql, params)?;
+    let bound = db_write_params(params)?;
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| format!("sqlite open {}: {}", path, e))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+    let n = conn
+        .execute(&sql, rusqlite::params_from_iter(bound))
+        .map_err(|e| format!("sqlite write: {}", e))?;
+    Ok(alloyscript::Object::Int(n as i64))
+}
+
+fn openbot_db_write(
+    sql: &str,
+    params: &[alloyscript::Object],
+) -> Result<alloyscript::Object, String> {
+    let sql = db_write_validate(sql, params)?;
+    openbot_write_gate()?;
+    let conn = openbot_write_conn()?;
+    openbot_check_pin(&conn)?;
+    let bound = db_write_params(params)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = conn
+        .execute(&sql, rusqlite::params_from_iter(bound))
+        .map_err(|e| e.to_string());
+    match result {
+        Ok(n) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(alloyscript::Object::Int(n as i64))
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
     }
 }
 
