@@ -41,6 +41,13 @@
   var TOKEN = "__PHOTON_TOKEN__";
   var listeners = new Map(); // channel -> Set<handler>
   var eventSource = null;
+  // Reply-arrival paint state (per agentId): last send-synth time
+  // (Date.now ms) and last conversation-page revision actually
+  // dispatched to a listener. Null-prototype maps: agentIds are
+  // renderer-supplied strings (e.g. "__proto__" must be inert).
+  var lastSendSynthAt = Object.create(null);
+  var lastDispatchedPageRevision = Object.create(null);
+  var SEND_SYNTH_IN_FLIGHT_MS = 3000;
 
   window.__photonMissingChannels = [];
   window.__photonBridgeErrors = [];
@@ -129,10 +136,19 @@
           } catch (e) { /* leave as-is; decoder will surface the error */ }
         }
         var set = listeners.get(msg.channel);
-        if (!set) return;
-        for (var handler of Array.from(set)) {
-          try { handler({}, msg.value); } catch (e) { /* decoder errors surface in preload */ }
+        if (set) {
+          for (var handler of Array.from(set)) {
+            try { handler({}, msg.value); } catch (e) { /* decoder errors surface in preload */ }
+          }
         }
+        // Reply-arrival paint: a daemon conversation-invalidated
+        // (DB sequence advance) is forwarded above as-is, then
+        // triggers a page refetch + conversation-page dispatch
+        // (handleSseInvalidated). Generic agent:event values —
+        // including a future daemon conversation-delta — already
+        // reach the renderer through the loop above with no
+        // bridge change; dispatchLocal never re-enters SSE.
+        if (msg.channel === "agent:event") handleSseInvalidated(msg.value);
       };
     } catch (e) { /* events are best-effort in the spike */ }
   }
@@ -163,6 +179,106 @@
   function isValidAgentId(v) {
     // preload isIdentifier$1: bounded string, length 1..128.
     return typeof v === "string" && v.length > 0 && v.length <= 128;
+  }
+
+  // Normalize a daemon conversation page to the decodeScopedAgentEvent
+  // guard shape (isAgentEvent "conversation-page": isConversationSnapshot
+  // + references/pageInfo checks, preload:4354-4360) instead of trusting
+  // the daemon page verbatim. Fields the daemon omits or types loosely
+  // (threadId/activeTurnId undefined, references missing, olderCursor
+  // undefined) would otherwise make the preload decoder throw and drop
+  // the whole page. Shared by the send path and the SSE reply path.
+  function normalizeConversationPage(page) {
+    if (!page || !Array.isArray(page.messages) || !isValidAgentId(page.agentId) || !isRevision(page.revision)) return null;
+    var readState = page.readState;
+    var readStateOk = readState && typeof readState === "object" &&
+      isRevision(readState.unreadCount) &&
+      (readState.firstUnreadMessageId === null || typeof readState.firstUnreadMessageId === "string") &&
+      (readState.throughMessageId === null || typeof readState.throughMessageId === "string");
+    var normalized = {
+      agentId: page.agentId,
+      threadId: typeof page.threadId === "string" ? page.threadId : null,
+      activeTurnId: typeof page.activeTurnId === "string" ? page.activeTurnId : null,
+      revision: page.revision,
+      messages: page.messages,
+      references: page.references && typeof page.references === "object" && !Array.isArray(page.references) ? page.references : {},
+      pageInfo: {
+        hasOlder: !!(page.pageInfo && page.pageInfo.hasOlder),
+        olderCursor: page.pageInfo && typeof page.pageInfo.olderCursor === "string" ? page.pageInfo.olderCursor : null,
+      },
+    };
+    if (readStateOk) normalized.readState = readState;
+    return normalized;
+  }
+
+  // Dispatch a normalized conversation-page; on decoder success
+  // (no new __photonBridgeErrors) record its revision per agent so
+  // a later SSE-triggered refetch of the same revision is skipped.
+  // Returns false when the preload decoder dropped the event.
+  function dispatchConversationPage(serverId, normalized) {
+    var errorsBefore = window.__photonBridgeErrors.length;
+    dispatchLocal("agent:event", {
+      serverId: serverId,
+      event: { type: "conversation-page", page: normalized },
+    });
+    var ok = window.__photonBridgeErrors.length === errorsBefore;
+    if (ok && listeners.has("agent:event")) {
+      lastDispatchedPageRevision[normalized.agentId] = normalized.revision;
+    }
+    return ok;
+  }
+
+  // SSE reply-arrival paint (daemon handle_bridge_sse: on DB
+  // sequence advance it emits agent:event conversation-invalidated
+  // per affected agent, daemon main.rs:1168-1194, then status —
+  // never a page). The renderer does not paint rows from
+  // invalidated alone, so refetch the page and dispatch it as
+  // conversation-page, the load-bearing apply path. Skips:
+  // (a) send-synth in flight for this agent (own-send echo) —
+  //     unless the invalidation revision is newer than the last
+  //     dispatched page, i.e. genuinely new content (a reply);
+  // (b) fetched page revision <= last dispatched revision.
+  // The refetch goes through invoke("agent:read-conversation-page"),
+  // whose afterInvoke has no dispatch branch, and page dispatch
+  // uses dispatchLocal (no SSE re-entry) — no loop is possible.
+  function handleSseInvalidated(value) {
+    try {
+      var event = value && value.event;
+      if (!event || event.type !== "conversation-invalidated") return;
+      var agentId = event.agentId;
+      if (!isValidAgentId(agentId)) return;
+      if (!listeners.has("agent:event")) return;
+      var serverId = typeof value.serverId === "string" && value.serverId ? value.serverId : "local";
+      var lastRev0 = lastDispatchedPageRevision[agentId];
+      var newer = isRevision(event.revision) && typeof lastRev0 === "number" && event.revision > lastRev0;
+      var lastSend = lastSendSynthAt[agentId];
+      if (!newer && typeof lastSend === "number" && Date.now() - lastSend < SEND_SYNTH_IN_FLIGHT_MS) {
+        window.__photonTrace.push("sse-invalidated-skip-send-inflight:" + agentId);
+        return;
+      }
+      invoke("agent:read-conversation-page", {
+        serverId: serverId,
+        payload: { agentId: agentId, limit: 50 },
+      }).then(function (page) {
+        var normalized = normalizeConversationPage(page);
+        if (!normalized) {
+          window.__photonTrace.push("sse-page-fetch-invalid");
+          return;
+        }
+        var lastRev = lastDispatchedPageRevision[normalized.agentId];
+        if (typeof lastRev === "number" && normalized.revision <= lastRev) {
+          window.__photonTrace.push("sse-page-skip-stale:" + normalized.agentId + ":" + normalized.revision);
+          return;
+        }
+        if (!dispatchConversationPage(serverId, normalized)) {
+          window.__photonTrace.push("sse-page-dispatch-dropped");
+        }
+      }).catch(function (e) {
+        window.__photonBridgeErrors.push("sse-page-fetch: " + ((e && e.message) || e));
+      });
+    } catch (e) {
+      window.__photonTrace.push("sse-invalidated-error: " + ((e && e.message) || e));
+    }
   }
 
   function afterInvoke(channel, args, value) {
@@ -220,6 +336,9 @@
         }
       }, 12000);
       if (!agentId) return;
+      // Mark send-synth in flight so the SSE echo of this send's
+      // own DB advance does not double-fetch/double-dispatch.
+      lastSendSynthAt[agentId] = Date.now();
       var invalidatedSent = false;
       var sendInvalidated = function (revision) {
         if (invalidatedSent || !isRevision(revision)) return;
@@ -252,42 +371,14 @@
         var count = page && Array.isArray(page.messages) ? page.messages.length : -1;
         window.__photonTrace.push("page-fetch:" + count);
         var dispatched = false;
-        // Normalize to the decodeScopedAgentEvent guard shape
-        // (isAgentEvent "conversation-page": isConversationSnapshot
-        // + references/pageInfo checks) instead of trusting the
-        // daemon page verbatim. Fields the daemon omits or types
-        // loosely (threadId/activeTurnId undefined, references
-        // missing, olderCursor undefined) would otherwise make
-        // the preload decoder throw and drop the whole page.
-        if (page && Array.isArray(page.messages) && isValidAgentId(page.agentId) && isRevision(page.revision)) {
-          var readState = page.readState;
-          var readStateOk = readState && typeof readState === "object" &&
-            isRevision(readState.unreadCount) &&
-            (readState.firstUnreadMessageId === null || typeof readState.firstUnreadMessageId === "string") &&
-            (readState.throughMessageId === null || typeof readState.throughMessageId === "string");
-          var normalized = {
-            agentId: page.agentId,
-            threadId: typeof page.threadId === "string" ? page.threadId : null,
-            activeTurnId: typeof page.activeTurnId === "string" ? page.activeTurnId : null,
-            revision: page.revision,
-            messages: page.messages,
-            references: page.references && typeof page.references === "object" && !Array.isArray(page.references) ? page.references : {},
-            pageInfo: {
-              hasOlder: !!(page.pageInfo && page.pageInfo.hasOlder),
-              olderCursor: page.pageInfo && typeof page.pageInfo.olderCursor === "string" ? page.pageInfo.olderCursor : null,
-            },
-          };
-          if (readStateOk) normalized.readState = readState;
-          sendInvalidated(page.revision);
-          var errorsBefore = window.__photonBridgeErrors.length;
-          dispatchLocal("agent:event", {
-            serverId: scoped.serverId,
-            event: { type: "conversation-page", page: normalized },
-          });
+        var normalized = normalizeConversationPage(page);
+        if (normalized) {
+          sendInvalidated(normalized.revision);
           // dispatchLocal swallows preload decoder errors into
           // __photonBridgeErrors; a growth there means the page
           // event was dropped — rely on the reload fallback.
-          dispatched = window.__photonBridgeErrors.length === errorsBefore;
+          // (helper also records the dispatched revision per agent)
+          dispatched = dispatchConversationPage(scoped.serverId, normalized);
         }
         if (!dispatched) {
           window.__photonTrace.push("page-dispatch-dropped");
@@ -345,6 +436,77 @@
     // value the preload decoder would drop.
     if (channel === "host-admin:set-remote-chat-content" && value && typeof value.enabled === "boolean") {
       dispatchLocal("host-admin:remote-chat-content", { serverId: "local", enabled: value.enabled });
+    }
+    // Phase2 remaining event synths (G-events Top-5 remainder),
+    // each verified against its preload decoder AND the main.as
+    // return for the trigger invoke (afterInvoke runs only on
+    // success). Getter invokes are deliberately not triggers.
+    // - provider-runtimes:event <- check-for-updates: main.as
+    //   returns the snapshot verbatim; decoder needs revision +
+    //   providers + toolRuntimes records (preload:12069-12091).
+    // - host:event <- recheck-screen-recording: verbatim host
+    //   status (main.as:2417-2435; decoder preload:12785).
+    // - update:event <- update:check: verbatim static status,
+    //   phase "unsupported" is in UPDATE_PHASES (preload:4757-4767;
+    //   decoder preload:10826); main.as:2278-2287.
+    // - auth:event <- get-state/retry: local signed_in stub
+    //   (main.as:101-106,2246-2247) passes decodeCentralAuthState
+    //   (preload:10692-10728 + user 10736-10745) ONLY with the
+    //   gated shape below (name/avatarUrl keys must be present
+    //   null|string; nullableString$1 throws on undefined).
+    var VERBATIM_EVENT = {
+      "provider-runtimes:check-for-updates": "provider-runtimes:event",
+      "host:recheck-screen-recording": "host:event",
+      "update:check": "update:event",
+      "auth:get-state": "auth:event",
+      "auth:retry": "auth:event",
+    };
+    if (VERBATIM_EVENT[channel] && value && typeof value === "object" && !Array.isArray(value)) {
+      var verbatimOk = true;
+      if (channel === "provider-runtimes:check-for-updates") {
+        verbatimOk = typeof value.revision === "number" &&
+          value.providers && typeof value.providers === "object" && !Array.isArray(value.providers) &&
+          value.toolRuntimes && typeof value.toolRuntimes === "object" && !Array.isArray(value.toolRuntimes);
+      } else if (channel === "host:recheck-screen-recording") {
+        verbatimOk = typeof value.phase === "string";
+      } else if (channel === "update:check") {
+        verbatimOk = typeof value.phase === "string" && typeof value.currentVersion === "string";
+      } else if (channel === "auth:get-state" || channel === "auth:retry") {
+        var au = value.user;
+        verbatimOk = value.status === "signed_in" && au && typeof au === "object" &&
+          typeof au.id === "string" && au.id.length > 0 &&
+          typeof au.email === "string" && au.email.length > 0 &&
+          (au.name === null || typeof au.name === "string") &&
+          (au.avatarUrl === null || typeof au.avatarUrl === "string") &&
+          (au.analyticsEnabled === void 0 || au.analyticsEnabled === null || typeof au.analyticsEnabled === "boolean") &&
+          (au.chatColor === void 0 || au.chatColor === null || typeof au.chatColor === "string");
+      }
+      if (verbatimOk) dispatchLocal(VERBATIM_EVENT[channel], value);
+    }
+    // servers:event <- select/reorder/refresh-identity. Event
+    // decoder is decodeServers = server LIST (preload:12762-12764,
+    // event registration :13655). select/reorder return the list
+    // verbatim (main.as:2318-2347); refresh-identity returns a
+    // SINGLE server (its invoke decoder is decodeServer,
+    // preload:13635; main.as:2368-2382), so wrap it in a list —
+    // same content as servers:list (main.as:107-121).
+    if (channel === "servers:select" || channel === "servers:reorder" || channel === "servers:refresh-identity") {
+      if (Array.isArray(value)) {
+        dispatchLocal("servers:event", value);
+      } else if (channel === "servers:refresh-identity" && value && typeof value === "object") {
+        dispatchLocal("servers:event", [value]);
+      }
+    }
+    // app:agent-memory-limit <- host-admin:set-agent-memory-limit
+    // (the only setter; there is no app:set-agent-memory-limit —
+    // preload:5563-5564 has get+event only). Event decoder
+    // requires limit in AGENT_MEMORY_LIMITS = [64,128,256,512]
+    // (preload:110,4505-4512; decoder :10623-10626), but the
+    // setter accepts any int>0 (main.as:2086-2095) — dispatch
+    // {limit} ONLY when in-set, else the preload would drop it.
+    if (channel === "host-admin:set-agent-memory-limit" && value && typeof value === "object" &&
+        [64, 128, 256, 512].indexOf(value.limit) >= 0) {
+      dispatchLocal("app:agent-memory-limit", { limit: value.limit });
     }
     // Browser panel: keep display-state listeners fresh after tab
     // mutations. The live page itself renders INSIDE the panel via
