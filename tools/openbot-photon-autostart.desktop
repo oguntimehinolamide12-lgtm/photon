@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OpenBot (Photon)
+Comment=OpenBot workspace on Photon — start at login (template; install to ~/.config/autostart/ to enable)
+Exec=/home/ola/.local/bin/openbot-photon
+Icon=/home/ola/.local/share/icons/openbot.png
+Terminal=false
+Categories=Development;
+StartupWMClass=photon.openbot
+X-GNOME-Autostart-enabled=true

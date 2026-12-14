@@ -16,7 +16,7 @@ resizes between polls. If the daemon is down at load, the shell
 polls its /api/health endpoint and reloads the UI once it returns.
 
 Run:  photon-shell [url]     (default http://127.0.0.1:7420/apps/openbot/)
-Env:  PHOTON_SHELL_URL, PHOTON_BROWSER_HOME_URL
+Env:  PHOTON_SHELL_URL (fallback URL when no url arg is given)
 """
 import gi
 import json
@@ -38,7 +38,14 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gtk, WebKit2, GLib, Gdk
 
-APP_URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7420/apps/openbot/"
+# Argv wins over the documented PHOTON_SHELL_URL fallback; an empty
+# env value is treated as unset (identical to pre-env behaviour).
+APP_URL = (
+    sys.argv[1]
+    if len(sys.argv) > 1
+    else os.environ.get("PHOTON_SHELL_URL")
+    or "http://127.0.0.1:7420/apps/openbot/"
+)
 # Reverse-DNS app id for WM/dock grouping (desktop file id
 # openbot-photon should carry StartupWMClass=photon.openbot to match).
 APP_ID = "photon.openbot"

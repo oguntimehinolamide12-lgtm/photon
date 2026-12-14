@@ -17,8 +17,9 @@ import sys
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
+gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gtk, WebKit2, GLib, Gio, GdkPixbuf
+from gi.repository import Gtk, WebKit2, GLib, Gio, Gdk, GdkPixbuf
 
 if len(sys.argv) > 1 and sys.argv[1] == "--serve":
     # Persistent render session for the Photon daemon's live-view
@@ -43,6 +44,65 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
             _load_state["finished"] = True
 
     _view.connect("load-changed", _on_load)
+
+    # Script dialogs (window.alert/confirm/prompt, onbeforeunload):
+    # record, then settle immediately. The serve loop is synchronous
+    # (one stdin command at a time, GLib pumped inside each op), so
+    # holding a dialog open for a later renderer answer would
+    # deadlock: the answer op cannot be read until the current eval
+    # returns, and the eval cannot return until the dialog settles.
+    # Settled synchronously instead: alert dismissed (nothing to
+    # set), confirm/before-unload auto-cancelled
+    # (confirm_set_confirmed(False) = Cancel/Stay button), prompt
+    # left unset (JS receives null, the cancel result). Records are
+    # drained into eval responses only ("dialogs" field; load/shot
+    # responses do not drain, so a dialog fired during load waits
+    # for the next eval instead of being drained into a response
+    # the daemon does not forward); the daemon
+    # forwards alert/confirm (before-unload mapped to confirm) as
+    # browser:live-view-event dialog notices and drops prompt
+    # records (preload dialog types are alert|confirm only).
+    _pending_dialogs = []
+    _DIALOG_KINDS = {
+        WebKit2.ScriptDialogType.ALERT: "alert",
+        WebKit2.ScriptDialogType.CONFIRM: "confirm",
+        WebKit2.ScriptDialogType.PROMPT: "prompt",
+        WebKit2.ScriptDialogType.BEFORE_UNLOAD_CONFIRM: "before-unload-confirm",
+    }
+
+    def _on_script_dialog(_v, dialog):
+        try:
+            dtype = dialog.get_dialog_type()
+            kind = _DIALOG_KINDS.get(dtype, "confirm")
+            _pending_dialogs.append({"kind": kind, "message": dialog.get_message() or ""})
+            while len(_pending_dialogs) > 32:
+                _pending_dialogs.pop(0)
+            if dtype in (
+                WebKit2.ScriptDialogType.CONFIRM,
+                WebKit2.ScriptDialogType.BEFORE_UNLOAD_CONFIRM,
+            ):
+                dialog.confirm_set_confirmed(False)
+            return True
+        except Exception:
+            return False
+
+    _view.connect("script-dialog", _on_script_dialog)
+
+    def _drain_dialogs():
+        drained = list(_pending_dialogs)
+        del _pending_dialogs[:]
+        return drained
+
+    def _set_clipboard_text(text):
+        # Gtk3 clipboard (Gdk.Display.get_clipboard() is Gtk4-only;
+        # verified absent on GdkX11 DISPLAY in Gtk 3.0 introspection).
+        try:
+            clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clip.set_text(text, -1)
+            clip.store()
+            return True
+        except Exception:
+            return False
 
     def _pump_until_loaded(timeout=20.0):
         _load_state["finished"] = False
@@ -152,6 +212,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
         if not done["v"]:
             return {"ok": False, "error": "eval timeout"}
         out["url"] = _view.get_uri()
+        out["dialogs"] = _drain_dialogs()
         return out
 
     for line in sys.stdin:
@@ -183,6 +244,10 @@ if len(sys.argv) > 1 and sys.argv[1] == "--serve":
                     r = {"ok": False, "error": "eval: empty script"}
                 else:
                     r = _eval(script)
+                    if cmd.get("copy") is True and r.get("ok"):
+                        copied_text = r.get("result")
+                        if isinstance(copied_text, str) and len(copied_text) <= 100000:
+                            r["clipboardSet"] = _set_clipboard_text(copied_text)
                 print(json.dumps(r), flush=True)
             else:
                 print(json.dumps({"ok": False, "error": f"unknown op {op}"}), flush=True)
