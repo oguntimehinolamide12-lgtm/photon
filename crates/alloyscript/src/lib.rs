@@ -32,6 +32,7 @@ use std::rc::Rc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Illegal(char),
+    BadNumber(String),
     Eof,
     Ident(String),
     Int(i64),
@@ -402,7 +403,10 @@ impl Lexer {
                 .iter()
                 .filter(|c| **c != '_')
                 .collect();
-            return Token::Int(i64::from_str_radix(&text, radix).unwrap_or(0));
+            return match i64::from_str_radix(&text, radix) {
+                Ok(v) => Token::Int(v),
+                Err(_) => Token::BadNumber(text),
+            };
         }
         let start = self.pos - 1;
         while self.ch.is_ascii_digit() || self.ch == '_' {
@@ -434,8 +438,8 @@ impl Lexer {
             } else {
                 // Not an exponent after all: rewind one token stream is
                 // complex; treat the consumed chars as part of number
-                // text (parse will fail to float and yield 0.0 — rare
-                // and only for malformed input like `1e`).
+                // text (parse fails -> BadNumber token — rare and only
+                // for malformed input like `1e`).
                 let _ = (save_pos, save_ch);
             }
         }
@@ -444,9 +448,15 @@ impl Lexer {
             .filter(|c| **c != '_')
             .collect();
         if is_float {
-            Token::Float(text.parse().unwrap_or(0.0))
+            match text.parse::<f64>() {
+                Ok(v) => Token::Float(v),
+                Err(_) => Token::BadNumber(text),
+            }
         } else {
-            Token::Int(text.parse().unwrap_or(0))
+            match text.parse::<i64>() {
+                Ok(v) => Token::Int(v),
+                Err(_) => Token::BadNumber(text),
+            }
         }
     }
 
@@ -1075,6 +1085,9 @@ impl Parser {
             Token::Ident(name) => Ok(Expr::Ident(name.clone())),
             Token::Int(v) => Ok(Expr::Int(*v)),
             Token::Float(v) => Ok(Expr::Float(*v)),
+            Token::BadNumber(text) => {
+                Err(format!("invalid or out-of-range number literal: {}", text))
+            }
             Token::LBrace => self.parse_record(),
             Token::Str(s) => self.parse_string_literal(s.clone()),
             Token::True => Ok(Expr::Bool(true)),
@@ -3427,7 +3440,10 @@ impl Interpreter {
                 _ => Object::Bool(false),
             }),
             "-" => match right {
-                Object::Int(v) => Ok(Object::Int(-v)),
+                Object::Int(v) => v
+                    .checked_neg()
+                    .map(Object::Int)
+                    .ok_or_else(|| "integer overflow".to_string()),
                 Object::Float(v) => Ok(Object::Float(-v)),
                 other => Err(format!("unknown operator: -{}", type_name(&other))),
             },
@@ -3515,12 +3531,26 @@ impl Interpreter {
     }
 
     fn eval_int_infix(&mut self, op: &str, l: i64, r: i64) -> Result<Object, String> {
+        // Overflow is a runtime error (never a silent wrap, never a
+        // panic): debug and release must agree, and MIN / -1 must not
+        // unwind through the host. Consistent with div-by-zero, shift
+        // range, and abs overflow errors elsewhere in the interpreter.
+        let overflow = match op {
+            "+" => l.checked_add(r).is_none(),
+            "-" => l.checked_sub(r).is_none(),
+            "*" => l.checked_mul(r).is_none(),
+            "/" | "%" => r != 0 && l == i64::MIN && r == -1,
+            _ => false,
+        };
+        if overflow {
+            return Err("integer overflow".to_string());
+        }
         Ok(match op {
             "+" => Object::Int(l + r),
             "-" => Object::Int(l - r),
             "*" => Object::Int(l * r),
             "**" => match r {
-                0.. => match l.checked_pow(r as u32) {
+                0..=0xFFFF_FFFF => match l.checked_pow(r as u32) {
                     Some(v) => Object::Int(v),
                     None => Object::Float((l as f64).powf(r as f64)),
                 },

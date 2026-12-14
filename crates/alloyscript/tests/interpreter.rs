@@ -966,3 +966,44 @@ fn errors_are_reported() {
     let err = eval_source("let = 5;").unwrap_err();
     assert!(!err.is_empty());
 }
+
+#[test]
+fn integer_overflow_is_an_error_not_a_wrap_or_panic() {
+    // Boundary values themselves are fine.
+    eval_int("9223372036854775807;", i64::MAX);
+    eval_int("-9223372036854775807 - 1;", i64::MIN);
+    // Every overflowing operator errors cleanly (and identically in
+    // debug/release — a wrap in release or a panic in debug is a bug).
+    for source in [
+        "9223372036854775807 + 1;",
+        "-9223372036854775807 - 2;",
+        "3037000500 * 3037000500;",
+        "let m = -9223372036854775807 - 1; m / -1;",
+        "let m = -9223372036854775807 - 1; m % -1;",
+        "let m = -9223372036854775807 - 1; -m;",
+        "9223372036854775807 + 1; unreachable();",
+    ] {
+        let err = eval_source(source).unwrap_err();
+        assert!(err.contains("integer overflow"), "source: {} err: {}", source, err);
+    }
+    // Errors are catchable like any other runtime error.
+    eval_int("try { 9223372036854775807 + 1; } catch (e) { 7 };", 7);
+    // Huge exponents fall back to float instead of wrapping the u32 cast.
+    assert_ne!(eval_display("2 ** 4294967296;"), "1");
+}
+
+#[test]
+fn out_of_range_number_literals_are_parse_errors() {
+    for source in [
+        "9223372036854775808;",
+        "99999999999999999999999999;",
+        "0xFFFFFFFFFFFFFFFFFF;",
+        "1e;",
+    ] {
+        let err = eval_source(source).unwrap_err();
+        assert!(err.contains("number literal"), "source: {} err: {}", source, err);
+    }
+    // Largest valid literals of each form nearby still work.
+    eval_int("0x7FFFFFFFFFFFFFFF;", i64::MAX);
+    eval_int("0b1111111111;", 1023);
+}

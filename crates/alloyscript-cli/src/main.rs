@@ -1,5 +1,6 @@
-//! AlloyScript CLI: `alloyscript [run <file> | check <file> | repl]`
+//! AlloyScript CLI: `alloyscript [run|check|fmt <file> | repl]`
 //! With no arguments it starts the REPL (persistent environment).
+//! Unknown commands print usage and exit 2 (never silently REPL).
 
 use alloyscript::{Env, Interpreter, Lexer, Object, Parser};
 use std::io::{BufRead, Write};
@@ -37,6 +38,9 @@ fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(|s| s.as_str()).unwrap_or("repl");
     match command {
+        "--help" | "-h" | "help" => {
+            println!("usage: alloyscript [run <file.as> | check <file.as> | fmt <file.as> | repl]\n       alloyscript --version");
+        }
         "--version" | "version" => {
             println!("alloyscript {}", env!("CARGO_PKG_VERSION"));
         }
@@ -93,7 +97,14 @@ fn real_main() {
                 }
             }
         }
-        _ => repl(),
+        "repl" => repl(),
+        other => {
+            eprintln!(
+                "unknown command: {}\nusage: alloyscript [run <file.as> | check <file.as> | fmt <file.as> | repl]",
+                other
+            );
+            std::process::exit(2);
+        }
     }
 }
 
