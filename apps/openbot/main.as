@@ -385,12 +385,6 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     photon.openbot.mark_unread(sanitize_id(get(p, "agentId") ?? ""), sanitize_id(get(p, "fromMessageId") ?? ""))
 } else if (channel == "agent:get-sidebar-layout") {
     {revision: 0, sections: [], order: ["people", "unassigned"], agentAssignments: {}, agentOrder: []}
-} else if (channel == "agent:sidebar-pins:get") {
-    {items: [], updatedAt: null}
-} else if (channel == "agent:hidden:list") {
-    {agents: []}
-} else if (channel == "agent:notification-levels:list") {
-    {server: null, agents: []}
 } else if (channel == "browser:open") {
     let raw = args[0] ?? {};
     let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
@@ -1838,18 +1832,10 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     {error: "routine-results:set-destination not available in the Photon port (local mode)"}
 } else if (channel == "routine-results:deliveries") {
     {error: "routine-results:deliveries not available in the Photon port (local mode)"}
-} else if (channel == "agent:preview-shared-file") {
-    {error: "agent:preview-shared-file not available in the Photon port (local mode)"}
-} else if (channel == "agent:preview-workspace-file") {
-    {error: "agent:preview-workspace-file not available in the Photon port (local mode)"}
-} else if (channel == "agent:list-workspace-directory") {
-    {error: "agent:list-workspace-directory not available in the Photon port (local mode)"}
 } else if (channel == "agent:import-attachments") {
     {error: "agent:import-attachments not available in the Photon port (local mode)"}
 } else if (channel == "browser:picture-in-picture-open") {
     {error: "browser:picture-in-picture-open not available in the Photon port (local mode)"}
-} else if (channel == "browser:send-live-view-input") {
-    {error: "browser:send-live-view-input not available in the Photon port (local mode)"}
 } else if (channel == "storage:change-library-folders") {
     {error: "storage:change-library-folders not available in the Photon port (local mode)"}
 } else if (channel == "agent-import:read-skill") {
@@ -2487,11 +2473,2876 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     []
 } else if (channel == "events:list-routine-runs") {
     []
+} else if (channel == "agent:folders:list") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })}
+// @@ agent:folders:choose
+} else if (channel == "agent:folders:choose") {
+    // No native folder dialog in the Photon port: honest cancelled
+    // outcome with the current list (guard allows cancelled w/o path).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let cur = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })};
+    {list: cur, outcome: "cancelled"}
+// @@ agent:folders:add
+} else if (channel == "agent:folders:add") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let cur = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })};
+    let path_raw = if (type(p) == "RECORD") { get(p, "path") ?? get(p, "folderPath") ?? "" } else { "" };
+    let fpath0 = if (is_string(path_raw)) { slice(path_raw, 0, 4096) } else { "" };
+    let fpath = if (len(fpath0) > 1 && ends_with(fpath0, "/")) { slice(fpath0, 0, len(fpath0) - 1) } else { fpath0 };
+    let repl_raw = if (type(p) == "RECORD") { get(p, "replace") ?? "" } else { "" };
+    let repl = if (is_string(repl_raw)) { repl_raw } else { "" };
+    let swapping = len(repl) > 0 && repl in fpaths;
+    if (len(fpath) == 0) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "missing"}
+    } else if (fpath in fpaths && !swapping) {
+        {list: cur, outcome: "covered", path: fpath, coverage: {reason: "already-added", folder: fpath}}
+    } else if (len(fpaths) >= 32 && !swapping) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "limit"}
+    } else {
+        let base = if (swapping) { filter(fpaths, fn(x) { x != repl; }) } else { fpaths };
+        let new_folders = push(base, fpath);
+        write_own("agent-folders-" + aid, {folders: new_folders, excluded: xpaths});
+        let new_list = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(new_folders, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })};
+        {list: new_list, outcome: "added", path: fpath, replaced: if (swapping) { [repl] } else { [] }}
+    }
+// @@ agent:folders:remove
+} else if (channel == "agent:folders:remove") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let path_raw = if (type(p) == "RECORD") { get(p, "path") ?? get(p, "folderPath") ?? "" } else { "" };
+    let fpath0 = if (is_string(path_raw)) { slice(path_raw, 0, 4096) } else { "" };
+    let fpath = if (len(fpath0) > 1 && ends_with(fpath0, "/")) { slice(fpath0, 0, len(fpath0) - 1) } else { fpath0 };
+    let new_folders = filter(fpaths, fn(x) { x != fpath; });
+    write_own("agent-folders-" + aid, {folders: new_folders, excluded: xpaths});
+    let new_list = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(new_folders, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })};
+    {list: new_list, outcome: "removed", path: fpath}
+// @@ agent:folders:exclusions:choose
+} else if (channel == "agent:folders:exclusions:choose") {
+    // No native folder dialog in the Photon port: honest cancelled.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let cur = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })};
+    {list: cur, outcome: "cancelled"}
+// @@ agent:folders:exclusions:add
+} else if (channel == "agent:folders:exclusions:add") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let cur = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(xpaths, fn(x) { slice(x, 0, 4096); })};
+    let path_raw = if (type(p) == "RECORD") { get(p, "path") ?? get(p, "folderPath") ?? "" } else { "" };
+    let fpath0 = if (is_string(path_raw)) { slice(path_raw, 0, 4096) } else { "" };
+    let fpath = if (len(fpath0) > 1 && ends_with(fpath0, "/")) { slice(fpath0, 0, len(fpath0) - 1) } else { fpath0 };
+    if (len(fpath) == 0) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "missing"}
+    } else if (fpath == slice(ws, 0, 4096) || fpath == slice(PATHS.homeDir, 0, 4096)) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "root"}
+    } else if (fpath in xpaths) {
+        {list: cur, outcome: "covered", path: fpath, folder: fpath}
+    } else if (len(xpaths) >= 32) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "limit"}
+    } else {
+        let new_x = push(xpaths, fpath);
+        write_own("agent-folders-" + aid, {folders: fpaths, excluded: new_x});
+        let new_list = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(new_x, fn(x) { slice(x, 0, 4096); })};
+        {list: new_list, outcome: "excluded", path: fpath, replaced: []}
+    }
+// @@ agent:folders:exclusions:remove
+} else if (channel == "agent:folders:exclusions:remove") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let st = read_own("agent-folders-" + aid);
+    let stored_f = get(st, "folders") ?? [];
+    let stored_x = get(st, "excluded") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let xpaths = if (is_array(stored_x)) { slice(filter(stored_x, fn(x) { is_string(x) && len(x) > 0; }), 0, 32) } else { [] };
+    let path_raw = if (type(p) == "RECORD") { get(p, "path") ?? get(p, "folderPath") ?? "" } else { "" };
+    let fpath0 = if (is_string(path_raw)) { slice(path_raw, 0, 4096) } else { "" };
+    let fpath = if (len(fpath0) > 1 && ends_with(fpath0, "/")) { slice(fpath0, 0, len(fpath0) - 1) } else { fpath0 };
+    let new_x = filter(xpaths, fn(x) { x != fpath; });
+    write_own("agent-folders-" + aid, {folders: fpaths, excluded: new_x});
+    let new_list = {workspace: slice(ws, 0, 4096), shared: slice(PATHS.homeDir, 0, 4096), folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; }), excluded: map(new_x, fn(x) { slice(x, 0, 4096); })};
+    {list: new_list, outcome: "included", path: fpath}
+// @@ agent:folders:browse
+} else if (channel == "agent:folders:browse") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { "" } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let want_raw = if (type(p) == "RECORD") { get(p, "path") ?? "" } else { "" };
+    let want = if (is_string(want_raw)) { want_raw } else { "" };
+    let dir0 = if (len(want) > 0) { want } else { ws };
+    let dirpath = if (len(dir0) > 1 && ends_with(dir0, "/")) { slice(dir0, 0, len(dir0) - 1) } else { dir0 };
+    let last = -1;
+    let idx = 0;
+    for (ch in dirpath) { if (ch == "/") { last = idx; } idx = idx + 1; }
+    let parent = if (dirpath == PATHS.homeDir || last <= 0) { null } else { slice(dirpath, 0, last) };
+    let raw_entries = [];
+    let list_err = "";
+    try { raw_entries = photon.fs.list(dirpath); } catch (e) { list_err = "agent:folders:browse cannot list " + dirpath + " in the Photon port (local mode)"; }
+    if (list_err != "") {
+        {error: list_err}
+    } else {
+        let dirs = filter(raw_entries, fn(en) { get(en, "isDirectory") ?? false; });
+        {path: slice(dirpath, 0, 4096), parentPath: parent, entries: map(slice(dirs, 0, 500), fn(en) { {name: slice(get(en, "name") ?? "", 0, 4096), path: slice(get(en, "path") ?? "", 0, 4096)}; }), truncated: len(raw_entries) >= 500, home: slice(PATHS.homeDir, 0, 4096), volumes: []}
+    }
+// @@ agent:channel-folders:list
+} else if (channel == "agent:channel-folders:list") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "channelId") ?? "") };
+    let st = read_own("channel-folders-" + cid);
+    let stored_f = get(st, "folders") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 8) } else { [] };
+    {folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; })}
+// @@ agent:channel-folders:choose
+} else if (channel == "agent:channel-folders:choose") {
+    // No native folder dialog in the Photon port: honest cancelled.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "channelId") ?? "") };
+    let st = read_own("channel-folders-" + cid);
+    let stored_f = get(st, "folders") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 8) } else { [] };
+    let cur = {folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; })};
+    {list: cur, outcome: "cancelled"}
+// @@ agent:channel-folders:add
+} else if (channel == "agent:channel-folders:add") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "channelId") ?? "") };
+    let st = read_own("channel-folders-" + cid);
+    let stored_f = get(st, "folders") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 8) } else { [] };
+    let cur = {folders: map(fpaths, fn(x) { {path: slice(x, 0, 4096), found: true}; })};
+    let path_raw = if (type(p) == "RECORD") { get(p, "path") ?? get(p, "folderPath") ?? "" } else { "" };
+    let fpath0 = if (is_string(path_raw)) { slice(path_raw, 0, 4096) } else { "" };
+    let fpath = if (len(fpath0) > 1 && ends_with(fpath0, "/")) { slice(fpath0, 0, len(fpath0) - 1) } else { fpath0 };
+    if (len(fpath) == 0) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "missing"}
+    } else if (fpath in fpaths) {
+        {list: cur, outcome: "covered", path: fpath, folder: fpath}
+    } else if (len(fpaths) >= 8) {
+        {list: cur, outcome: "refused", path: fpath, refusal: "limit"}
+    } else {
+        let new_folders = push(fpaths, fpath);
+        write_own("channel-folders-" + cid, {folders: new_folders});
+        let new_list = {folders: map(new_folders, fn(x) { {path: slice(x, 0, 4096), found: true}; })};
+        {list: new_list, outcome: "added", path: fpath, replaced: []}
+    }
+// @@ agent:channel-folders:remove
+} else if (channel == "agent:channel-folders:remove") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let cid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "channelId") ?? "") };
+    let st = read_own("channel-folders-" + cid);
+    let stored_f = get(st, "folders") ?? [];
+    let fpaths = if (is_array(stored_f)) { slice(filter(stored_f, fn(x) { is_string(x) && len(x) > 0; }), 0, 8) } else { [] };
+    let path_raw = if (type(p) == "RECORD") { get(p, "path") ?? get(p, "folderPath") ?? "" } else { "" };
+    let fpath0 = if (is_string(path_raw)) { slice(path_raw, 0, 4096) } else { "" };
+    let fpath = if (len(fpath0) > 1 && ends_with(fpath0, "/")) { slice(fpath0, 0, len(fpath0) - 1) } else { fpath0 };
+    let new_folders = filter(fpaths, fn(x) { x != fpath; });
+    write_own("channel-folders-" + cid, {folders: new_folders});
+    let new_list = {folders: map(new_folders, fn(x) { {path: slice(x, 0, 4096), found: true}; })};
+    {list: new_list, outcome: "removed", path: fpath}
+// @@ agent:channel-folders:browse
+} else if (channel == "agent:channel-folders:browse") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let want_raw = if (type(p) == "RECORD") { get(p, "path") ?? "" } else { "" };
+    let want = if (is_string(want_raw)) { want_raw } else { "" };
+    let dir0 = if (len(want) > 0) { want } else { PATHS.homeDir };
+    let dirpath = if (len(dir0) > 1 && ends_with(dir0, "/")) { slice(dir0, 0, len(dir0) - 1) } else { dir0 };
+    let last = -1;
+    let idx = 0;
+    for (ch in dirpath) { if (ch == "/") { last = idx; } idx = idx + 1; }
+    let parent = if (dirpath == PATHS.homeDir || last <= 0) { null } else { slice(dirpath, 0, last) };
+    let raw_entries = [];
+    let list_err = "";
+    try { raw_entries = photon.fs.list(dirpath); } catch (e) { list_err = "agent:channel-folders:browse cannot list " + dirpath + " in the Photon port (local mode)"; }
+    if (list_err != "") {
+        {error: list_err}
+    } else {
+        let dirs = filter(raw_entries, fn(en) { get(en, "isDirectory") ?? false; });
+        {path: slice(dirpath, 0, 4096), parentPath: parent, entries: map(slice(dirs, 0, 500), fn(en) { {name: slice(get(en, "name") ?? "", 0, 4096), path: slice(get(en, "path") ?? "", 0, 4096)}; }), truncated: len(raw_entries) >= 500, home: slice(PATHS.homeDir, 0, 4096), volumes: []}
+    }
+// @@ agent:instructions:read
+} else if (channel == "agent:instructions:read") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    photon.openbot.read_instructions(aid)
+// @@ agent:instructions:save
+} else if (channel == "agent:instructions:save") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    let text_raw = if (type(p) == "RECORD") { get(p, "text") ?? "" } else { "" };
+    let text = if (is_string(text_raw)) { text_raw } else { "" };
+    photon.openbot.write_instructions(aid, text)
+// @@ agent:instructions:reveal
+} else if (channel == "agent:instructions:reveal") {
+    {error: "agent:instructions:reveal not available in the Photon port (local mode)"}
+// @@ agent:list-workspace-directory
+} else if (channel == "agent:list-workspace-directory") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let want_raw = if (type(p) == "RECORD") { get(p, "path") ?? "" } else { "" };
+    let want = if (is_string(want_raw)) { want_raw } else { "" };
+    let joined = if (len(want) == 0) { ws } else if (starts_with(want, "/")) { want } else { ws + "/" + want };
+    let target0 = if (len(joined) > 1 && ends_with(joined, "/")) { slice(joined, 0, len(joined) - 1) } else { joined };
+    let target = slice(target0, 0, 4096);
+    let bad = false;
+    for (sg in split(target, "/")) { if (sg == "..") { bad = true; } }
+    let inside = target == ws || starts_with(target, ws + "/");
+    if (bad || !inside) {
+        {error: "agent:list-workspace-directory path outside workspace: " + target}
+    } else {
+        let last = -1;
+        let idx = 0;
+        for (ch in target) { if (ch == "/") { last = idx; } idx = idx + 1; }
+        let base = if (last >= 0) { slice(target, last + 1, len(target)) } else { target };
+        let parent = if (target == ws || last <= 0) { null } else { slice(target, 0, last) };
+        let raw_entries = [];
+        let list_err = "";
+        try { raw_entries = photon.fs.list(target); } catch (e) { list_err = "agent:list-workspace-directory cannot list " + target + " in the Photon port (local mode)"; }
+        if (list_err != "") {
+            {error: list_err}
+        } else {
+            {name: slice(base, 0, 1024), path: slice(target, 0, 4096), root: slice(ws, 0, 4096), parentPath: parent, entries: map(slice(raw_entries, 0, 500), fn(en) { {name: slice(get(en, "name") ?? "", 0, 1024), path: slice(get(en, "path") ?? "", 0, 4096), kind: if (get(en, "isDirectory") ?? false) { "directory" } else { "file" }, size: get(en, "size") ?? 0, modifiedAt: get(en, "modifiedAt") ?? 0}; }), truncated: len(raw_entries) >= 500}
+        }
+    }
+// @@ agent:preview-workspace-file
+} else if (channel == "agent:preview-workspace-file") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    let wrows = photon.sqlite.query(DB, "SELECT json_extract(agent_json, '$.workspacePath') AS wp FROM projection_agents WHERE agent_id = '" + aid + "' LIMIT 1");
+    let ws = if (len(wrows) > 0 && type(wrows[0].wp) == "STRING" && len(wrows[0].wp) > 0) { wrows[0].wp } else { PATHS.homeDir + "/Agents/" + aid };
+    let want_raw = if (type(p) == "RECORD") { get(p, "path") ?? "" } else { "" };
+    let want = if (is_string(want_raw)) { want_raw } else { "" };
+    let target = if (starts_with(want, "/")) { want } else { ws + "/" + want };
+    let bad = false;
+    for (sg in split(target, "/")) { if (sg == "..") { bad = true; } }
+    let inside = target == ws || starts_with(target, ws + "/");
+    if (bad || !inside || len(want) == 0) {
+        {error: "agent:preview-workspace-file path outside workspace: " + target}
+    } else {
+        let last = -1;
+        let idx = 0;
+        for (ch in target) { if (ch == "/") { last = idx; } idx = idx + 1; }
+        let base = if (last >= 0) { slice(target, last + 1, len(target)) } else { target };
+        let dot = -1;
+        let di = 0;
+        for (ch in base) { if (ch == "." && di > 0) { dot = di; } di = di + 1; }
+        let ext = if (dot >= 0) { lower(slice(base, dot + 1, len(base))) } else { "" };
+        let kind = if (ext == "md" || ext == "markdown") { "markdown" } else if (ext in ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg"]) { "image" } else if (ext == "pdf") { "pdf" } else if (ext in ["mp3", "wav", "m4a", "ogg", "oga", "opus", "flac"]) { "audio" } else if (ext in ["mp4", "webm", "mov"]) { "video" } else if (ext == "xlsx" || ext == "xls") { "spreadsheet" } else if (ext in ["docx", "odt", "rtf", "doc"]) { "document" } else if (ext in ["txt", "log", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "csv", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rb", "rs", "go", "java", "c", "h", "cpp", "cc", "hpp", "cs", "php", "sh", "bash", "zsh", "ps1", "sql", "html", "htm", "css", "vue", "svelte", "swift", "kt", "kts", "tex", "conf", "env", "lock", "properties", "gradle", "eml"]) { "text" } else { "none" };
+        let mime = if (ext == "svg") { "image/svg+xml" } else if (ext == "jpg" || ext == "jpeg") { "image/jpeg" } else if (ext == "gif") { "image/gif" } else if (ext == "webp") { "image/webp" } else if (ext == "avif") { "image/avif" } else if (kind == "markdown") { "text/markdown" } else if (kind == "text") { "text/plain" } else if (kind == "image") { "image/png" } else if (kind == "pdf") { "application/pdf" } else if (kind == "spreadsheet") { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } else if (kind == "document") { "application/vnd.openxmlformats-officedocument.wordprocessingml.document" } else if (kind == "audio") { "audio/mpeg" } else if (kind == "video") { "video/mp4" } else { "application/octet-stream" };
+        let maxb = if (type(p) == "RECORD" && type(get(p, "maxBytes")) == "INTEGER") { get(p, "maxBytes") } else { 5000000 };
+        let rawb = {};
+        let read_err = "";
+        try { rawb = photon.fs.read_bytes(target, maxb); } catch (e) { read_err = "agent:preview-workspace-file cannot read " + target + " in the Photon port (local mode)"; }
+        if (read_err != "") {
+            {error: read_err}
+        } else {
+            {name: slice(base, 0, 1024), size: get(rawb, "size") ?? 0, mimeType: mime, previewKind: kind, bytes: {__u8b64: get(rawb, "base64") ?? ""}}
+        }
+    }
+// @@ agent:preview-shared-file
+} else if (channel == "agent:preview-shared-file") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let root = PATHS.homeDir;
+    let want_raw = if (type(p) == "RECORD") { get(p, "path") ?? "" } else { "" };
+    let want = if (is_string(want_raw)) { want_raw } else { "" };
+    let target = if (starts_with(want, "/")) { want } else { root + "/" + want };
+    let bad = false;
+    for (sg in split(target, "/")) { if (sg == "..") { bad = true; } }
+    let inside = target == root || starts_with(target, root + "/");
+    if (bad || !inside || len(want) == 0) {
+        {error: "agent:preview-shared-file path outside shared folder: " + target}
+    } else {
+        let last = -1;
+        let idx = 0;
+        for (ch in target) { if (ch == "/") { last = idx; } idx = idx + 1; }
+        let base = if (last >= 0) { slice(target, last + 1, len(target)) } else { target };
+        let dot = -1;
+        let di = 0;
+        for (ch in base) { if (ch == "." && di > 0) { dot = di; } di = di + 1; }
+        let ext = if (dot >= 0) { lower(slice(base, dot + 1, len(base))) } else { "" };
+        let kind = if (ext == "md" || ext == "markdown") { "markdown" } else if (ext in ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg"]) { "image" } else if (ext == "pdf") { "pdf" } else if (ext in ["mp3", "wav", "m4a", "ogg", "oga", "opus", "flac"]) { "audio" } else if (ext in ["mp4", "webm", "mov"]) { "video" } else if (ext == "xlsx" || ext == "xls") { "spreadsheet" } else if (ext in ["docx", "odt", "rtf", "doc"]) { "document" } else if (ext in ["txt", "log", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "csv", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rb", "rs", "go", "java", "c", "h", "cpp", "cc", "hpp", "cs", "php", "sh", "bash", "zsh", "ps1", "sql", "html", "htm", "css", "vue", "svelte", "swift", "kt", "kts", "tex", "conf", "env", "lock", "properties", "gradle", "eml"]) { "text" } else { "none" };
+        let mime = if (ext == "svg") { "image/svg+xml" } else if (ext == "jpg" || ext == "jpeg") { "image/jpeg" } else if (ext == "gif") { "image/gif" } else if (ext == "webp") { "image/webp" } else if (ext == "avif") { "image/avif" } else if (kind == "markdown") { "text/markdown" } else if (kind == "text") { "text/plain" } else if (kind == "image") { "image/png" } else if (kind == "pdf") { "application/pdf" } else if (kind == "spreadsheet") { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } else if (kind == "document") { "application/vnd.openxmlformats-officedocument.wordprocessingml.document" } else if (kind == "audio") { "audio/mpeg" } else if (kind == "video") { "video/mp4" } else { "application/octet-stream" };
+        let maxb = if (type(p) == "RECORD" && type(get(p, "maxBytes")) == "INTEGER") { get(p, "maxBytes") } else { 5000000 };
+        let rawb = {};
+        let read_err = "";
+        try { rawb = photon.fs.read_bytes(target, maxb); } catch (e) { read_err = "agent:preview-shared-file cannot read " + target + " in the Photon port (local mode)"; }
+        if (read_err != "") {
+            {error: read_err}
+        } else {
+            {name: slice(base, 0, 1024), size: get(rawb, "size") ?? 0, mimeType: mime, previewKind: kind, bytes: {__u8b64: get(rawb, "base64") ?? ""}}
+        }
+    }
+} else if (channel == "agent:session-settings:read") {
+    let sr_raw = args[0] ?? null;
+    let sr_p0 = arg_payload(sr_raw);
+    let sr_prec = if (type(sr_p0) == "RECORD") { sr_p0 } else { {} };
+    let sr_aid = "local";
+    if (type(sr_p0) == "STRING") {
+        sr_aid = sanitize_id(sr_p0);
+    } else if (type(get(sr_prec, "agentId")) == "STRING") {
+        sr_aid = sanitize_id(get(sr_prec, "agentId"));
+    }
+    if (sr_aid == "") { sr_aid = "local"; }
+    if (len(sr_aid) > 128) { sr_aid = slice(sr_aid, 0, 128); }
+    let sr_stored = read_own("session-settings-" + sr_aid);
+    if (type(sr_stored) != "RECORD") { sr_stored = {}; }
+    let sr_ag = {};
+    let sr_found = false;
+    try {
+        let sr_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(sr_aid) + " LIMIT 1");
+        if (type(sr_rows) == "ARRAY" && len(sr_rows) > 0) {
+            sr_found = true;
+            sr_ag = json_parse(get(sr_rows[0], "agent_json") ?? "{}");
+        }
+    } catch (e) { sr_ag = {}; sr_found = false; }
+    if (type(sr_ag) != "RECORD") { sr_ag = {}; }
+    let sr_prov = get(sr_ag, "provider");
+    if (!(type(sr_prov) == "STRING" && len(sr_prov) > 0)) { sr_prov = "opencode"; }
+    let sr_model_part = sr_aid;
+    let sr_model_raw = get(sr_ag, "model");
+    if (type(sr_model_raw) == "STRING" && len(sr_model_raw) > 0) {
+        let sr_last = "";
+        for (sr_seg in split(sr_model_raw, "/")) { sr_last = sr_seg; }
+        if (type(sr_last) == "STRING" && len(sr_last) > 0) { sr_model_part = sr_last; }
+    }
+    let sr_identity = slice(sr_prov + "/" + sr_model_part, 0, 160);
+    if (!sr_found) { sr_identity = "opencode/local"; }
+    let sr_stored_identity = get(sr_stored, "providerIdentity");
+    if (type(sr_stored_identity) == "STRING" && len(sr_stored_identity) > 0 && len(sr_stored_identity) <= 160) {
+        sr_identity = sr_stored_identity;
+    }
+    if (sr_identity == "") { sr_identity = "opencode/local"; }
+    let sr_pending = get(sr_stored, "pending") == true;
+    let sr_options = [];
+    let sr_options_raw = get(sr_stored, "options");
+    if (type(sr_options_raw) == "ARRAY") {
+        for (sr_op in sr_options_raw) {
+            if (len(sr_options) < 64 && type(sr_op) == "RECORD") {
+                let sr_op_id = get(sr_op, "id");
+                let sr_op_name = get(sr_op, "name");
+                let sr_op_type = get(sr_op, "type");
+                if (type(sr_op_id) == "STRING" && len(sr_op_id) > 0 && len(sr_op_id) <= 256 && type(sr_op_name) == "STRING" && len(sr_op_name) <= 4096) {
+                    let sr_op_entry = {id: sr_op_id, name: sr_op_name, type: "boolean", currentValue: false};
+                    let sr_op_ok = false;
+                    if (sr_op_type == "boolean") {
+                        let sr_cv = get(sr_op, "currentValue");
+                        if (type(sr_cv) == "BOOLEAN") {
+                            sr_op_entry = {id: sr_op_id, name: sr_op_name, type: "boolean", currentValue: sr_cv};
+                            sr_op_ok = true;
+                        }
+                    } else if (sr_op_type == "select") {
+                        let sr_cv2 = get(sr_op, "currentValue");
+                        if (type(sr_cv2) == "STRING") {
+                            let sr_choices = [];
+                            let sr_choices_raw = get(sr_op, "options");
+                            if (type(sr_choices_raw) == "ARRAY") {
+                                for (sr_ch in sr_choices_raw) {
+                                    if (len(sr_choices) < 4096 && type(sr_ch) == "RECORD") {
+                                        let sr_ch_value = get(sr_ch, "value");
+                                        let sr_ch_name = get(sr_ch, "name");
+                                        if (type(sr_ch_value) == "STRING" && len(sr_ch_value) <= 4096 && type(sr_ch_name) == "STRING" && len(sr_ch_name) <= 4096) {
+                                            let sr_choice = {value: sr_ch_value, name: sr_ch_name};
+                                            let sr_ch_desc = get(sr_ch, "description");
+                                            if (type(sr_ch_desc) == "STRING" && len(sr_ch_desc) <= 16384) { sr_choice.description = sr_ch_desc; }
+                                            let sr_ch_group = get(sr_ch, "group");
+                                            if (type(sr_ch_group) == "STRING" && len(sr_ch_group) <= 4096) { sr_choice.group = sr_ch_group; }
+                                            sr_choices = push(sr_choices, sr_choice);
+                                        }
+                                    }
+                                }
+                            }
+                            sr_op_entry = {id: sr_op_id, name: sr_op_name, type: "select", currentValue: slice(sr_cv2, 0, 4096), options: sr_choices};
+                            sr_op_ok = true;
+                        }
+                    }
+                    if (sr_op_ok) {
+                        let sr_op_desc = get(sr_op, "description");
+                        if (type(sr_op_desc) == "STRING" && len(sr_op_desc) <= 16384) { sr_op_entry.description = sr_op_desc; }
+                        let sr_op_cat = get(sr_op, "category");
+                        if (type(sr_op_cat) == "STRING" && len(sr_op_cat) <= 256) { sr_op_entry.category = sr_op_cat; }
+                        sr_options = push(sr_options, sr_op_entry);
+                    }
+                }
+            }
+        }
+    }
+    let sr_overrides = {};
+    let sr_overrides_raw = get(sr_stored, "overrides");
+    if (type(sr_overrides_raw) == "RECORD") {
+        for (sr_ov_key in sr_overrides_raw) {
+            if (len(sr_overrides) < 64) {
+                let sr_ov = get(sr_overrides_raw, sr_ov_key);
+                if (len(sr_ov_key) > 0 && len(sr_ov_key) <= 256) {
+                    if (type(sr_ov) == "BOOLEAN") {
+                        sr_overrides[sr_ov_key] = sr_ov;
+                    } else if (type(sr_ov) == "STRING") {
+                        sr_overrides[sr_ov_key] = slice(sr_ov, 0, 4096);
+                    }
+                }
+            }
+        }
+    }
+    let sr_result = {agentId: sr_aid, providerIdentity: sr_identity, pending: sr_pending, options: sr_options, overrides: sr_overrides};
+    sr_result
+} else if (channel == "agent:session-settings:set") {
+    let ss_raw = args[0] ?? null;
+    let ss_p0 = arg_payload(ss_raw);
+    let ss_prec = if (type(ss_p0) == "RECORD") { ss_p0 } else { {} };
+    let ss_aid = "local";
+    if (type(ss_p0) == "STRING") {
+        ss_aid = sanitize_id(ss_p0);
+    } else if (type(get(ss_prec, "agentId")) == "STRING") {
+        ss_aid = sanitize_id(get(ss_prec, "agentId"));
+    }
+    if (ss_aid == "") { ss_aid = "local"; }
+    if (len(ss_aid) > 128) { ss_aid = slice(ss_aid, 0, 128); }
+    let ss_stored = read_own("session-settings-" + ss_aid);
+    if (type(ss_stored) != "RECORD") { ss_stored = {}; }
+    let ss_ag = {};
+    let ss_found = false;
+    try {
+        let ss_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(ss_aid) + " LIMIT 1");
+        if (type(ss_rows) == "ARRAY" && len(ss_rows) > 0) {
+            ss_found = true;
+            ss_ag = json_parse(get(ss_rows[0], "agent_json") ?? "{}");
+        }
+    } catch (e) { ss_ag = {}; ss_found = false; }
+    if (type(ss_ag) != "RECORD") { ss_ag = {}; }
+    let ss_prov = get(ss_ag, "provider");
+    if (!(type(ss_prov) == "STRING" && len(ss_prov) > 0)) { ss_prov = "opencode"; }
+    let ss_model_part = ss_aid;
+    let ss_model_raw = get(ss_ag, "model");
+    if (type(ss_model_raw) == "STRING" && len(ss_model_raw) > 0) {
+        let ss_last = "";
+        for (ss_seg in split(ss_model_raw, "/")) { ss_last = ss_seg; }
+        if (type(ss_last) == "STRING" && len(ss_last) > 0) { ss_model_part = ss_last; }
+    }
+    let ss_identity = slice(ss_prov + "/" + ss_model_part, 0, 160);
+    if (!ss_found) { ss_identity = "opencode/local"; }
+    let ss_stored_identity = get(ss_stored, "providerIdentity");
+    if (type(ss_stored_identity) == "STRING" && len(ss_stored_identity) > 0 && len(ss_stored_identity) <= 160) {
+        ss_identity = ss_stored_identity;
+    }
+    if (ss_identity == "") { ss_identity = "opencode/local"; }
+    let ss_pending = get(ss_stored, "pending") == true;
+    let ss_options = [];
+    let ss_options_raw = get(ss_stored, "options");
+    if (type(ss_options_raw) == "ARRAY") {
+        for (ss_op in ss_options_raw) {
+            if (len(ss_options) < 64 && type(ss_op) == "RECORD") {
+                let ss_op_id = get(ss_op, "id");
+                let ss_op_name = get(ss_op, "name");
+                let ss_op_type = get(ss_op, "type");
+                if (type(ss_op_id) == "STRING" && len(ss_op_id) > 0 && len(ss_op_id) <= 256 && type(ss_op_name) == "STRING" && len(ss_op_name) <= 4096) {
+                    let ss_op_entry = {id: ss_op_id, name: ss_op_name, type: "boolean", currentValue: false};
+                    let ss_op_ok = false;
+                    if (ss_op_type == "boolean") {
+                        let ss_cv = get(ss_op, "currentValue");
+                        if (type(ss_cv) == "BOOLEAN") {
+                            ss_op_entry = {id: ss_op_id, name: ss_op_name, type: "boolean", currentValue: ss_cv};
+                            ss_op_ok = true;
+                        }
+                    } else if (ss_op_type == "select") {
+                        let ss_cv2 = get(ss_op, "currentValue");
+                        if (type(ss_cv2) == "STRING") {
+                            let ss_choices = [];
+                            let ss_choices_raw = get(ss_op, "options");
+                            if (type(ss_choices_raw) == "ARRAY") {
+                                for (ss_ch in ss_choices_raw) {
+                                    if (len(ss_choices) < 4096 && type(ss_ch) == "RECORD") {
+                                        let ss_ch_value = get(ss_ch, "value");
+                                        let ss_ch_name = get(ss_ch, "name");
+                                        if (type(ss_ch_value) == "STRING" && len(ss_ch_value) <= 4096 && type(ss_ch_name) == "STRING" && len(ss_ch_name) <= 4096) {
+                                            let ss_choice = {value: ss_ch_value, name: ss_ch_name};
+                                            let ss_ch_desc = get(ss_ch, "description");
+                                            if (type(ss_ch_desc) == "STRING" && len(ss_ch_desc) <= 16384) { ss_choice.description = ss_ch_desc; }
+                                            let ss_ch_group = get(ss_ch, "group");
+                                            if (type(ss_ch_group) == "STRING" && len(ss_ch_group) <= 4096) { ss_choice.group = ss_ch_group; }
+                                            ss_choices = push(ss_choices, ss_choice);
+                                        }
+                                    }
+                                }
+                            }
+                            ss_op_entry = {id: ss_op_id, name: ss_op_name, type: "select", currentValue: slice(ss_cv2, 0, 4096), options: ss_choices};
+                            ss_op_ok = true;
+                        }
+                    }
+                    if (ss_op_ok) {
+                        let ss_op_desc = get(ss_op, "description");
+                        if (type(ss_op_desc) == "STRING" && len(ss_op_desc) <= 16384) { ss_op_entry.description = ss_op_desc; }
+                        let ss_op_cat = get(ss_op, "category");
+                        if (type(ss_op_cat) == "STRING" && len(ss_op_cat) <= 256) { ss_op_entry.category = ss_op_cat; }
+                        ss_options = push(ss_options, ss_op_entry);
+                    }
+                }
+            }
+        }
+    }
+    let ss_overrides = {};
+    let ss_overrides_raw = get(ss_stored, "overrides");
+    if (type(ss_overrides_raw) == "RECORD") {
+        for (ss_ov_key in ss_overrides_raw) {
+            if (len(ss_overrides) < 64) {
+                let ss_ov = get(ss_overrides_raw, ss_ov_key);
+                if (len(ss_ov_key) > 0 && len(ss_ov_key) <= 256) {
+                    if (type(ss_ov) == "BOOLEAN") {
+                        ss_overrides[ss_ov_key] = ss_ov;
+                    } else if (type(ss_ov) == "STRING") {
+                        ss_overrides[ss_ov_key] = slice(ss_ov, 0, 4096);
+                    }
+                }
+            }
+        }
+    }
+    let ss_sid = get(ss_prec, "settingId");
+    if (!(type(ss_sid) == "STRING")) { ss_sid = get(ss_prec, "id"); }
+    if (!(type(ss_sid) == "STRING")) { ss_sid = get(ss_prec, "key"); }
+    if (type(ss_sid) == "STRING" && len(ss_sid) > 0 && len(ss_sid) <= 256 && has(ss_prec, "value")) {
+        let ss_val = get(ss_prec, "value");
+        if (ss_val == null) {
+            let ss_ov_new = {};
+            for (ss_k in ss_overrides) {
+                if (ss_k != ss_sid) { ss_ov_new[ss_k] = get(ss_overrides, ss_k); }
+            }
+            ss_overrides = ss_ov_new;
+        } else if (type(ss_val) == "BOOLEAN") {
+            if ((ss_sid in ss_overrides) || len(ss_overrides) < 64) { ss_overrides[ss_sid] = ss_val; }
+        } else if (type(ss_val) == "STRING") {
+            if ((ss_sid in ss_overrides) || len(ss_overrides) < 64) { ss_overrides[ss_sid] = slice(ss_val, 0, 4096); }
+        }
+    }
+    let ss_bulk = get(ss_prec, "overrides");
+    if (type(ss_bulk) == "RECORD") {
+        for (ss_bk in ss_bulk) {
+            if (len(ss_bk) > 0 && len(ss_bk) <= 256) {
+                let ss_bv = get(ss_bulk, ss_bk);
+                if (type(ss_bv) == "BOOLEAN") {
+                    if ((ss_bk in ss_overrides) || len(ss_overrides) < 64) { ss_overrides[ss_bk] = ss_bv; }
+                } else if (type(ss_bv) == "STRING") {
+                    if ((ss_bk in ss_overrides) || len(ss_overrides) < 64) { ss_overrides[ss_bk] = slice(ss_bv, 0, 4096); }
+                }
+            }
+        }
+    }
+    if (has(ss_prec, "pending")) { ss_pending = get(ss_prec, "pending") == true; }
+    let ss_new_identity = get(ss_prec, "providerIdentity");
+    if (type(ss_new_identity) == "STRING" && len(ss_new_identity) > 0) { ss_identity = slice(ss_new_identity, 0, 160); }
+    if (has(ss_prec, "options")) {
+        let ss_popt = [];
+        let ss_popt_raw = get(ss_prec, "options");
+        if (type(ss_popt_raw) == "ARRAY") {
+            for (ss_pop in ss_popt_raw) {
+                if (len(ss_popt) < 64 && type(ss_pop) == "RECORD") {
+                    let ss_pop_id = get(ss_pop, "id");
+                    let ss_pop_name = get(ss_pop, "name");
+                    let ss_pop_type = get(ss_pop, "type");
+                    if (type(ss_pop_id) == "STRING" && len(ss_pop_id) > 0 && len(ss_pop_id) <= 256 && type(ss_pop_name) == "STRING" && len(ss_pop_name) <= 4096) {
+                        let ss_pop_entry = {id: ss_pop_id, name: ss_pop_name, type: "boolean", currentValue: false};
+                        let ss_pop_ok = false;
+                        if (ss_pop_type == "boolean") {
+                            let ss_pcv = get(ss_pop, "currentValue");
+                            if (type(ss_pcv) == "BOOLEAN") {
+                                ss_pop_entry = {id: ss_pop_id, name: ss_pop_name, type: "boolean", currentValue: ss_pcv};
+                                ss_pop_ok = true;
+                            }
+                        } else if (ss_pop_type == "select") {
+                            let ss_pcv2 = get(ss_pop, "currentValue");
+                            if (type(ss_pcv2) == "STRING") {
+                                let ss_pchoices = [];
+                                let ss_pchoices_raw = get(ss_pop, "options");
+                                if (type(ss_pchoices_raw) == "ARRAY") {
+                                    for (ss_pch in ss_pchoices_raw) {
+                                        if (len(ss_pchoices) < 4096 && type(ss_pch) == "RECORD") {
+                                            let ss_pch_value = get(ss_pch, "value");
+                                            let ss_pch_name = get(ss_pch, "name");
+                                            if (type(ss_pch_value) == "STRING" && len(ss_pch_value) <= 4096 && type(ss_pch_name) == "STRING" && len(ss_pch_name) <= 4096) {
+                                                let ss_pchoice = {value: ss_pch_value, name: ss_pch_name};
+                                                let ss_pch_desc = get(ss_pch, "description");
+                                                if (type(ss_pch_desc) == "STRING" && len(ss_pch_desc) <= 16384) { ss_pchoice.description = ss_pch_desc; }
+                                                let ss_pch_group = get(ss_pch, "group");
+                                                if (type(ss_pch_group) == "STRING" && len(ss_pch_group) <= 4096) { ss_pchoice.group = ss_pch_group; }
+                                                ss_pchoices = push(ss_pchoices, ss_pchoice);
+                                            }
+                                        }
+                                    }
+                                }
+                                ss_pop_entry = {id: ss_pop_id, name: ss_pop_name, type: "select", currentValue: slice(ss_pcv2, 0, 4096), options: ss_pchoices};
+                                ss_pop_ok = true;
+                            }
+                        }
+                        if (ss_pop_ok) {
+                            let ss_pop_desc = get(ss_pop, "description");
+                            if (type(ss_pop_desc) == "STRING" && len(ss_pop_desc) <= 16384) { ss_pop_entry.description = ss_pop_desc; }
+                            let ss_pop_cat = get(ss_pop, "category");
+                            if (type(ss_pop_cat) == "STRING" && len(ss_pop_cat) <= 256) { ss_pop_entry.category = ss_pop_cat; }
+                            ss_popt = push(ss_popt, ss_pop_entry);
+                        }
+                    }
+                }
+            }
+        }
+        ss_options = ss_popt;
+    }
+    let ss_result = {agentId: ss_aid, providerIdentity: ss_identity, pending: ss_pending, options: ss_options, overrides: ss_overrides};
+    write_own("session-settings-" + ss_aid, ss_result);
+    ss_result
+} else if (channel == "agent:session-settings:reset") {
+    let sx_raw = args[0] ?? null;
+    let sx_p0 = arg_payload(sx_raw);
+    let sx_prec = if (type(sx_p0) == "RECORD") { sx_p0 } else { {} };
+    let sx_aid = "local";
+    if (type(sx_p0) == "STRING") {
+        sx_aid = sanitize_id(sx_p0);
+    } else if (type(get(sx_prec, "agentId")) == "STRING") {
+        sx_aid = sanitize_id(get(sx_prec, "agentId"));
+    }
+    if (sx_aid == "") { sx_aid = "local"; }
+    if (len(sx_aid) > 128) { sx_aid = slice(sx_aid, 0, 128); }
+    let sx_stored = read_own("session-settings-" + sx_aid);
+    if (type(sx_stored) != "RECORD") { sx_stored = {}; }
+    let sx_ag = {};
+    let sx_found = false;
+    try {
+        let sx_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(sx_aid) + " LIMIT 1");
+        if (type(sx_rows) == "ARRAY" && len(sx_rows) > 0) {
+            sx_found = true;
+            sx_ag = json_parse(get(sx_rows[0], "agent_json") ?? "{}");
+        }
+    } catch (e) { sx_ag = {}; sx_found = false; }
+    if (type(sx_ag) != "RECORD") { sx_ag = {}; }
+    let sx_prov = get(sx_ag, "provider");
+    if (!(type(sx_prov) == "STRING" && len(sx_prov) > 0)) { sx_prov = "opencode"; }
+    let sx_model_part = sx_aid;
+    let sx_model_raw = get(sx_ag, "model");
+    if (type(sx_model_raw) == "STRING" && len(sx_model_raw) > 0) {
+        let sx_last = "";
+        for (sx_seg in split(sx_model_raw, "/")) { sx_last = sx_seg; }
+        if (type(sx_last) == "STRING" && len(sx_last) > 0) { sx_model_part = sx_last; }
+    }
+    let sx_identity = slice(sx_prov + "/" + sx_model_part, 0, 160);
+    if (!sx_found) { sx_identity = "opencode/local"; }
+    let sx_stored_identity = get(sx_stored, "providerIdentity");
+    if (type(sx_stored_identity) == "STRING" && len(sx_stored_identity) > 0 && len(sx_stored_identity) <= 160) {
+        sx_identity = sx_stored_identity;
+    }
+    if (sx_identity == "") { sx_identity = "opencode/local"; }
+    let sx_pending = get(sx_stored, "pending") == true;
+    let sx_options = [];
+    let sx_options_raw = get(sx_stored, "options");
+    if (type(sx_options_raw) == "ARRAY") {
+        for (sx_op in sx_options_raw) {
+            if (len(sx_options) < 64 && type(sx_op) == "RECORD") {
+                let sx_op_id = get(sx_op, "id");
+                let sx_op_name = get(sx_op, "name");
+                let sx_op_type = get(sx_op, "type");
+                if (type(sx_op_id) == "STRING" && len(sx_op_id) > 0 && len(sx_op_id) <= 256 && type(sx_op_name) == "STRING" && len(sx_op_name) <= 4096) {
+                    let sx_op_entry = {id: sx_op_id, name: sx_op_name, type: "boolean", currentValue: false};
+                    let sx_op_ok = false;
+                    if (sx_op_type == "boolean") {
+                        let sx_cv = get(sx_op, "currentValue");
+                        if (type(sx_cv) == "BOOLEAN") {
+                            sx_op_entry = {id: sx_op_id, name: sx_op_name, type: "boolean", currentValue: sx_cv};
+                            sx_op_ok = true;
+                        }
+                    } else if (sx_op_type == "select") {
+                        let sx_cv2 = get(sx_op, "currentValue");
+                        if (type(sx_cv2) == "STRING") {
+                            let sx_choices = [];
+                            let sx_choices_raw = get(sx_op, "options");
+                            if (type(sx_choices_raw) == "ARRAY") {
+                                for (sx_ch in sx_choices_raw) {
+                                    if (len(sx_choices) < 4096 && type(sx_ch) == "RECORD") {
+                                        let sx_ch_value = get(sx_ch, "value");
+                                        let sx_ch_name = get(sx_ch, "name");
+                                        if (type(sx_ch_value) == "STRING" && len(sx_ch_value) <= 4096 && type(sx_ch_name) == "STRING" && len(sx_ch_name) <= 4096) {
+                                            let sx_choice = {value: sx_ch_value, name: sx_ch_name};
+                                            let sx_ch_desc = get(sx_ch, "description");
+                                            if (type(sx_ch_desc) == "STRING" && len(sx_ch_desc) <= 16384) { sx_choice.description = sx_ch_desc; }
+                                            let sx_ch_group = get(sx_ch, "group");
+                                            if (type(sx_ch_group) == "STRING" && len(sx_ch_group) <= 4096) { sx_choice.group = sx_ch_group; }
+                                            sx_choices = push(sx_choices, sx_choice);
+                                        }
+                                    }
+                                }
+                            }
+                            sx_op_entry = {id: sx_op_id, name: sx_op_name, type: "select", currentValue: slice(sx_cv2, 0, 4096), options: sx_choices};
+                            sx_op_ok = true;
+                        }
+                    }
+                    if (sx_op_ok) {
+                        let sx_op_desc = get(sx_op, "description");
+                        if (type(sx_op_desc) == "STRING" && len(sx_op_desc) <= 16384) { sx_op_entry.description = sx_op_desc; }
+                        let sx_op_cat = get(sx_op, "category");
+                        if (type(sx_op_cat) == "STRING" && len(sx_op_cat) <= 256) { sx_op_entry.category = sx_op_cat; }
+                        sx_options = push(sx_options, sx_op_entry);
+                    }
+                }
+            }
+        }
+    }
+    let sx_overrides = {};
+    let sx_overrides_raw = get(sx_stored, "overrides");
+    if (type(sx_overrides_raw) == "RECORD") {
+        for (sx_ov_key in sx_overrides_raw) {
+            if (len(sx_overrides) < 64) {
+                let sx_ov = get(sx_overrides_raw, sx_ov_key);
+                if (len(sx_ov_key) > 0 && len(sx_ov_key) <= 256) {
+                    if (type(sx_ov) == "BOOLEAN") {
+                        sx_overrides[sx_ov_key] = sx_ov;
+                    } else if (type(sx_ov) == "STRING") {
+                        sx_overrides[sx_ov_key] = slice(sx_ov, 0, 4096);
+                    }
+                }
+            }
+        }
+    }
+    let sx_sid = get(sx_prec, "settingId");
+    if (!(type(sx_sid) == "STRING")) { sx_sid = get(sx_prec, "id"); }
+    if (!(type(sx_sid) == "STRING")) { sx_sid = get(sx_prec, "key"); }
+    if (!(type(sx_sid) == "STRING")) { sx_sid = get(sx_prec, "settingKey"); }
+    if (type(sx_sid) == "STRING" && len(sx_sid) > 0 && len(sx_sid) <= 256) {
+        let sx_ov_new = {};
+        for (sx_k in sx_overrides) {
+            if (sx_k != sx_sid) { sx_ov_new[sx_k] = get(sx_overrides, sx_k); }
+        }
+        sx_overrides = sx_ov_new;
+    } else {
+        sx_overrides = {};
+    }
+    let sx_result = {agentId: sx_aid, providerIdentity: sx_identity, pending: sx_pending, options: sx_options, overrides: sx_overrides};
+    write_own("session-settings-" + sx_aid, sx_result);
+    sx_result
+// ===== C: agent:sidebar-pins:* / agent:hidden:* / agent:notification-levels:* =====
+// Guards: isSidebarPinsSnapshot L4269-4271, isSidebarPinList L4263-4265, isSidebarPin L4257-4259 (kinds agent|channel L4253), isUpdatedAt L4266-4268 (null or string<=64 date-parseable; Alloy approx: contains "-").
+// isHiddenAgentsSnapshot L2399-2401 (agents<=500 INPUT_LIMITS.hostAgents), isHiddenAgent L2396-2398, isHiddenAt L2393-2395.
+// isAgentNotificationLevelsSnapshot L3616-3618 (agents<=1000), isAgentNotificationLevelEntry L3613-3615, isServerNotificationLevel L3610-3612 (all|needs-me|nothing L3580-3584).
+// Renderer payloads: pins set/seed {items} (index sidebar-context); hidden set {agentId,hidden:bool} (index setAgentHiddenByUser); levels set {agentId,level|null} (index setAgentMuted, SettingsModal setAgentLevel). Task-assumed snapshot/array payload forms also accepted defensively.
+// REPLACE: the agent:sidebar-pins:get branch below replaces the existing {items:[],updatedAt:null} stub in main.as - do not keep both.
+} else if (channel == "agent:sidebar-pins:get") {
+    let pg_stored = read_own("sidebar-pins");
+    if (type(pg_stored) != "RECORD") { pg_stored = {}; }
+    let pg_items = [];
+    let pg_seen = {};
+    let pg_raw = get(pg_stored, "items");
+    if (type(pg_raw) == "ARRAY") {
+        for (pg_it in pg_raw) {
+            if (len(pg_items) < 1000 && type(pg_it) == "RECORD") {
+                let pg_kind = get(pg_it, "kind");
+                let pg_id_raw = get(pg_it, "id");
+                if ((pg_kind == "agent" || pg_kind == "channel") && type(pg_id_raw) == "STRING") {
+                    let pg_sid = sanitize_id(pg_id_raw);
+                    let pg_key = pg_kind + ":" + pg_sid;
+                    if (pg_sid != "" && !(pg_key in pg_seen)) {
+                        pg_seen[pg_key] = true;
+                        pg_items = push(pg_items, {kind: pg_kind, id: pg_sid});
+                    }
+                }
+            }
+        }
+    }
+    let pg_upd_raw = get(pg_stored, "updatedAt");
+    let pg_upd = null;
+    if (type(pg_upd_raw) == "STRING" && len(pg_upd_raw) > 0 && len(pg_upd_raw) <= 64 && contains(pg_upd_raw, "-")) { pg_upd = pg_upd_raw; }
+    let pg_result = {items: pg_items, updatedAt: pg_upd};
+    pg_result
+} else if (channel == "agent:sidebar-pins:set") {
+    let ps_raw = args[0] ?? null;
+    let ps_p0 = arg_payload(ps_raw);
+    let ps_prec = if (type(ps_p0) == "RECORD") { ps_p0 } else { {} };
+    let ps_items_raw = get(ps_prec, "items");
+    if (type(ps_p0) == "ARRAY") { ps_items_raw = ps_p0; }
+    let ps_stored = read_own("sidebar-pins");
+    if (type(ps_stored) != "RECORD") { ps_stored = {}; }
+    let ps_items = [];
+    let ps_seen = {};
+    if (type(ps_items_raw) == "ARRAY") {
+        for (ps_it in ps_items_raw) {
+            if (len(ps_items) < 1000 && type(ps_it) == "RECORD") {
+                let ps_kind = get(ps_it, "kind");
+                let ps_id_raw = get(ps_it, "id");
+                if ((ps_kind == "agent" || ps_kind == "channel") && type(ps_id_raw) == "STRING") {
+                    let ps_sid = sanitize_id(ps_id_raw);
+                    let ps_key = ps_kind + ":" + ps_sid;
+                    if (ps_sid != "" && !(ps_key in ps_seen)) {
+                        ps_seen[ps_key] = true;
+                        ps_items = push(ps_items, {kind: ps_kind, id: ps_sid});
+                    }
+                }
+            }
+        }
+    }
+    let ps_upd_raw = get(ps_prec, "updatedAt");
+    let ps_upd = null;
+    let ps_stored_upd = get(ps_stored, "updatedAt");
+    if (type(ps_upd_raw) == "STRING" && len(ps_upd_raw) > 0 && len(ps_upd_raw) <= 64 && contains(ps_upd_raw, "-")) {
+        ps_upd = ps_upd_raw;
+    } else if (type(ps_stored_upd) == "STRING" && len(ps_stored_upd) > 0 && len(ps_stored_upd) <= 64 && contains(ps_stored_upd, "-")) {
+        ps_upd = ps_stored_upd;
+    }
+    let ps_result = {items: ps_items, updatedAt: ps_upd};
+    write_own("sidebar-pins", ps_result);
+    ps_result
+} else if (channel == "agent:sidebar-pins:seed") {
+    let pd_raw = args[0] ?? null;
+    let pd_p0 = arg_payload(pd_raw);
+    let pd_prec = if (type(pd_p0) == "RECORD") { pd_p0 } else { {} };
+    let pd_items_raw = get(pd_prec, "items");
+    if (type(pd_p0) == "ARRAY") { pd_items_raw = pd_p0; }
+    let pd_stored = read_own("sidebar-pins");
+    if (type(pd_stored) != "RECORD") { pd_stored = {}; }
+    let pd_items = [];
+    let pd_seen = {};
+    if (type(pd_items_raw) == "ARRAY") {
+        for (pd_it in pd_items_raw) {
+            if (len(pd_items) < 1000 && type(pd_it) == "RECORD") {
+                let pd_kind = get(pd_it, "kind");
+                let pd_id_raw = get(pd_it, "id");
+                if ((pd_kind == "agent" || pd_kind == "channel") && type(pd_id_raw) == "STRING") {
+                    let pd_sid = sanitize_id(pd_id_raw);
+                    let pd_key = pd_kind + ":" + pd_sid;
+                    if (pd_sid != "" && !(pd_key in pd_seen)) {
+                        pd_seen[pd_key] = true;
+                        pd_items = push(pd_items, {kind: pd_kind, id: pd_sid});
+                    }
+                }
+            }
+        }
+    }
+    let pd_upd_raw = get(pd_prec, "updatedAt");
+    let pd_upd = null;
+    let pd_stored_upd = get(pd_stored, "updatedAt");
+    if (type(pd_upd_raw) == "STRING" && len(pd_upd_raw) > 0 && len(pd_upd_raw) <= 64 && contains(pd_upd_raw, "-")) {
+        pd_upd = pd_upd_raw;
+    } else if (type(pd_stored_upd) == "STRING" && len(pd_stored_upd) > 0 && len(pd_stored_upd) <= 64 && contains(pd_stored_upd, "-")) {
+        pd_upd = pd_stored_upd;
+    }
+    let pd_result = {items: pd_items, updatedAt: pd_upd};
+    write_own("sidebar-pins", pd_result);
+    pd_result
+// REPLACE: the agent:hidden:list branch below replaces the existing {agents:[]} stub in main.as - do not keep both.
+} else if (channel == "agent:hidden:list") {
+    let hl_stored = read_own("hidden-agents");
+    if (type(hl_stored) != "RECORD") { hl_stored = {}; }
+    let hl_agents = [];
+    let hl_seen = {};
+    let hl_raw = get(hl_stored, "agents");
+    if (type(hl_raw) == "ARRAY") {
+        for (hl_en in hl_raw) {
+            if (len(hl_agents) < 500 && type(hl_en) == "RECORD") {
+                let hl_aid_raw = get(hl_en, "agentId");
+                if (type(hl_aid_raw) == "STRING") {
+                    let hl_said = sanitize_id(hl_aid_raw);
+                    if (hl_said != "" && !(hl_said in hl_seen)) {
+                        hl_seen[hl_said] = true;
+                        let hl_at_raw = get(hl_en, "hiddenAt");
+                        let hl_at = "2026-12-14T00:00:00.000Z";
+                        if (type(hl_at_raw) == "STRING" && len(hl_at_raw) > 0 && len(hl_at_raw) <= 64 && contains(hl_at_raw, "-")) { hl_at = hl_at_raw; }
+                        hl_agents = push(hl_agents, {agentId: hl_said, hiddenAt: hl_at});
+                    }
+                }
+            }
+        }
+    }
+    let hl_result = {agents: hl_agents};
+    hl_result
+} else if (channel == "agent:hidden:set") {
+    let hs_raw = args[0] ?? null;
+    let hs_p0 = arg_payload(hs_raw);
+    let hs_prec = if (type(hs_p0) == "RECORD") { hs_p0 } else { {} };
+    let hs_stored = read_own("hidden-agents");
+    if (type(hs_stored) != "RECORD") { hs_stored = {}; }
+    let hs_agents = [];
+    let hs_seen = {};
+    let hs_raw_list = get(hs_stored, "agents");
+    if (type(hs_raw_list) == "ARRAY") {
+        for (hs_en in hs_raw_list) {
+            if (len(hs_agents) < 500 && type(hs_en) == "RECORD") {
+                let hs_aid_raw = get(hs_en, "agentId");
+                if (type(hs_aid_raw) == "STRING") {
+                    let hs_said = sanitize_id(hs_aid_raw);
+                    if (hs_said != "" && !(hs_said in hs_seen)) {
+                        hs_seen[hs_said] = true;
+                        let hs_at_raw = get(hs_en, "hiddenAt");
+                        let hs_at = "2026-12-14T00:00:00.000Z";
+                        if (type(hs_at_raw) == "STRING" && len(hs_at_raw) > 0 && len(hs_at_raw) <= 64 && contains(hs_at_raw, "-")) { hs_at = hs_at_raw; }
+                        hs_agents = push(hs_agents, {agentId: hs_said, hiddenAt: hs_at});
+                    }
+                }
+            }
+        }
+    }
+    if (has(hs_prec, "agents") && type(get(hs_prec, "agents")) == "ARRAY") {
+        let hs_new_agents = [];
+        let hs_new_seen = {};
+        for (hs_pen in get(hs_prec, "agents")) {
+            if (len(hs_new_agents) < 500 && type(hs_pen) == "RECORD") {
+                let hs_p_aid_raw = get(hs_pen, "agentId");
+                if (type(hs_p_aid_raw) == "STRING") {
+                    let hs_p_said = sanitize_id(hs_p_aid_raw);
+                    if (hs_p_said != "" && !(hs_p_said in hs_new_seen)) {
+                        hs_new_seen[hs_p_said] = true;
+                        let hs_p_at_raw = get(hs_pen, "hiddenAt");
+                        let hs_p_at = "2026-12-14T00:00:00.000Z";
+                        if (type(hs_p_at_raw) == "STRING" && len(hs_p_at_raw) > 0 && len(hs_p_at_raw) <= 64 && contains(hs_p_at_raw, "-")) { hs_p_at = hs_p_at_raw; }
+                        hs_new_agents = push(hs_new_agents, {agentId: hs_p_said, hiddenAt: hs_p_at});
+                    }
+                }
+            }
+        }
+        hs_agents = hs_new_agents;
+    } else {
+        let hs_aid = "";
+        if (type(hs_p0) == "STRING") {
+            hs_aid = sanitize_id(hs_p0);
+        } else if (type(get(hs_prec, "agentId")) == "STRING") {
+            hs_aid = sanitize_id(get(hs_prec, "agentId"));
+        }
+        let hs_hidden_raw = get(hs_prec, "hidden");
+        if (hs_aid != "" && type(hs_hidden_raw) == "BOOLEAN") {
+            if (hs_hidden_raw == true) {
+                if (!(hs_aid in hs_seen) && len(hs_agents) < 500) {
+                    let hs_new_at_raw = get(hs_prec, "hiddenAt");
+                    let hs_new_at = "2026-12-14T00:00:00.000Z";
+                    if (type(hs_new_at_raw) == "STRING" && len(hs_new_at_raw) > 0 && len(hs_new_at_raw) <= 64 && contains(hs_new_at_raw, "-")) { hs_new_at = hs_new_at_raw; }
+                    hs_agents = push(hs_agents, {agentId: hs_aid, hiddenAt: hs_new_at});
+                }
+            } else {
+                let hs_filtered = [];
+                for (hs_cur in hs_agents) {
+                    if (get(hs_cur, "agentId") != hs_aid) { hs_filtered = push(hs_filtered, hs_cur); }
+                }
+                hs_agents = hs_filtered;
+            }
+        }
+    }
+    let hs_result = {agents: hs_agents};
+    write_own("hidden-agents", hs_result);
+    hs_result
+// REPLACE: the agent:notification-levels:list branch below replaces the existing {server:null,agents:[]} stub in main.as - do not keep both.
+} else if (channel == "agent:notification-levels:list") {
+    let ll_stored = read_own("notification-levels");
+    if (type(ll_stored) != "RECORD") { ll_stored = {}; }
+    let ll_server_raw = get(ll_stored, "server");
+    let ll_server = null;
+    if (ll_server_raw == "all" || ll_server_raw == "needs-me" || ll_server_raw == "nothing") { ll_server = ll_server_raw; }
+    let ll_agents = [];
+    let ll_seen = {};
+    let ll_raw = get(ll_stored, "agents");
+    if (type(ll_raw) == "ARRAY") {
+        for (ll_en in ll_raw) {
+            if (len(ll_agents) < 1000 && type(ll_en) == "RECORD") {
+                let ll_aid_raw = get(ll_en, "agentId");
+                let ll_level_raw = get(ll_en, "level");
+                if (type(ll_aid_raw) == "STRING" && (ll_level_raw == "all" || ll_level_raw == "needs-me" || ll_level_raw == "nothing")) {
+                    let ll_said = sanitize_id(ll_aid_raw);
+                    if (ll_said != "" && !(ll_said in ll_seen)) {
+                        ll_seen[ll_said] = true;
+                        ll_agents = push(ll_agents, {agentId: ll_said, level: ll_level_raw});
+                    }
+                }
+            }
+        }
+    }
+    let ll_result = {server: ll_server, agents: ll_agents};
+    ll_result
+} else if (channel == "agent:notification-levels:set") {
+    let ls_raw = args[0] ?? null;
+    let ls_p0 = arg_payload(ls_raw);
+    let ls_prec = if (type(ls_p0) == "RECORD") { ls_p0 } else { {} };
+    let ls_stored = read_own("notification-levels");
+    if (type(ls_stored) != "RECORD") { ls_stored = {}; }
+    let ls_server_raw0 = get(ls_stored, "server");
+    let ls_server = null;
+    if (ls_server_raw0 == "all" || ls_server_raw0 == "needs-me" || ls_server_raw0 == "nothing") { ls_server = ls_server_raw0; }
+    let ls_agents = [];
+    let ls_seen = {};
+    let ls_raw_list = get(ls_stored, "agents");
+    if (type(ls_raw_list) == "ARRAY") {
+        for (ls_en in ls_raw_list) {
+            if (len(ls_agents) < 1000 && type(ls_en) == "RECORD") {
+                let ls_aid_raw = get(ls_en, "agentId");
+                let ls_level_raw = get(ls_en, "level");
+                if (type(ls_aid_raw) == "STRING" && (ls_level_raw == "all" || ls_level_raw == "needs-me" || ls_level_raw == "nothing")) {
+                    let ls_said = sanitize_id(ls_aid_raw);
+                    if (ls_said != "" && !(ls_said in ls_seen)) {
+                        ls_seen[ls_said] = true;
+                        ls_agents = push(ls_agents, {agentId: ls_said, level: ls_level_raw});
+                    }
+                }
+            }
+        }
+    }
+    if (has(ls_prec, "agents") && type(get(ls_prec, "agents")) == "ARRAY") {
+        if (has(ls_prec, "server")) {
+            let ls_srv_raw = get(ls_prec, "server");
+            if (ls_srv_raw == null) {
+                ls_server = null;
+            } else if (ls_srv_raw == "all" || ls_srv_raw == "needs-me" || ls_srv_raw == "nothing") {
+                ls_server = ls_srv_raw;
+            } else {
+                ls_server = null;
+            }
+        }
+        let ls_new_agents = [];
+        let ls_new_seen = {};
+        for (ls_pen in get(ls_prec, "agents")) {
+            if (len(ls_new_agents) < 1000 && type(ls_pen) == "RECORD") {
+                let ls_p_aid_raw = get(ls_pen, "agentId");
+                let ls_p_level_raw = get(ls_pen, "level");
+                if (type(ls_p_aid_raw) == "STRING" && (ls_p_level_raw == "all" || ls_p_level_raw == "needs-me" || ls_p_level_raw == "nothing")) {
+                    let ls_p_said = sanitize_id(ls_p_aid_raw);
+                    if (ls_p_said != "" && !(ls_p_said in ls_new_seen)) {
+                        ls_new_seen[ls_p_said] = true;
+                        ls_new_agents = push(ls_new_agents, {agentId: ls_p_said, level: ls_p_level_raw});
+                    }
+                }
+            }
+        }
+        ls_agents = ls_new_agents;
+    } else if (has(ls_prec, "server") && !has(ls_prec, "agentId")) {
+        let ls_srv_raw2 = get(ls_prec, "server");
+        if (ls_srv_raw2 == null) {
+            ls_server = null;
+        } else if (ls_srv_raw2 == "all" || ls_srv_raw2 == "needs-me" || ls_srv_raw2 == "nothing") {
+            ls_server = ls_srv_raw2;
+        }
+    } else {
+        let ls_aid = "";
+        if (type(ls_p0) == "STRING") {
+            ls_aid = sanitize_id(ls_p0);
+        } else if (type(get(ls_prec, "agentId")) == "STRING") {
+            ls_aid = sanitize_id(get(ls_prec, "agentId"));
+        }
+        let ls_level_raw3 = get(ls_prec, "level");
+        if (ls_aid != "" && has(ls_prec, "level")) {
+            if (ls_level_raw3 == null) {
+                let ls_filtered = [];
+                for (ls_cur in ls_agents) {
+                    if (get(ls_cur, "agentId") != ls_aid) { ls_filtered = push(ls_filtered, ls_cur); }
+                }
+                ls_agents = ls_filtered;
+            } else if (ls_level_raw3 == "all" || ls_level_raw3 == "needs-me" || ls_level_raw3 == "nothing") {
+                let ls_upserted = [];
+                for (ls_cur2 in ls_agents) {
+                    if (get(ls_cur2, "agentId") != ls_aid) { ls_upserted = push(ls_upserted, ls_cur2); }
+                }
+                if (len(ls_upserted) < 1000) { ls_upserted = push(ls_upserted, {agentId: ls_aid, level: ls_level_raw3}); }
+                ls_agents = ls_upserted;
+            }
+        }
+    }
+    let ls_result = {server: ls_server, agents: ls_agents};
+    write_own("notification-levels", ls_result);
+    ls_result
+// ===== C: agent:notification-rules:* =====
+// Guards: isNotificationRules L4214-4225, decodeNotificationDefaults L4200-4213, knownNotificationKinds L4150-4153 + NOTIFICATION_KINDS L4120-4130, decodeNotificationException L4180-4199, NOTIFICATION_SCOPES L4138-4142, NOTIFICATION_RULE_LEVELS L4131-4137, NOTIFICATION_AWAY_SECONDS L4143-4149, decodeDevices L4160-4169, decodeMute L4170-4176. Renderer payloads (SettingsModal io): set-defaults {defaults}, set-exception {exception}, remove {scope,id}; flat fallbacks accepted.
+} else if (channel == "agent:notification-rules:get") {
+    let rg_stored = read_own("notification-rules");
+    if (type(rg_stored) != "RECORD") { rg_stored = {}; }
+    let rg_saved = get(rg_stored, "saved") == true;
+    let rg_def_raw = get(rg_stored, "defaults");
+    let rg_def_rec = if (type(rg_def_raw) == "RECORD") { rg_def_raw } else { {} };
+    let rg_def_kinds = [];
+    let rg_def_kinds_raw = get(rg_def_rec, "kinds");
+    if (type(rg_def_kinds_raw) == "ARRAY" && len(rg_def_kinds_raw) <= 64) {
+        for (rg_kind in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+            if (rg_kind in rg_def_kinds_raw) { rg_def_kinds = push(rg_def_kinds, rg_kind); }
+        }
+    }
+    let rg_def_phone = get(rg_def_rec, "phoneOnlyWhenAway") == true;
+    let rg_def_away_raw = get(rg_def_rec, "awayAfterSeconds");
+    let rg_def_away = 30;
+    if (rg_def_away_raw == 30) { rg_def_away = 30; } else if (rg_def_away_raw == 60) { rg_def_away = 60; } else if (rg_def_away_raw == 120) { rg_def_away = 120; } else if (rg_def_away_raw == 300) { rg_def_away = 300; } else if (rg_def_away_raw == 600) { rg_def_away = 600; }
+    let rg_def_upd_raw = get(rg_def_rec, "updatedAt");
+    let rg_def_upd = 0;
+    if (type(rg_def_upd_raw) == "INTEGER" && rg_def_upd_raw >= 0) { rg_def_upd = rg_def_upd_raw; }
+    let rg_defaults = {kinds: rg_def_kinds, phoneOnlyWhenAway: rg_def_phone, awayAfterSeconds: rg_def_away, updatedAt: rg_def_upd};
+    let rg_exceptions = [];
+    let rg_exc_seen = {};
+    let rg_exc_raw = get(rg_stored, "exceptions");
+    if (type(rg_exc_raw) == "ARRAY") {
+        for (rg_entry in rg_exc_raw) {
+            if (type(rg_entry) == "RECORD") {
+                let rg_scope = get(rg_entry, "scope");
+                let rg_level = get(rg_entry, "level");
+                let rg_id_raw = get(rg_entry, "id");
+                let rg_ex_ok = (rg_scope == "server" || rg_scope == "agent" || rg_scope == "channel") && (rg_level == "default" || rg_level == "all" || rg_level == "needs-me" || rg_level == "nothing" || rg_level == "custom");
+                let rg_id_out = "";
+                if (rg_scope == "server") {
+                    if (rg_id_raw == "server") { rg_id_out = "server"; } else { rg_ex_ok = false; }
+                } else if (type(rg_id_raw) == "STRING") {
+                    let rg_sid = sanitize_id(rg_id_raw);
+                    if (rg_sid != "" && len(rg_sid) <= 128) { rg_id_out = rg_sid; } else { rg_ex_ok = false; }
+                } else {
+                    rg_ex_ok = false;
+                }
+                let rg_kinds = [];
+                let rg_kinds_raw = get(rg_entry, "kinds");
+                if (type(rg_kinds_raw) == "ARRAY" && len(rg_kinds_raw) <= 64) {
+                    for (rg_k in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+                        if (rg_k in rg_kinds_raw) { rg_kinds = push(rg_kinds, rg_k); }
+                    }
+                }
+                let rg_dev_raw = get(rg_entry, "devices");
+                let rg_dev_rec = if (type(rg_dev_raw) == "RECORD") { rg_dev_raw } else { {} };
+                let rg_comp = get(rg_dev_rec, "computer") == true;
+                let rg_phone = get(rg_dev_rec, "phone") == true;
+                let rg_mute_raw = get(rg_entry, "mute");
+                let rg_mute = null;
+                if (rg_mute_raw == null) {
+                    rg_mute = null;
+                } else if (type(rg_mute_raw) == "RECORD") {
+                    let rg_until = get(rg_mute_raw, "until");
+                    if (rg_until == null) {
+                        rg_mute = {until: null};
+                    } else if (type(rg_until) == "INTEGER" && rg_until > 0) {
+                        rg_mute = {until: rg_until};
+                    } else {
+                        rg_ex_ok = false;
+                    }
+                } else {
+                    rg_ex_ok = false;
+                }
+                if (rg_ex_ok) {
+                    let rg_key = rg_scope + ":" + rg_id_out;
+                    if (!(rg_key in rg_exc_seen) && len(rg_exceptions) < 1000) {
+                        rg_exc_seen[rg_key] = true;
+                        rg_exceptions = push(rg_exceptions, {scope: rg_scope, id: rg_id_out, level: rg_level, kinds: rg_kinds, devices: {computer: rg_comp, phone: rg_phone}, mute: rg_mute});
+                    }
+                }
+            }
+        }
+    }
+    let rg_result = {saved: rg_saved, defaults: rg_defaults, exceptions: rg_exceptions};
+    rg_result
+} else if (channel == "agent:notification-rules:set-defaults") {
+    let rd_raw = args[0] ?? null;
+    let rd_p0 = arg_payload(rd_raw);
+    let rd_prec = if (type(rd_p0) == "RECORD") { rd_p0 } else { {} };
+    let rd_stored = read_own("notification-rules");
+    if (type(rd_stored) != "RECORD") { rd_stored = {}; }
+    let rd_def_raw = get(rd_stored, "defaults");
+    let rd_def_rec = if (type(rd_def_raw) == "RECORD") { rd_def_raw } else { {} };
+    let rd_stored_away_raw = get(rd_def_rec, "awayAfterSeconds");
+    let rd_stored_away = 30;
+    if (rd_stored_away_raw == 30) { rd_stored_away = 30; } else if (rd_stored_away_raw == 60) { rd_stored_away = 60; } else if (rd_stored_away_raw == 120) { rd_stored_away = 120; } else if (rd_stored_away_raw == 300) { rd_stored_away = 300; } else if (rd_stored_away_raw == 600) { rd_stored_away = 600; }
+    let rd_saved0 = get(rd_stored, "saved") == true;
+    let rd_exceptions = [];
+    let rd_exc_seen = {};
+    let rd_exc_raw = get(rd_stored, "exceptions");
+    if (type(rd_exc_raw) == "ARRAY") {
+        for (rd_entry in rd_exc_raw) {
+            if (type(rd_entry) == "RECORD") {
+                let rd_scope = get(rd_entry, "scope");
+                let rd_level = get(rd_entry, "level");
+                let rd_id_raw = get(rd_entry, "id");
+                let rd_ex_ok = (rd_scope == "server" || rd_scope == "agent" || rd_scope == "channel") && (rd_level == "default" || rd_level == "all" || rd_level == "needs-me" || rd_level == "nothing" || rd_level == "custom");
+                let rd_id_out = "";
+                if (rd_scope == "server") {
+                    if (rd_id_raw == "server") { rd_id_out = "server"; } else { rd_ex_ok = false; }
+                } else if (type(rd_id_raw) == "STRING") {
+                    let rd_sid = sanitize_id(rd_id_raw);
+                    if (rd_sid != "" && len(rd_sid) <= 128) { rd_id_out = rd_sid; } else { rd_ex_ok = false; }
+                } else {
+                    rd_ex_ok = false;
+                }
+                let rd_kinds = [];
+                let rd_kinds_raw = get(rd_entry, "kinds");
+                if (type(rd_kinds_raw) == "ARRAY" && len(rd_kinds_raw) <= 64) {
+                    for (rd_k in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+                        if (rd_k in rd_kinds_raw) { rd_kinds = push(rd_kinds, rd_k); }
+                    }
+                }
+                let rd_dev_raw = get(rd_entry, "devices");
+                let rd_dev_rec = if (type(rd_dev_raw) == "RECORD") { rd_dev_raw } else { {} };
+                let rd_comp = get(rd_dev_rec, "computer") == true;
+                let rd_phone = get(rd_dev_rec, "phone") == true;
+                let rd_mute_raw = get(rd_entry, "mute");
+                let rd_mute = null;
+                if (rd_mute_raw == null) {
+                    rd_mute = null;
+                } else if (type(rd_mute_raw) == "RECORD") {
+                    let rd_until = get(rd_mute_raw, "until");
+                    if (rd_until == null) {
+                        rd_mute = {until: null};
+                    } else if (type(rd_until) == "INTEGER" && rd_until > 0) {
+                        rd_mute = {until: rd_until};
+                    } else {
+                        rd_ex_ok = false;
+                    }
+                } else {
+                    rd_ex_ok = false;
+                }
+                if (rd_ex_ok) {
+                    let rd_key = rd_scope + ":" + rd_id_out;
+                    if (!(rd_key in rd_exc_seen) && len(rd_exceptions) < 1000) {
+                        rd_exc_seen[rd_key] = true;
+                        rd_exceptions = push(rd_exceptions, {scope: rd_scope, id: rd_id_out, level: rd_level, kinds: rd_kinds, devices: {computer: rd_comp, phone: rd_phone}, mute: rd_mute});
+                    }
+                }
+            }
+        }
+    }
+    let rd_drec0 = get(rd_prec, "defaults");
+    let rd_drec = if (type(rd_drec0) == "RECORD") { rd_drec0 } else { rd_prec };
+    let rd_new_kinds = [];
+    let rd_new_kinds_raw = get(rd_drec, "kinds");
+    if (type(rd_new_kinds_raw) == "ARRAY" && len(rd_new_kinds_raw) <= 64) {
+        for (rd_nk in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+            if (rd_nk in rd_new_kinds_raw) { rd_new_kinds = push(rd_new_kinds, rd_nk); }
+        }
+    }
+    let rd_new_phone = get(rd_drec, "phoneOnlyWhenAway") == true;
+    let rd_new_away_raw = get(rd_drec, "awayAfterSeconds");
+    let rd_new_away = rd_stored_away;
+    if (rd_new_away_raw == 30) { rd_new_away = 30; } else if (rd_new_away_raw == 60) { rd_new_away = 60; } else if (rd_new_away_raw == 120) { rd_new_away = 120; } else if (rd_new_away_raw == 300) { rd_new_away = 300; } else if (rd_new_away_raw == 600) { rd_new_away = 600; }
+    let rd_new_upd_raw = get(rd_drec, "updatedAt");
+    let rd_new_upd = 0;
+    if (type(rd_new_upd_raw) == "INTEGER" && rd_new_upd_raw >= 0) { rd_new_upd = rd_new_upd_raw; }
+    let rd_new_defaults = {kinds: rd_new_kinds, phoneOnlyWhenAway: rd_new_phone, awayAfterSeconds: rd_new_away, updatedAt: rd_new_upd};
+    let rd_result = {saved: true, defaults: rd_new_defaults, exceptions: rd_exceptions};
+    write_own("notification-rules", rd_result);
+    rd_result
+} else if (channel == "agent:notification-rules:set-exception") {
+    let re_raw = args[0] ?? null;
+    let re_p0 = arg_payload(re_raw);
+    let re_prec = if (type(re_p0) == "RECORD") { re_p0 } else { {} };
+    let re_stored = read_own("notification-rules");
+    if (type(re_stored) != "RECORD") { re_stored = {}; }
+    let re_saved = get(re_stored, "saved") == true;
+    let re_def_raw = get(re_stored, "defaults");
+    let re_def_rec = if (type(re_def_raw) == "RECORD") { re_def_raw } else { {} };
+    let re_def_kinds = [];
+    let re_def_kinds_raw = get(re_def_rec, "kinds");
+    if (type(re_def_kinds_raw) == "ARRAY" && len(re_def_kinds_raw) <= 64) {
+        for (re_kind in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+            if (re_kind in re_def_kinds_raw) { re_def_kinds = push(re_def_kinds, re_kind); }
+        }
+    }
+    let re_def_phone = get(re_def_rec, "phoneOnlyWhenAway") == true;
+    let re_def_away_raw = get(re_def_rec, "awayAfterSeconds");
+    let re_def_away = 30;
+    if (re_def_away_raw == 30) { re_def_away = 30; } else if (re_def_away_raw == 60) { re_def_away = 60; } else if (re_def_away_raw == 120) { re_def_away = 120; } else if (re_def_away_raw == 300) { re_def_away = 300; } else if (re_def_away_raw == 600) { re_def_away = 600; }
+    let re_def_upd_raw = get(re_def_rec, "updatedAt");
+    let re_def_upd = 0;
+    if (type(re_def_upd_raw) == "INTEGER" && re_def_upd_raw >= 0) { re_def_upd = re_def_upd_raw; }
+    let re_defaults = {kinds: re_def_kinds, phoneOnlyWhenAway: re_def_phone, awayAfterSeconds: re_def_away, updatedAt: re_def_upd};
+    let re_exceptions = [];
+    let re_exc_seen = {};
+    let re_exc_raw = get(re_stored, "exceptions");
+    if (type(re_exc_raw) == "ARRAY") {
+        for (re_entry in re_exc_raw) {
+            if (type(re_entry) == "RECORD") {
+                let re_scope0 = get(re_entry, "scope");
+                let re_level0 = get(re_entry, "level");
+                let re_id_raw0 = get(re_entry, "id");
+                let re_ex_ok0 = (re_scope0 == "server" || re_scope0 == "agent" || re_scope0 == "channel") && (re_level0 == "default" || re_level0 == "all" || re_level0 == "needs-me" || re_level0 == "nothing" || re_level0 == "custom");
+                let re_id_out0 = "";
+                if (re_scope0 == "server") {
+                    if (re_id_raw0 == "server") { re_id_out0 = "server"; } else { re_ex_ok0 = false; }
+                } else if (type(re_id_raw0) == "STRING") {
+                    let re_sid0 = sanitize_id(re_id_raw0);
+                    if (re_sid0 != "" && len(re_sid0) <= 128) { re_id_out0 = re_sid0; } else { re_ex_ok0 = false; }
+                } else {
+                    re_ex_ok0 = false;
+                }
+                let re_kinds0 = [];
+                let re_kinds_raw0 = get(re_entry, "kinds");
+                if (type(re_kinds_raw0) == "ARRAY" && len(re_kinds_raw0) <= 64) {
+                    for (re_k0 in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+                        if (re_k0 in re_kinds_raw0) { re_kinds0 = push(re_kinds0, re_k0); }
+                    }
+                }
+                let re_dev_raw0 = get(re_entry, "devices");
+                let re_dev_rec0 = if (type(re_dev_raw0) == "RECORD") { re_dev_raw0 } else { {} };
+                let re_comp0 = get(re_dev_rec0, "computer") == true;
+                let re_phone0 = get(re_dev_rec0, "phone") == true;
+                let re_mute_raw0 = get(re_entry, "mute");
+                let re_mute0 = null;
+                if (re_mute_raw0 == null) {
+                    re_mute0 = null;
+                } else if (type(re_mute_raw0) == "RECORD") {
+                    let re_until0 = get(re_mute_raw0, "until");
+                    if (re_until0 == null) {
+                        re_mute0 = {until: null};
+                    } else if (type(re_until0) == "INTEGER" && re_until0 > 0) {
+                        re_mute0 = {until: re_until0};
+                    } else {
+                        re_ex_ok0 = false;
+                    }
+                } else {
+                    re_ex_ok0 = false;
+                }
+                if (re_ex_ok0) {
+                    let re_key0 = re_scope0 + ":" + re_id_out0;
+                    if (!(re_key0 in re_exc_seen) && len(re_exceptions) < 1000) {
+                        re_exc_seen[re_key0] = true;
+                        re_exceptions = push(re_exceptions, {scope: re_scope0, id: re_id_out0, level: re_level0, kinds: re_kinds0, devices: {computer: re_comp0, phone: re_phone0}, mute: re_mute0});
+                    }
+                }
+            }
+        }
+    }
+    let re_rules = {saved: re_saved, defaults: re_defaults, exceptions: re_exceptions};
+    let re_result = re_rules;
+    let re_exc0 = get(re_prec, "exception");
+    let re_exc = if (type(re_exc0) == "RECORD") { re_exc0 } else { re_prec };
+    if (type(re_exc) == "RECORD") {
+        let re_nscope = get(re_exc, "scope");
+        let re_nlevel = get(re_exc, "level");
+        let re_nid_raw = get(re_exc, "id");
+        let re_nok = (re_nscope == "server" || re_nscope == "agent" || re_nscope == "channel") && (re_nlevel == "default" || re_nlevel == "all" || re_nlevel == "needs-me" || re_nlevel == "nothing" || re_nlevel == "custom");
+        let re_nid_out = "";
+        if (re_nscope == "server") {
+            if (re_nid_raw == "server") { re_nid_out = "server"; } else { re_nok = false; }
+        } else if (type(re_nid_raw) == "STRING") {
+            let re_nsid = sanitize_id(re_nid_raw);
+            if (re_nsid != "" && len(re_nsid) <= 128) { re_nid_out = re_nsid; } else { re_nok = false; }
+        } else {
+            re_nok = false;
+        }
+        let re_nkinds = [];
+        let re_nkinds_raw = get(re_exc, "kinds");
+        if (type(re_nkinds_raw) == "ARRAY" && len(re_nkinds_raw) <= 64) {
+            for (re_nk in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+                if (re_nk in re_nkinds_raw) { re_nkinds = push(re_nkinds, re_nk); }
+            }
+        }
+        let re_ndev_raw = get(re_exc, "devices");
+        let re_ndev_rec = if (type(re_ndev_raw) == "RECORD") { re_ndev_raw } else { {} };
+        let re_ncomp = get(re_ndev_rec, "computer") == true;
+        let re_nphone = get(re_ndev_rec, "phone") == true;
+        let re_nmute_raw = get(re_exc, "mute");
+        let re_nmute = null;
+        if (re_nmute_raw == null) {
+            re_nmute = null;
+        } else if (type(re_nmute_raw) == "RECORD") {
+            let re_nuntil = get(re_nmute_raw, "until");
+            if (re_nuntil == null) {
+                re_nmute = {until: null};
+            } else if (type(re_nuntil) == "INTEGER" && re_nuntil > 0) {
+                re_nmute = {until: re_nuntil};
+            } else {
+                re_nok = false;
+            }
+        } else {
+            re_nok = false;
+        }
+        if (re_nok) {
+            let re_nkey = re_nscope + ":" + re_nid_out;
+            let re_new_exc = [];
+            for (re_cur in re_exceptions) {
+                let re_cur_key = get(re_cur, "scope") + ":" + get(re_cur, "id");
+                if (re_cur_key != re_nkey) { re_new_exc = push(re_new_exc, re_cur); }
+            }
+            if (len(re_new_exc) < 1000) {
+                re_new_exc = push(re_new_exc, {scope: re_nscope, id: re_nid_out, level: re_nlevel, kinds: re_nkinds, devices: {computer: re_ncomp, phone: re_nphone}, mute: re_nmute});
+            }
+            re_result = {saved: true, defaults: re_defaults, exceptions: re_new_exc};
+            write_own("notification-rules", re_result);
+        }
+    }
+    re_result
+} else if (channel == "agent:notification-rules:remove-exception") {
+    let rm_raw = args[0] ?? null;
+    let rm_p0 = arg_payload(rm_raw);
+    let rm_prec = if (type(rm_p0) == "RECORD") { rm_p0 } else { {} };
+    let rm_stored = read_own("notification-rules");
+    if (type(rm_stored) != "RECORD") { rm_stored = {}; }
+    let rm_saved = get(rm_stored, "saved") == true;
+    let rm_def_raw = get(rm_stored, "defaults");
+    let rm_def_rec = if (type(rm_def_raw) == "RECORD") { rm_def_raw } else { {} };
+    let rm_def_kinds = [];
+    let rm_def_kinds_raw = get(rm_def_rec, "kinds");
+    if (type(rm_def_kinds_raw) == "ARRAY" && len(rm_def_kinds_raw) <= 64) {
+        for (rm_kind in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+            if (rm_kind in rm_def_kinds_raw) { rm_def_kinds = push(rm_def_kinds, rm_kind); }
+        }
+    }
+    let rm_def_phone = get(rm_def_rec, "phoneOnlyWhenAway") == true;
+    let rm_def_away_raw = get(rm_def_rec, "awayAfterSeconds");
+    let rm_def_away = 30;
+    if (rm_def_away_raw == 30) { rm_def_away = 30; } else if (rm_def_away_raw == 60) { rm_def_away = 60; } else if (rm_def_away_raw == 120) { rm_def_away = 120; } else if (rm_def_away_raw == 300) { rm_def_away = 300; } else if (rm_def_away_raw == 600) { rm_def_away = 600; }
+    let rm_def_upd_raw = get(rm_def_rec, "updatedAt");
+    let rm_def_upd = 0;
+    if (type(rm_def_upd_raw) == "INTEGER" && rm_def_upd_raw >= 0) { rm_def_upd = rm_def_upd_raw; }
+    let rm_defaults = {kinds: rm_def_kinds, phoneOnlyWhenAway: rm_def_phone, awayAfterSeconds: rm_def_away, updatedAt: rm_def_upd};
+    let rm_exceptions = [];
+    let rm_exc_seen = {};
+    let rm_exc_raw = get(rm_stored, "exceptions");
+    if (type(rm_exc_raw) == "ARRAY") {
+        for (rm_entry in rm_exc_raw) {
+            if (type(rm_entry) == "RECORD") {
+                let rm_scope0 = get(rm_entry, "scope");
+                let rm_level0 = get(rm_entry, "level");
+                let rm_id_raw0 = get(rm_entry, "id");
+                let rm_ex_ok0 = (rm_scope0 == "server" || rm_scope0 == "agent" || rm_scope0 == "channel") && (rm_level0 == "default" || rm_level0 == "all" || rm_level0 == "needs-me" || rm_level0 == "nothing" || rm_level0 == "custom");
+                let rm_id_out0 = "";
+                if (rm_scope0 == "server") {
+                    if (rm_id_raw0 == "server") { rm_id_out0 = "server"; } else { rm_ex_ok0 = false; }
+                } else if (type(rm_id_raw0) == "STRING") {
+                    let rm_sid0 = sanitize_id(rm_id_raw0);
+                    if (rm_sid0 != "" && len(rm_sid0) <= 128) { rm_id_out0 = rm_sid0; } else { rm_ex_ok0 = false; }
+                } else {
+                    rm_ex_ok0 = false;
+                }
+                let rm_kinds0 = [];
+                let rm_kinds_raw0 = get(rm_entry, "kinds");
+                if (type(rm_kinds_raw0) == "ARRAY" && len(rm_kinds_raw0) <= 64) {
+                    for (rm_k0 in ["input", "approval", "sign-in", "browser", "reply", "failed", "workflow", "channel", "thread"]) {
+                        if (rm_k0 in rm_kinds_raw0) { rm_kinds0 = push(rm_kinds0, rm_k0); }
+                    }
+                }
+                let rm_dev_raw0 = get(rm_entry, "devices");
+                let rm_dev_rec0 = if (type(rm_dev_raw0) == "RECORD") { rm_dev_raw0 } else { {} };
+                let rm_comp0 = get(rm_dev_rec0, "computer") == true;
+                let rm_phone0 = get(rm_dev_rec0, "phone") == true;
+                let rm_mute_raw0 = get(rm_entry, "mute");
+                let rm_mute0 = null;
+                if (rm_mute_raw0 == null) {
+                    rm_mute0 = null;
+                } else if (type(rm_mute_raw0) == "RECORD") {
+                    let rm_until0 = get(rm_mute_raw0, "until");
+                    if (rm_until0 == null) {
+                        rm_mute0 = {until: null};
+                    } else if (type(rm_until0) == "INTEGER" && rm_until0 > 0) {
+                        rm_mute0 = {until: rm_until0};
+                    } else {
+                        rm_ex_ok0 = false;
+                    }
+                } else {
+                    rm_ex_ok0 = false;
+                }
+                if (rm_ex_ok0) {
+                    let rm_key0 = rm_scope0 + ":" + rm_id_out0;
+                    if (!(rm_key0 in rm_exc_seen) && len(rm_exceptions) < 1000) {
+                        rm_exc_seen[rm_key0] = true;
+                        rm_exceptions = push(rm_exceptions, {scope: rm_scope0, id: rm_id_out0, level: rm_level0, kinds: rm_kinds0, devices: {computer: rm_comp0, phone: rm_phone0}, mute: rm_mute0});
+                    }
+                }
+            }
+        }
+    }
+    let rm_rules = {saved: rm_saved, defaults: rm_defaults, exceptions: rm_exceptions};
+    let rm_result = rm_rules;
+    let rm_scope = get(rm_prec, "scope");
+    let rm_id_raw = get(rm_prec, "id");
+    let rm_id_out = "";
+    let rm_ok = (rm_scope == "server" || rm_scope == "agent" || rm_scope == "channel");
+    if (rm_scope == "server") {
+        if (rm_id_raw == "server") { rm_id_out = "server"; } else { rm_ok = false; }
+    } else if (type(rm_id_raw) == "STRING") {
+        let rm_sid = sanitize_id(rm_id_raw);
+        if (rm_sid != "" && len(rm_sid) <= 128) { rm_id_out = rm_sid; } else { rm_ok = false; }
+    } else {
+        rm_ok = false;
+    }
+    if (rm_ok) {
+        let rm_filtered = [];
+        for (rm_cur in rm_exceptions) {
+            if (!(get(rm_cur, "scope") == rm_scope && get(rm_cur, "id") == rm_id_out)) { rm_filtered = push(rm_filtered, rm_cur); }
+        }
+        rm_result = {saved: true, defaults: rm_defaults, exceptions: rm_filtered};
+        write_own("notification-rules", rm_result);
+    }
+    rm_result
+// ===== C: agent:admin:* (per-agent) =====
+// Guards: isAgentHostSettings L2722-2724 + isBusyMessageMode L1528-1531 (queue|steer); decodeAgentBackupModelSettings L2747-2758, decodeBackupModels L2739-2746, isAgentBackupModels L2689-2691, isAgentModelChoice L2680-2682, isAgentUsageLimitReturn L2683-2685, AGENT_PROVIDERS L199-218, AGENT_REASONING_EFFORTS L744-753, isProviderAccountId L2303-2306 (/^(default|a[0-9a-f]{16})$/), isAgentModel L770-772 (valid_model_id helper in main.as); decodeAgentNewChatSettings L2759-2762; decodeAgentPlanCardSettings L2763-2766; decodeAgentBuiltinMemorySettings L2767-2770; decodeAgentFastModeSettings L2771-2777; isAgentAdminSettings L2715-2717 + AGENT_ACCESS_MODES L2654-2657 (full|workspace).
+// Renderer payloads (index remoteAgentAdmin): getters = agentId STRING; host update {agentId,computerUse?,allowAutomation?,busyMessageMode?} partial; backup update {agentId,backupModels}; newchat {agentId,allowNewChat}; plancard {agentId,quickAcknowledgement}; builtin {agentId,memory}; fast {agentId,fastMode,ultrafast:true-only}; admin-settings update partial {agentId,access} or {agentId,access:"full",autoApprove} (agentPermissionUpdate, Schema chunk).
+} else if (channel == "agent:admin:get-host-settings") {
+    let hg_raw = args[0] ?? null;
+    let hg_p0 = arg_payload(hg_raw);
+    let hg_prec = if (type(hg_p0) == "RECORD") { hg_p0 } else { {} };
+    let hg_aid = "local";
+    if (type(hg_p0) == "STRING") {
+        hg_aid = sanitize_id(hg_p0);
+    } else if (type(get(hg_prec, "agentId")) == "STRING") {
+        hg_aid = sanitize_id(get(hg_prec, "agentId"));
+    }
+    if (hg_aid == "") { hg_aid = "local"; }
+    let hg_stored = read_own("admin-host-" + hg_aid);
+    if (type(hg_stored) != "RECORD") { hg_stored = {}; }
+    let hg_ag = {};
+    try {
+        let hg_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(hg_aid) + " LIMIT 1");
+        if (type(hg_rows) == "ARRAY" && len(hg_rows) > 0) { hg_ag = json_parse(get(hg_rows[0], "agent_json") ?? "{}"); }
+    } catch (e) { hg_ag = {}; }
+    if (type(hg_ag) != "RECORD") { hg_ag = {}; }
+    let hg_cu = false;
+    if (type(get(hg_stored, "computerUse")) == "BOOLEAN") { hg_cu = get(hg_stored, "computerUse"); } else if (type(get(hg_ag, "computerUse")) == "BOOLEAN") { hg_cu = get(hg_ag, "computerUse"); }
+    let hg_aa = false;
+    if (type(get(hg_stored, "allowAutomation")) == "BOOLEAN") { hg_aa = get(hg_stored, "allowAutomation"); } else if (type(get(hg_ag, "allowAutomation")) == "BOOLEAN") { hg_aa = get(hg_ag, "allowAutomation"); }
+    let hg_busy = null;
+    let hg_busy_stored = get(hg_stored, "busyMessageMode");
+    if (hg_busy_stored == "queue" || hg_busy_stored == "steer") { hg_busy = hg_busy_stored; }
+    let hg_def_busy = "queue";
+    let hg_def_busy_stored = get(hg_stored, "defaultBusyMessageMode");
+    if (hg_def_busy_stored == "queue" || hg_def_busy_stored == "steer") { hg_def_busy = hg_def_busy_stored; }
+    let hg_result = {computerUse: hg_cu, allowAutomation: hg_aa, busyMessageMode: hg_busy, defaultBusyMessageMode: hg_def_busy};
+    hg_result
+} else if (channel == "agent:admin:update-host-settings") {
+    let hu_raw = args[0] ?? null;
+    let hu_p0 = arg_payload(hu_raw);
+    let hu_prec = if (type(hu_p0) == "RECORD") { hu_p0 } else { {} };
+    let hu_aid = "local";
+    if (type(hu_p0) == "STRING") {
+        hu_aid = sanitize_id(hu_p0);
+    } else if (type(get(hu_prec, "agentId")) == "STRING") {
+        hu_aid = sanitize_id(get(hu_prec, "agentId"));
+    }
+    if (hu_aid == "") { hu_aid = "local"; }
+    let hu_stored = read_own("admin-host-" + hu_aid);
+    if (type(hu_stored) != "RECORD") { hu_stored = {}; }
+    let hu_ag = {};
+    try {
+        let hu_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(hu_aid) + " LIMIT 1");
+        if (type(hu_rows) == "ARRAY" && len(hu_rows) > 0) { hu_ag = json_parse(get(hu_rows[0], "agent_json") ?? "{}"); }
+    } catch (e) { hu_ag = {}; }
+    if (type(hu_ag) != "RECORD") { hu_ag = {}; }
+    let hu_cu = false;
+    if (type(get(hu_stored, "computerUse")) == "BOOLEAN") { hu_cu = get(hu_stored, "computerUse"); } else if (type(get(hu_ag, "computerUse")) == "BOOLEAN") { hu_cu = get(hu_ag, "computerUse"); }
+    if (has(hu_prec, "computerUse")) { hu_cu = get(hu_prec, "computerUse") == true; }
+    let hu_aa = false;
+    if (type(get(hu_stored, "allowAutomation")) == "BOOLEAN") { hu_aa = get(hu_stored, "allowAutomation"); } else if (type(get(hu_ag, "allowAutomation")) == "BOOLEAN") { hu_aa = get(hu_ag, "allowAutomation"); }
+    if (has(hu_prec, "allowAutomation")) { hu_aa = get(hu_prec, "allowAutomation") == true; }
+    let hu_busy = null;
+    let hu_busy_stored = get(hu_stored, "busyMessageMode");
+    if (hu_busy_stored == "queue" || hu_busy_stored == "steer") { hu_busy = hu_busy_stored; }
+    if (has(hu_prec, "busyMessageMode")) {
+        let hu_busy_new = get(hu_prec, "busyMessageMode");
+        if (hu_busy_new == null) { hu_busy = null; } else if (hu_busy_new == "queue" || hu_busy_new == "steer") { hu_busy = hu_busy_new; }
+    }
+    let hu_def_busy = "queue";
+    let hu_def_busy_stored = get(hu_stored, "defaultBusyMessageMode");
+    if (hu_def_busy_stored == "queue" || hu_def_busy_stored == "steer") { hu_def_busy = hu_def_busy_stored; }
+    if (has(hu_prec, "defaultBusyMessageMode")) {
+        let hu_def_new = get(hu_prec, "defaultBusyMessageMode");
+        if (hu_def_new == "queue" || hu_def_new == "steer") { hu_def_busy = hu_def_new; }
+    }
+    let hu_result = {computerUse: hu_cu, allowAutomation: hu_aa, busyMessageMode: hu_busy, defaultBusyMessageMode: hu_def_busy};
+    write_own("admin-host-" + hu_aid, hu_result);
+    hu_result
+} else if (channel == "agent:admin:get-backup-models") {
+    let bg_raw = args[0] ?? null;
+    let bg_p0 = arg_payload(bg_raw);
+    let bg_prec = if (type(bg_p0) == "RECORD") { bg_p0 } else { {} };
+    let bg_aid = "local";
+    if (type(bg_p0) == "STRING") {
+        bg_aid = sanitize_id(bg_p0);
+    } else if (type(get(bg_prec, "agentId")) == "STRING") {
+        bg_aid = sanitize_id(get(bg_prec, "agentId"));
+    }
+    if (bg_aid == "") { bg_aid = "local"; }
+    let bg_stored = read_own("admin-backup-" + bg_aid);
+    if (type(bg_stored) != "RECORD") { bg_stored = {}; }
+    let bg_bm = null;
+    let bg_bm_raw0 = get(bg_stored, "backupModels");
+    if (type(bg_bm_raw0) == "RECORD") {
+        let bg_order = [];
+        let bg_order_raw = get(bg_bm_raw0, "order");
+        if (type(bg_order_raw) == "ARRAY") {
+            for (bg_entry in bg_order_raw) {
+                if (len(bg_order) < 8 && type(bg_entry) == "RECORD") {
+                    let bg_prov = get(bg_entry, "provider");
+                    let bg_model = get(bg_entry, "model");
+                    if (bg_prov in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"] && type(bg_model) == "STRING" && valid_model_id(bg_model)) {
+                        let bg_choice = {provider: bg_prov, model: bg_model};
+                        let bg_pai = get(bg_entry, "providerAccountId");
+                        let bg_pai_ok = false;
+                        if (type(bg_pai) == "STRING") {
+                            if (bg_pai == "default") {
+                                bg_pai_ok = true;
+                            } else if (len(bg_pai) == 17 && slice(bg_pai, 0, 1) == "a") {
+                                let bg_hex_ok = true;
+                                let bg_idx = 0;
+                                for (bg_ch in bg_pai) {
+                                    if (bg_idx > 0 && !(bg_ch in "0123456789abcdef")) { bg_hex_ok = false; }
+                                    bg_idx = bg_idx + 1;
+                                }
+                                bg_pai_ok = bg_hex_ok;
+                            }
+                        }
+                        if (bg_pai_ok) { bg_choice.providerAccountId = bg_pai; }
+                        let bg_effort = get(bg_entry, "reasoningEffort");
+                        if (bg_effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) { bg_choice.reasoningEffort = bg_effort; }
+                        bg_order = push(bg_order, bg_choice);
+                    }
+                }
+            }
+        }
+        bg_bm = {automatic: get(bg_bm_raw0, "automatic") == true, order: bg_order};
+    }
+    let bg_ulr = null;
+    let bg_ulr_raw = get(bg_stored, "usageLimitReturn");
+    if (type(bg_ulr_raw) == "RECORD") {
+        let bg_uprov = get(bg_ulr_raw, "provider");
+        let bg_umodel = get(bg_ulr_raw, "model");
+        let bg_ueffort = get(bg_ulr_raw, "reasoningEffort");
+        if (bg_uprov in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"] && type(bg_umodel) == "STRING" && valid_model_id(bg_umodel) && bg_ueffort in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+            let bg_uent = {provider: bg_uprov, model: bg_umodel, reasoningEffort: bg_ueffort};
+            let bg_upai = get(bg_ulr_raw, "providerAccountId");
+            let bg_upai_ok = false;
+            if (type(bg_upai) == "STRING") {
+                if (bg_upai == "default") {
+                    bg_upai_ok = true;
+                } else if (len(bg_upai) == 17 && slice(bg_upai, 0, 1) == "a") {
+                    let bg_uhex_ok = true;
+                    let bg_uidx = 0;
+                    for (bg_uch in bg_upai) {
+                        if (bg_uidx > 0 && !(bg_uch in "0123456789abcdef")) { bg_uhex_ok = false; }
+                        bg_uidx = bg_uidx + 1;
+                    }
+                    bg_upai_ok = bg_uhex_ok;
+                }
+            }
+            if (bg_upai_ok) { bg_uent.providerAccountId = bg_upai; }
+            bg_ulr = bg_uent;
+        }
+    }
+    let bg_result = {backupModels: bg_bm, usageLimitReturn: bg_ulr};
+    bg_result
+} else if (channel == "agent:admin:update-backup-models") {
+    let bu_raw = args[0] ?? null;
+    let bu_p0 = arg_payload(bu_raw);
+    let bu_prec = if (type(bu_p0) == "RECORD") { bu_p0 } else { {} };
+    let bu_aid = "local";
+    if (type(bu_p0) == "STRING") {
+        bu_aid = sanitize_id(bu_p0);
+    } else if (type(get(bu_prec, "agentId")) == "STRING") {
+        bu_aid = sanitize_id(get(bu_prec, "agentId"));
+    }
+    if (bu_aid == "") { bu_aid = "local"; }
+    let bu_stored = read_own("admin-backup-" + bu_aid);
+    if (type(bu_stored) != "RECORD") { bu_stored = {}; }
+    let bu_bm = null;
+    let bu_bm_raw0 = get(bu_stored, "backupModels");
+    if (type(bu_bm_raw0) == "RECORD") {
+        let bu_order = [];
+        let bu_order_raw = get(bu_bm_raw0, "order");
+        if (type(bu_order_raw) == "ARRAY") {
+            for (bu_entry in bu_order_raw) {
+                if (len(bu_order) < 8 && type(bu_entry) == "RECORD") {
+                    let bu_prov = get(bu_entry, "provider");
+                    let bu_model = get(bu_entry, "model");
+                    if (bu_prov in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"] && type(bu_model) == "STRING" && valid_model_id(bu_model)) {
+                        let bu_choice = {provider: bu_prov, model: bu_model};
+                        let bu_pai = get(bu_entry, "providerAccountId");
+                        let bu_pai_ok = false;
+                        if (type(bu_pai) == "STRING") {
+                            if (bu_pai == "default") {
+                                bu_pai_ok = true;
+                            } else if (len(bu_pai) == 17 && slice(bu_pai, 0, 1) == "a") {
+                                let bu_hex_ok = true;
+                                let bu_idx = 0;
+                                for (bu_ch in bu_pai) {
+                                    if (bu_idx > 0 && !(bu_ch in "0123456789abcdef")) { bu_hex_ok = false; }
+                                    bu_idx = bu_idx + 1;
+                                }
+                                bu_pai_ok = bu_hex_ok;
+                            }
+                        }
+                        if (bu_pai_ok) { bu_choice.providerAccountId = bu_pai; }
+                        let bu_effort = get(bu_entry, "reasoningEffort");
+                        if (bu_effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) { bu_choice.reasoningEffort = bu_effort; }
+                        bu_order = push(bu_order, bu_choice);
+                    }
+                }
+            }
+        }
+        bu_bm = {automatic: get(bu_bm_raw0, "automatic") == true, order: bu_order};
+    }
+    let bu_ulr = null;
+    let bu_ulr_raw0 = get(bu_stored, "usageLimitReturn");
+    if (type(bu_ulr_raw0) == "RECORD") {
+        let bu_uprov0 = get(bu_ulr_raw0, "provider");
+        let bu_umodel0 = get(bu_ulr_raw0, "model");
+        let bu_ueffort0 = get(bu_ulr_raw0, "reasoningEffort");
+        if (bu_uprov0 in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"] && type(bu_umodel0) == "STRING" && valid_model_id(bu_umodel0) && bu_ueffort0 in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+            let bu_uent0 = {provider: bu_uprov0, model: bu_umodel0, reasoningEffort: bu_ueffort0};
+            let bu_upai0 = get(bu_ulr_raw0, "providerAccountId");
+            let bu_upai_ok0 = false;
+            if (type(bu_upai0) == "STRING") {
+                if (bu_upai0 == "default") {
+                    bu_upai_ok0 = true;
+                } else if (len(bu_upai0) == 17 && slice(bu_upai0, 0, 1) == "a") {
+                    let bu_uhex_ok0 = true;
+                    let bu_uidx0 = 0;
+                    for (bu_uch0 in bu_upai0) {
+                        if (bu_uidx0 > 0 && !(bu_uch0 in "0123456789abcdef")) { bu_uhex_ok0 = false; }
+                        bu_uidx0 = bu_uidx0 + 1;
+                    }
+                    bu_upai_ok0 = bu_uhex_ok0;
+                }
+            }
+            if (bu_upai_ok0) { bu_uent0.providerAccountId = bu_upai0; }
+            bu_ulr = bu_uent0;
+        }
+    }
+    if (has(bu_prec, "backupModels")) {
+        let bu_new_raw = get(bu_prec, "backupModels");
+        if (bu_new_raw == null) {
+            bu_bm = null;
+        } else if (type(bu_new_raw) == "RECORD") {
+            let bu_new_order = [];
+            let bu_new_order_raw = get(bu_new_raw, "order");
+            if (type(bu_new_order_raw) == "ARRAY") {
+                for (bu_nentry in bu_new_order_raw) {
+                    if (len(bu_new_order) < 8 && type(bu_nentry) == "RECORD") {
+                        let bu_nprov = get(bu_nentry, "provider");
+                        let bu_nmodel = get(bu_nentry, "model");
+                        if (bu_nprov in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"] && type(bu_nmodel) == "STRING" && valid_model_id(bu_nmodel)) {
+                            let bu_nchoice = {provider: bu_nprov, model: bu_nmodel};
+                            let bu_npai = get(bu_nentry, "providerAccountId");
+                            let bu_npai_ok = false;
+                            if (type(bu_npai) == "STRING") {
+                                if (bu_npai == "default") {
+                                    bu_npai_ok = true;
+                                } else if (len(bu_npai) == 17 && slice(bu_npai, 0, 1) == "a") {
+                                    let bu_nhex_ok = true;
+                                    let bu_nidx = 0;
+                                    for (bu_nch in bu_npai) {
+                                        if (bu_nidx > 0 && !(bu_nch in "0123456789abcdef")) { bu_nhex_ok = false; }
+                                        bu_nidx = bu_nidx + 1;
+                                    }
+                                    bu_npai_ok = bu_nhex_ok;
+                                }
+                            }
+                            if (bu_npai_ok) { bu_nchoice.providerAccountId = bu_npai; }
+                            let bu_neffort = get(bu_nentry, "reasoningEffort");
+                            if (bu_neffort in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) { bu_nchoice.reasoningEffort = bu_neffort; }
+                            bu_new_order = push(bu_new_order, bu_nchoice);
+                        }
+                    }
+                }
+            }
+            bu_bm = {automatic: get(bu_new_raw, "automatic") == true, order: bu_new_order};
+        }
+    }
+    if (has(bu_prec, "usageLimitReturn")) {
+        let bu_new_ulr_raw = get(bu_prec, "usageLimitReturn");
+        if (bu_new_ulr_raw == null) {
+            bu_ulr = null;
+        } else if (type(bu_new_ulr_raw) == "RECORD") {
+            let bu_nuprov = get(bu_new_ulr_raw, "provider");
+            let bu_numodel = get(bu_new_ulr_raw, "model");
+            let bu_nueffort = get(bu_new_ulr_raw, "reasoningEffort");
+            if (bu_nuprov in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"] && type(bu_numodel) == "STRING" && valid_model_id(bu_numodel) && bu_nueffort in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+                let bu_nuent = {provider: bu_nuprov, model: bu_numodel, reasoningEffort: bu_nueffort};
+                let bu_nupai = get(bu_new_ulr_raw, "providerAccountId");
+                let bu_nupai_ok = false;
+                if (type(bu_nupai) == "STRING") {
+                    if (bu_nupai == "default") {
+                        bu_nupai_ok = true;
+                    } else if (len(bu_nupai) == 17 && slice(bu_nupai, 0, 1) == "a") {
+                        let bu_nuhex_ok = true;
+                        let bu_nuidx = 0;
+                        for (bu_nuch in bu_nupai) {
+                            if (bu_nuidx > 0 && !(bu_nuch in "0123456789abcdef")) { bu_nuhex_ok = false; }
+                            bu_nuidx = bu_nuidx + 1;
+                        }
+                        bu_nupai_ok = bu_nuhex_ok;
+                    }
+                }
+                if (bu_nupai_ok) { bu_nuent.providerAccountId = bu_nupai; }
+                bu_ulr = bu_nuent;
+            }
+        }
+    }
+    let bu_result = {backupModels: bu_bm, usageLimitReturn: bu_ulr};
+    write_own("admin-backup-" + bu_aid, bu_result);
+    bu_result
+} else if (channel == "agent:admin:get-new-chat") {
+    let ng_raw = args[0] ?? null;
+    let ng_p0 = arg_payload(ng_raw);
+    let ng_prec = if (type(ng_p0) == "RECORD") { ng_p0 } else { {} };
+    let ng_aid = "local";
+    if (type(ng_p0) == "STRING") {
+        ng_aid = sanitize_id(ng_p0);
+    } else if (type(get(ng_prec, "agentId")) == "STRING") {
+        ng_aid = sanitize_id(get(ng_prec, "agentId"));
+    }
+    if (ng_aid == "") { ng_aid = "local"; }
+    let ng_stored = read_own("admin-newchat-" + ng_aid);
+    if (type(ng_stored) != "RECORD") { ng_stored = {}; }
+    let ng_val = false;
+    if (type(get(ng_stored, "allowNewChat")) == "BOOLEAN") {
+        ng_val = get(ng_stored, "allowNewChat");
+    } else {
+        let ng_ag = {};
+        try {
+            let ng_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(ng_aid) + " LIMIT 1");
+            if (type(ng_rows) == "ARRAY" && len(ng_rows) > 0) { ng_ag = json_parse(get(ng_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { ng_ag = {}; }
+        if (type(ng_ag) == "RECORD" && type(get(ng_ag, "allowNewChat")) == "BOOLEAN") { ng_val = get(ng_ag, "allowNewChat"); }
+    }
+    let ng_result = {allowNewChat: ng_val};
+    ng_result
+} else if (channel == "agent:admin:update-new-chat") {
+    let nu_raw = args[0] ?? null;
+    let nu_p0 = arg_payload(nu_raw);
+    let nu_prec = if (type(nu_p0) == "RECORD") { nu_p0 } else { {} };
+    let nu_aid = "local";
+    if (type(nu_p0) == "STRING") {
+        nu_aid = sanitize_id(nu_p0);
+    } else if (type(get(nu_prec, "agentId")) == "STRING") {
+        nu_aid = sanitize_id(get(nu_prec, "agentId"));
+    }
+    if (nu_aid == "") { nu_aid = "local"; }
+    let nu_stored = read_own("admin-newchat-" + nu_aid);
+    if (type(nu_stored) != "RECORD") { nu_stored = {}; }
+    let nu_val = false;
+    if (type(get(nu_stored, "allowNewChat")) == "BOOLEAN") {
+        nu_val = get(nu_stored, "allowNewChat");
+    } else {
+        let nu_ag = {};
+        try {
+            let nu_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(nu_aid) + " LIMIT 1");
+            if (type(nu_rows) == "ARRAY" && len(nu_rows) > 0) { nu_ag = json_parse(get(nu_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { nu_ag = {}; }
+        if (type(nu_ag) == "RECORD" && type(get(nu_ag, "allowNewChat")) == "BOOLEAN") { nu_val = get(nu_ag, "allowNewChat"); }
+    }
+    if (has(nu_prec, "allowNewChat")) { nu_val = get(nu_prec, "allowNewChat") == true; }
+    let nu_result = {allowNewChat: nu_val};
+    write_own("admin-newchat-" + nu_aid, nu_result);
+    nu_result
+} else if (channel == "agent:admin:get-plan-card") {
+    let plg_raw = args[0] ?? null;
+    let plg_p0 = arg_payload(plg_raw);
+    let plg_prec = if (type(plg_p0) == "RECORD") { plg_p0 } else { {} };
+    let plg_aid = "local";
+    if (type(plg_p0) == "STRING") {
+        plg_aid = sanitize_id(plg_p0);
+    } else if (type(get(plg_prec, "agentId")) == "STRING") {
+        plg_aid = sanitize_id(get(plg_prec, "agentId"));
+    }
+    if (plg_aid == "") { plg_aid = "local"; }
+    let plg_stored = read_own("admin-plancard-" + plg_aid);
+    if (type(plg_stored) != "RECORD") { plg_stored = {}; }
+    let plg_val = false;
+    if (type(get(plg_stored, "quickAcknowledgement")) == "BOOLEAN") {
+        plg_val = get(plg_stored, "quickAcknowledgement");
+    } else {
+        let plg_ag = {};
+        try {
+            let plg_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(plg_aid) + " LIMIT 1");
+            if (type(plg_rows) == "ARRAY" && len(plg_rows) > 0) { plg_ag = json_parse(get(plg_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { plg_ag = {}; }
+        if (type(plg_ag) == "RECORD" && type(get(plg_ag, "quickAcknowledgement")) == "BOOLEAN") { plg_val = get(plg_ag, "quickAcknowledgement"); }
+    }
+    let plg_result = {quickAcknowledgement: plg_val};
+    plg_result
+} else if (channel == "agent:admin:update-plan-card") {
+    let plu_raw = args[0] ?? null;
+    let plu_p0 = arg_payload(plu_raw);
+    let plu_prec = if (type(plu_p0) == "RECORD") { plu_p0 } else { {} };
+    let plu_aid = "local";
+    if (type(plu_p0) == "STRING") {
+        plu_aid = sanitize_id(plu_p0);
+    } else if (type(get(plu_prec, "agentId")) == "STRING") {
+        plu_aid = sanitize_id(get(plu_prec, "agentId"));
+    }
+    if (plu_aid == "") { plu_aid = "local"; }
+    let plu_stored = read_own("admin-plancard-" + plu_aid);
+    if (type(plu_stored) != "RECORD") { plu_stored = {}; }
+    let plu_val = false;
+    if (type(get(plu_stored, "quickAcknowledgement")) == "BOOLEAN") {
+        plu_val = get(plu_stored, "quickAcknowledgement");
+    } else {
+        let plu_ag = {};
+        try {
+            let plu_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(plu_aid) + " LIMIT 1");
+            if (type(plu_rows) == "ARRAY" && len(plu_rows) > 0) { plu_ag = json_parse(get(plu_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { plu_ag = {}; }
+        if (type(plu_ag) == "RECORD" && type(get(plu_ag, "quickAcknowledgement")) == "BOOLEAN") { plu_val = get(plu_ag, "quickAcknowledgement"); }
+    }
+    if (has(plu_prec, "quickAcknowledgement")) { plu_val = get(plu_prec, "quickAcknowledgement") == true; }
+    let plu_result = {quickAcknowledgement: plu_val};
+    write_own("admin-plancard-" + plu_aid, plu_result);
+    plu_result
+} else if (channel == "agent:admin:get-builtin-memory") {
+    let mg_raw = args[0] ?? null;
+    let mg_p0 = arg_payload(mg_raw);
+    let mg_prec = if (type(mg_p0) == "RECORD") { mg_p0 } else { {} };
+    let mg_aid = "local";
+    if (type(mg_p0) == "STRING") {
+        mg_aid = sanitize_id(mg_p0);
+    } else if (type(get(mg_prec, "agentId")) == "STRING") {
+        mg_aid = sanitize_id(get(mg_prec, "agentId"));
+    }
+    if (mg_aid == "") { mg_aid = "local"; }
+    let mg_stored = read_own("admin-builtin-" + mg_aid);
+    if (type(mg_stored) != "RECORD") { mg_stored = {}; }
+    let mg_val = false;
+    if (type(get(mg_stored, "memory")) == "BOOLEAN") {
+        mg_val = get(mg_stored, "memory");
+    } else {
+        let mg_ag = {};
+        try {
+            let mg_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(mg_aid) + " LIMIT 1");
+            if (type(mg_rows) == "ARRAY" && len(mg_rows) > 0) { mg_ag = json_parse(get(mg_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { mg_ag = {}; }
+        if (type(mg_ag) == "RECORD" && type(get(mg_ag, "memory")) == "BOOLEAN") { mg_val = get(mg_ag, "memory"); }
+    }
+    let mg_result = {memory: mg_val};
+    mg_result
+} else if (channel == "agent:admin:update-builtin-memory") {
+    let mu_raw = args[0] ?? null;
+    let mu_p0 = arg_payload(mu_raw);
+    let mu_prec = if (type(mu_p0) == "RECORD") { mu_p0 } else { {} };
+    let mu_aid = "local";
+    if (type(mu_p0) == "STRING") {
+        mu_aid = sanitize_id(mu_p0);
+    } else if (type(get(mu_prec, "agentId")) == "STRING") {
+        mu_aid = sanitize_id(get(mu_prec, "agentId"));
+    }
+    if (mu_aid == "") { mu_aid = "local"; }
+    let mu_stored = read_own("admin-builtin-" + mu_aid);
+    if (type(mu_stored) != "RECORD") { mu_stored = {}; }
+    let mu_val = false;
+    if (type(get(mu_stored, "memory")) == "BOOLEAN") {
+        mu_val = get(mu_stored, "memory");
+    } else {
+        let mu_ag = {};
+        try {
+            let mu_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(mu_aid) + " LIMIT 1");
+            if (type(mu_rows) == "ARRAY" && len(mu_rows) > 0) { mu_ag = json_parse(get(mu_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { mu_ag = {}; }
+        if (type(mu_ag) == "RECORD" && type(get(mu_ag, "memory")) == "BOOLEAN") { mu_val = get(mu_ag, "memory"); }
+    }
+    if (has(mu_prec, "memory")) { mu_val = get(mu_prec, "memory") == true; }
+    let mu_result = {memory: mu_val};
+    write_own("admin-builtin-" + mu_aid, mu_result);
+    mu_result
+} else if (channel == "agent:admin:get-fast-mode") {
+    let fg_raw = args[0] ?? null;
+    let fg_p0 = arg_payload(fg_raw);
+    let fg_prec = if (type(fg_p0) == "RECORD") { fg_p0 } else { {} };
+    let fg_aid = "local";
+    if (type(fg_p0) == "STRING") {
+        fg_aid = sanitize_id(fg_p0);
+    } else if (type(get(fg_prec, "agentId")) == "STRING") {
+        fg_aid = sanitize_id(get(fg_prec, "agentId"));
+    }
+    if (fg_aid == "") { fg_aid = "local"; }
+    let fg_stored = read_own("admin-fastmode-" + fg_aid);
+    if (type(fg_stored) != "RECORD") { fg_stored = {}; }
+    let fg_fm = null;
+    if (type(get(fg_stored, "fastMode")) == "BOOLEAN") {
+        fg_fm = get(fg_stored, "fastMode");
+    } else if (has(fg_stored, "fastMode") && get(fg_stored, "fastMode") == null) {
+        fg_fm = null;
+    } else {
+        let fg_ag = {};
+        try {
+            let fg_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(fg_aid) + " LIMIT 1");
+            if (type(fg_rows) == "ARRAY" && len(fg_rows) > 0) { fg_ag = json_parse(get(fg_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { fg_ag = {}; }
+        if (type(fg_ag) == "RECORD" && type(get(fg_ag, "fastMode")) == "BOOLEAN") { fg_fm = get(fg_ag, "fastMode"); }
+    }
+    let fg_result = {fastMode: fg_fm};
+    if (fg_fm == true && get(fg_stored, "ultrafast") == true) { fg_result.ultrafast = true; }
+    fg_result
+} else if (channel == "agent:admin:update-fast-mode") {
+    let fu_raw = args[0] ?? null;
+    let fu_p0 = arg_payload(fu_raw);
+    let fu_prec = if (type(fu_p0) == "RECORD") { fu_p0 } else { {} };
+    let fu_aid = "local";
+    if (type(fu_p0) == "STRING") {
+        fu_aid = sanitize_id(fu_p0);
+    } else if (type(get(fu_prec, "agentId")) == "STRING") {
+        fu_aid = sanitize_id(get(fu_prec, "agentId"));
+    }
+    if (fu_aid == "") { fu_aid = "local"; }
+    let fu_stored = read_own("admin-fastmode-" + fu_aid);
+    if (type(fu_stored) != "RECORD") { fu_stored = {}; }
+    let fu_fm = null;
+    if (type(get(fu_stored, "fastMode")) == "BOOLEAN") {
+        fu_fm = get(fu_stored, "fastMode");
+    } else if (has(fu_stored, "fastMode") && get(fu_stored, "fastMode") == null) {
+        fu_fm = null;
+    } else {
+        let fu_ag = {};
+        try {
+            let fu_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(fu_aid) + " LIMIT 1");
+            if (type(fu_rows) == "ARRAY" && len(fu_rows) > 0) { fu_ag = json_parse(get(fu_rows[0], "agent_json") ?? "{}"); }
+        } catch (e) { fu_ag = {}; }
+        if (type(fu_ag) == "RECORD" && type(get(fu_ag, "fastMode")) == "BOOLEAN") { fu_fm = get(fu_ag, "fastMode"); }
+    }
+    let fu_ultra_stored = get(fu_stored, "ultrafast") == true;
+    let fu_ultra = fu_ultra_stored;
+    if (has(fu_prec, "fastMode")) {
+        let fu_new_raw = get(fu_prec, "fastMode");
+        if (fu_new_raw == null) {
+            fu_fm = null;
+        } else if (type(fu_new_raw) == "BOOLEAN") {
+            fu_fm = fu_new_raw;
+        }
+        fu_ultra = get(fu_prec, "ultrafast") == true;
+    }
+    if (!(fu_fm == true)) { fu_ultra = false; }
+    let fu_write = {fastMode: fu_fm, ultrafast: fu_ultra};
+    write_own("admin-fastmode-" + fu_aid, fu_write);
+    let fu_result = {fastMode: fu_fm};
+    if (fu_fm == true && fu_ultra == true) { fu_result.ultrafast = true; }
+    fu_result
+} else if (channel == "agent:admin:get-settings") {
+    let asg_raw = args[0] ?? null;
+    let asg_p0 = arg_payload(asg_raw);
+    let asg_prec = if (type(asg_p0) == "RECORD") { asg_p0 } else { {} };
+    let asg_aid = "local";
+    if (type(asg_p0) == "STRING") {
+        asg_aid = sanitize_id(asg_p0);
+    } else if (type(get(asg_prec, "agentId")) == "STRING") {
+        asg_aid = sanitize_id(get(asg_prec, "agentId"));
+    }
+    if (asg_aid == "") { asg_aid = "local"; }
+    let asg_stored = read_own("admin-settings-" + asg_aid);
+    if (type(asg_stored) != "RECORD") { asg_stored = {}; }
+    let asg_ag = {};
+    try {
+        let asg_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(asg_aid) + " LIMIT 1");
+        if (type(asg_rows) == "ARRAY" && len(asg_rows) > 0) { asg_ag = json_parse(get(asg_rows[0], "agent_json") ?? "{}"); }
+    } catch (e) { asg_ag = {}; }
+    if (type(asg_ag) != "RECORD") { asg_ag = {}; }
+    let asg_access = "full";
+    let asg_access_stored = get(asg_stored, "access");
+    let asg_access_ag = get(asg_ag, "access");
+    if (asg_access_stored == "full" || asg_access_stored == "workspace") {
+        asg_access = asg_access_stored;
+    } else if (asg_access_ag == "full" || asg_access_ag == "workspace") {
+        asg_access = asg_access_ag;
+    }
+    let asg_aa = false;
+    if (type(get(asg_stored, "autoApprove")) == "BOOLEAN") { asg_aa = get(asg_stored, "autoApprove"); } else if (type(get(asg_ag, "autoApprove")) == "BOOLEAN") { asg_aa = get(asg_ag, "autoApprove"); }
+    let asg_aal = false;
+    if (type(get(asg_stored, "autoApproveLocked")) == "BOOLEAN") { asg_aal = get(asg_stored, "autoApproveLocked"); } else if (type(get(asg_ag, "autoApproveLocked")) == "BOOLEAN") { asg_aal = get(asg_ag, "autoApproveLocked"); }
+    let asg_result = {access: asg_access, autoApprove: asg_aa, autoApproveLocked: asg_aal};
+    asg_result
+} else if (channel == "agent:admin:update-settings") {
+    let asu_raw = args[0] ?? null;
+    let asu_p0 = arg_payload(asu_raw);
+    let asu_prec = if (type(asu_p0) == "RECORD") { asu_p0 } else { {} };
+    let asu_aid = "local";
+    if (type(asu_p0) == "STRING") {
+        asu_aid = sanitize_id(asu_p0);
+    } else if (type(get(asu_prec, "agentId")) == "STRING") {
+        asu_aid = sanitize_id(get(asu_prec, "agentId"));
+    }
+    if (asu_aid == "") { asu_aid = "local"; }
+    let asu_stored = read_own("admin-settings-" + asu_aid);
+    if (type(asu_stored) != "RECORD") { asu_stored = {}; }
+    let asu_ag = {};
+    try {
+        let asu_rows = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(asu_aid) + " LIMIT 1");
+        if (type(asu_rows) == "ARRAY" && len(asu_rows) > 0) { asu_ag = json_parse(get(asu_rows[0], "agent_json") ?? "{}"); }
+    } catch (e) { asu_ag = {}; }
+    if (type(asu_ag) != "RECORD") { asu_ag = {}; }
+    let asu_access = "full";
+    let asu_access_stored = get(asu_stored, "access");
+    let asu_access_ag = get(asu_ag, "access");
+    if (asu_access_stored == "full" || asu_access_stored == "workspace") {
+        asu_access = asu_access_stored;
+    } else if (asu_access_ag == "full" || asu_access_ag == "workspace") {
+        asu_access = asu_access_ag;
+    }
+    if (has(asu_prec, "access")) {
+        let asu_access_new = get(asu_prec, "access");
+        if (asu_access_new == "full" || asu_access_new == "workspace") { asu_access = asu_access_new; }
+    }
+    let asu_aa = false;
+    if (type(get(asu_stored, "autoApprove")) == "BOOLEAN") { asu_aa = get(asu_stored, "autoApprove"); } else if (type(get(asu_ag, "autoApprove")) == "BOOLEAN") { asu_aa = get(asu_ag, "autoApprove"); }
+    if (has(asu_prec, "autoApprove")) { asu_aa = get(asu_prec, "autoApprove") == true; }
+    let asu_aal = false;
+    if (type(get(asu_stored, "autoApproveLocked")) == "BOOLEAN") { asu_aal = get(asu_stored, "autoApproveLocked"); } else if (type(get(asu_ag, "autoApproveLocked")) == "BOOLEAN") { asu_aal = get(asu_ag, "autoApproveLocked"); }
+    if (has(asu_prec, "autoApproveLocked")) { asu_aal = get(asu_prec, "autoApproveLocked") == true; }
+    let asu_result = {access: asu_access, autoApprove: asu_aa, autoApproveLocked: asu_aal};
+    write_own("admin-settings-" + asu_aid, asu_result);
+    asu_result
+// ===== C: agent:admin:get-agent-defaults / update-agent-defaults / set-agent-default-choice =====
+// Guards: decodeAgentDefaultsOverview L2789-2813, isAgentDefaults L2677-2679 + AGENT_DEFAULT_KEYS L2658-2662, isPlanStartAfterMs L2674-2676 (null or int%1000==0, 5000..2147483647), isAutomationRunsPerHour L2671-2673 (int 1..10000), decodeOwnFlag L2785-2788 (bool|null), isBusyMessageMode L1528-1531. Defaults DEFAULT_AGENT_DEFAULTS L2663-2670.
+// Renderer payloads (ServerSettingsModal): update = single-field partials ({busyMessageMode},{[setting]:on},{planStartAfterMs},{automationRunsPerHour},{commitCoAuthor}); set-choice {agentIds,setting,choice} with choice default|on|off (agentDefaultChoiceValues, Schema chunk: busy on=steer off=queue default=null).
+} else if (channel == "agent:admin:get-agent-defaults") {
+    let dg_stored = read_own("agent-defaults");
+    if (type(dg_stored) != "RECORD") { dg_stored = {}; }
+    let dg_def_raw = get(dg_stored, "defaults");
+    let dg_def_rec = if (type(dg_def_raw) == "RECORD") { dg_def_raw } else { {} };
+    let dg_d_aa = false;
+    if (type(get(dg_def_rec, "allowAutomation")) == "BOOLEAN") { dg_d_aa = get(dg_def_rec, "allowAutomation"); }
+    let dg_d_nc = false;
+    if (type(get(dg_def_rec, "allowNewChat")) == "BOOLEAN") { dg_d_nc = get(dg_def_rec, "allowNewChat"); }
+    let dg_d_qa = false;
+    if (type(get(dg_def_rec, "quickAcknowledgement")) == "BOOLEAN") { dg_d_qa = get(dg_def_rec, "quickAcknowledgement"); }
+    let dg_plan_raw = get(dg_def_rec, "planStartAfterMs");
+    let dg_plan = 10000;
+    if (dg_plan_raw == null && has(dg_def_rec, "planStartAfterMs")) {
+        dg_plan = null;
+    } else if (type(dg_plan_raw) == "INTEGER" && dg_plan_raw % 1000 == 0 && dg_plan_raw >= 5000 && dg_plan_raw <= 2147483647) {
+        dg_plan = dg_plan_raw;
+    }
+    let dg_runs_raw = get(dg_def_rec, "automationRunsPerHour");
+    let dg_runs = 30;
+    if (type(dg_runs_raw) == "INTEGER" && dg_runs_raw >= 1 && dg_runs_raw <= 10000) { dg_runs = dg_runs_raw; }
+    let dg_commit = true;
+    if (type(get(dg_def_rec, "commitCoAuthor")) == "BOOLEAN") { dg_commit = get(dg_def_rec, "commitCoAuthor"); }
+    let dg_busy = "queue";
+    let dg_busy_raw = get(dg_stored, "busyMessageMode");
+    if (dg_busy_raw == "queue" || dg_busy_raw == "steer") { dg_busy = dg_busy_raw; }
+    let dg_defaults = {allowAutomation: dg_d_aa, allowNewChat: dg_d_nc, quickAcknowledgement: dg_d_qa, planStartAfterMs: dg_plan, automationRunsPerHour: dg_runs, commitCoAuthor: dg_commit};
+    let dg_map = {};
+    let dg_map_raw = get(dg_stored, "agents");
+    if (type(dg_map_raw) == "RECORD") {
+        for (dg_mkey in dg_map_raw) {
+            let dg_skey = sanitize_id(dg_mkey);
+            let dg_en_rec = get(dg_map_raw, dg_mkey);
+            if (dg_skey != "" && type(dg_en_rec) == "RECORD") {
+                let dg_e_aa = null;
+                if (type(get(dg_en_rec, "allowAutomation")) == "BOOLEAN") { dg_e_aa = get(dg_en_rec, "allowAutomation"); }
+                let dg_e_nc = null;
+                if (type(get(dg_en_rec, "allowNewChat")) == "BOOLEAN") { dg_e_nc = get(dg_en_rec, "allowNewChat"); }
+                let dg_e_qa = null;
+                if (type(get(dg_en_rec, "quickAcknowledgement")) == "BOOLEAN") { dg_e_qa = get(dg_en_rec, "quickAcknowledgement"); }
+                let dg_e_busy_raw = get(dg_en_rec, "busyMessageMode");
+                let dg_e_busy = null;
+                if (dg_e_busy_raw == "queue" || dg_e_busy_raw == "steer") { dg_e_busy = dg_e_busy_raw; }
+                dg_map[dg_skey] = {allowAutomation: dg_e_aa, allowNewChat: dg_e_nc, quickAcknowledgement: dg_e_qa, busyMessageMode: dg_e_busy};
+            }
+        }
+    }
+    let dg_agents = [];
+    let dg_rows = [];
+    try { dg_rows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents ORDER BY sort_order"); } catch (e) { dg_rows = []; }
+    if (type(dg_rows) == "ARRAY") {
+        for (dg_row in dg_rows) {
+            let dg_raw_id = if (type(dg_row) == "RECORD") { get(dg_row, "agent_id") } else { null };
+            let dg_entry_id = "";
+            let dg_skip = true;
+            if (type(dg_raw_id) == "STRING" && len(dg_raw_id) > 0 && len(dg_raw_id) <= 128) {
+                dg_entry_id = dg_raw_id;
+                dg_skip = false;
+            } else if (type(dg_raw_id) == "STRING") {
+                let dg_san = sanitize_id(dg_raw_id);
+                if (dg_san != "") { dg_entry_id = slice(dg_san, 0, 128); dg_skip = false; }
+            }
+            if (!dg_skip) {
+                let dg_key = sanitize_id(dg_entry_id);
+                let dg_own_raw = get(dg_map, dg_key);
+                let dg_own = if (type(dg_own_raw) == "RECORD") { dg_own_raw } else { {} };
+                let dg_o_aa = null;
+                if (type(get(dg_own, "allowAutomation")) == "BOOLEAN") { dg_o_aa = get(dg_own, "allowAutomation"); }
+                let dg_o_nc = null;
+                if (type(get(dg_own, "allowNewChat")) == "BOOLEAN") { dg_o_nc = get(dg_own, "allowNewChat"); }
+                let dg_o_qa = null;
+                if (type(get(dg_own, "quickAcknowledgement")) == "BOOLEAN") { dg_o_qa = get(dg_own, "quickAcknowledgement"); }
+                let dg_o_busy_raw = get(dg_own, "busyMessageMode");
+                let dg_o_busy = null;
+                if (dg_o_busy_raw == "queue" || dg_o_busy_raw == "steer") { dg_o_busy = dg_o_busy_raw; }
+                dg_agents = push(dg_agents, {agentId: dg_entry_id, allowAutomation: dg_o_aa, allowNewChat: dg_o_nc, quickAcknowledgement: dg_o_qa, busyMessageMode: dg_o_busy});
+            }
+        }
+    }
+    let dg_overview = {defaults: dg_defaults, busyMessageMode: dg_busy, agents: dg_agents};
+    dg_overview
+} else if (channel == "agent:admin:update-agent-defaults") {
+    let du_raw = args[0] ?? null;
+    let du_p0 = arg_payload(du_raw);
+    let du_prec = if (type(du_p0) == "RECORD") { du_p0 } else { {} };
+    let du_stored = read_own("agent-defaults");
+    if (type(du_stored) != "RECORD") { du_stored = {}; }
+    let du_def_raw = get(du_stored, "defaults");
+    let du_def_rec = if (type(du_def_raw) == "RECORD") { du_def_raw } else { {} };
+    let du_d_aa = false;
+    if (type(get(du_def_rec, "allowAutomation")) == "BOOLEAN") { du_d_aa = get(du_def_rec, "allowAutomation"); }
+    let du_d_nc = false;
+    if (type(get(du_def_rec, "allowNewChat")) == "BOOLEAN") { du_d_nc = get(du_def_rec, "allowNewChat"); }
+    let du_d_qa = false;
+    if (type(get(du_def_rec, "quickAcknowledgement")) == "BOOLEAN") { du_d_qa = get(du_def_rec, "quickAcknowledgement"); }
+    let du_plan_raw = get(du_def_rec, "planStartAfterMs");
+    let du_plan = 10000;
+    if (du_plan_raw == null && has(du_def_rec, "planStartAfterMs")) {
+        du_plan = null;
+    } else if (type(du_plan_raw) == "INTEGER" && du_plan_raw % 1000 == 0 && du_plan_raw >= 5000 && du_plan_raw <= 2147483647) {
+        du_plan = du_plan_raw;
+    }
+    let du_runs_raw = get(du_def_rec, "automationRunsPerHour");
+    let du_runs = 30;
+    if (type(du_runs_raw) == "INTEGER" && du_runs_raw >= 1 && du_runs_raw <= 10000) { du_runs = du_runs_raw; }
+    let du_commit = true;
+    if (type(get(du_def_rec, "commitCoAuthor")) == "BOOLEAN") { du_commit = get(du_def_rec, "commitCoAuthor"); }
+    let du_busy = "queue";
+    let du_busy_raw = get(du_stored, "busyMessageMode");
+    if (du_busy_raw == "queue" || du_busy_raw == "steer") { du_busy = du_busy_raw; }
+    let du_map = {};
+    let du_map_raw = get(du_stored, "agents");
+    if (type(du_map_raw) == "RECORD") {
+        for (du_mkey in du_map_raw) {
+            let du_skey = sanitize_id(du_mkey);
+            let du_en_rec = get(du_map_raw, du_mkey);
+            if (du_skey != "" && type(du_en_rec) == "RECORD") {
+                let du_e_aa = null;
+                if (type(get(du_en_rec, "allowAutomation")) == "BOOLEAN") { du_e_aa = get(du_en_rec, "allowAutomation"); }
+                let du_e_nc = null;
+                if (type(get(du_en_rec, "allowNewChat")) == "BOOLEAN") { du_e_nc = get(du_en_rec, "allowNewChat"); }
+                let du_e_qa = null;
+                if (type(get(du_en_rec, "quickAcknowledgement")) == "BOOLEAN") { du_e_qa = get(du_en_rec, "quickAcknowledgement"); }
+                let du_e_busy_raw = get(du_en_rec, "busyMessageMode");
+                let du_e_busy = null;
+                if (du_e_busy_raw == "queue" || du_e_busy_raw == "steer") { du_e_busy = du_e_busy_raw; }
+                du_map[du_skey] = {allowAutomation: du_e_aa, allowNewChat: du_e_nc, quickAcknowledgement: du_e_qa, busyMessageMode: du_e_busy};
+            }
+        }
+    }
+    let du_src0 = get(du_prec, "defaults");
+    let du_src = du_prec;
+    if (type(du_src0) == "RECORD") { du_src = merge(du_src0, du_prec); }
+    if (has(du_src, "allowAutomation")) { du_d_aa = get(du_src, "allowAutomation") == true; }
+    if (has(du_src, "allowNewChat")) { du_d_nc = get(du_src, "allowNewChat") == true; }
+    if (has(du_src, "quickAcknowledgement")) { du_d_qa = get(du_src, "quickAcknowledgement") == true; }
+    if (has(du_src, "planStartAfterMs")) {
+        let du_new_plan = get(du_src, "planStartAfterMs");
+        if (du_new_plan == null) {
+            du_plan = null;
+        } else if (type(du_new_plan) == "INTEGER" && du_new_plan % 1000 == 0 && du_new_plan >= 5000 && du_new_plan <= 2147483647) {
+            du_plan = du_new_plan;
+        }
+    }
+    if (has(du_src, "automationRunsPerHour")) {
+        let du_new_runs = get(du_src, "automationRunsPerHour");
+        if (type(du_new_runs) == "INTEGER" && du_new_runs >= 1 && du_new_runs <= 10000) { du_runs = du_new_runs; }
+    }
+    if (has(du_src, "commitCoAuthor")) { du_commit = get(du_src, "commitCoAuthor") == true; }
+    if (has(du_src, "busyMessageMode")) {
+        let du_new_busy = get(du_src, "busyMessageMode");
+        if (du_new_busy == "queue" || du_new_busy == "steer") { du_busy = du_new_busy; }
+    }
+    let du_defaults = {allowAutomation: du_d_aa, allowNewChat: du_d_nc, quickAcknowledgement: du_d_qa, planStartAfterMs: du_plan, automationRunsPerHour: du_runs, commitCoAuthor: du_commit};
+    let du_write = {defaults: du_defaults, busyMessageMode: du_busy, agents: du_map};
+    write_own("agent-defaults", du_write);
+    let du_agents = [];
+    let du_rows = [];
+    try { du_rows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents ORDER BY sort_order"); } catch (e) { du_rows = []; }
+    if (type(du_rows) == "ARRAY") {
+        for (du_row in du_rows) {
+            let du_raw_id = if (type(du_row) == "RECORD") { get(du_row, "agent_id") } else { null };
+            let du_entry_id = "";
+            let du_skip = true;
+            if (type(du_raw_id) == "STRING" && len(du_raw_id) > 0 && len(du_raw_id) <= 128) {
+                du_entry_id = du_raw_id;
+                du_skip = false;
+            } else if (type(du_raw_id) == "STRING") {
+                let du_san = sanitize_id(du_raw_id);
+                if (du_san != "") { du_entry_id = slice(du_san, 0, 128); du_skip = false; }
+            }
+            if (!du_skip) {
+                let du_key = sanitize_id(du_entry_id);
+                let du_own_raw = get(du_map, du_key);
+                let du_own = if (type(du_own_raw) == "RECORD") { du_own_raw } else { {} };
+                let du_o_aa = null;
+                if (type(get(du_own, "allowAutomation")) == "BOOLEAN") { du_o_aa = get(du_own, "allowAutomation"); }
+                let du_o_nc = null;
+                if (type(get(du_own, "allowNewChat")) == "BOOLEAN") { du_o_nc = get(du_own, "allowNewChat"); }
+                let du_o_qa = null;
+                if (type(get(du_own, "quickAcknowledgement")) == "BOOLEAN") { du_o_qa = get(du_own, "quickAcknowledgement"); }
+                let du_o_busy_raw = get(du_own, "busyMessageMode");
+                let du_o_busy = null;
+                if (du_o_busy_raw == "queue" || du_o_busy_raw == "steer") { du_o_busy = du_o_busy_raw; }
+                du_agents = push(du_agents, {agentId: du_entry_id, allowAutomation: du_o_aa, allowNewChat: du_o_nc, quickAcknowledgement: du_o_qa, busyMessageMode: du_o_busy});
+            }
+        }
+    }
+    let du_overview = {defaults: du_defaults, busyMessageMode: du_busy, agents: du_agents};
+    du_overview
+} else if (channel == "agent:admin:set-agent-default-choice") {
+    let dc_raw = args[0] ?? null;
+    let dc_p0 = arg_payload(dc_raw);
+    let dc_prec = if (type(dc_p0) == "RECORD") { dc_p0 } else { {} };
+    let dc_stored = read_own("agent-defaults");
+    if (type(dc_stored) != "RECORD") { dc_stored = {}; }
+    let dc_def_raw = get(dc_stored, "defaults");
+    let dc_def_rec = if (type(dc_def_raw) == "RECORD") { dc_def_raw } else { {} };
+    let dc_d_aa = false;
+    if (type(get(dc_def_rec, "allowAutomation")) == "BOOLEAN") { dc_d_aa = get(dc_def_rec, "allowAutomation"); }
+    let dc_d_nc = false;
+    if (type(get(dc_def_rec, "allowNewChat")) == "BOOLEAN") { dc_d_nc = get(dc_def_rec, "allowNewChat"); }
+    let dc_d_qa = false;
+    if (type(get(dc_def_rec, "quickAcknowledgement")) == "BOOLEAN") { dc_d_qa = get(dc_def_rec, "quickAcknowledgement"); }
+    let dc_plan_raw = get(dc_def_rec, "planStartAfterMs");
+    let dc_plan = 10000;
+    if (dc_plan_raw == null && has(dc_def_rec, "planStartAfterMs")) {
+        dc_plan = null;
+    } else if (type(dc_plan_raw) == "INTEGER" && dc_plan_raw % 1000 == 0 && dc_plan_raw >= 5000 && dc_plan_raw <= 2147483647) {
+        dc_plan = dc_plan_raw;
+    }
+    let dc_runs_raw = get(dc_def_rec, "automationRunsPerHour");
+    let dc_runs = 30;
+    if (type(dc_runs_raw) == "INTEGER" && dc_runs_raw >= 1 && dc_runs_raw <= 10000) { dc_runs = dc_runs_raw; }
+    let dc_commit = true;
+    if (type(get(dc_def_rec, "commitCoAuthor")) == "BOOLEAN") { dc_commit = get(dc_def_rec, "commitCoAuthor"); }
+    let dc_busy = "queue";
+    let dc_busy_raw = get(dc_stored, "busyMessageMode");
+    if (dc_busy_raw == "queue" || dc_busy_raw == "steer") { dc_busy = dc_busy_raw; }
+    let dc_defaults = {allowAutomation: dc_d_aa, allowNewChat: dc_d_nc, quickAcknowledgement: dc_d_qa, planStartAfterMs: dc_plan, automationRunsPerHour: dc_runs, commitCoAuthor: dc_commit};
+    let dc_map = {};
+    let dc_map_raw = get(dc_stored, "agents");
+    if (type(dc_map_raw) == "RECORD") {
+        for (dc_mkey in dc_map_raw) {
+            let dc_skey = sanitize_id(dc_mkey);
+            let dc_en_rec = get(dc_map_raw, dc_mkey);
+            if (dc_skey != "" && type(dc_en_rec) == "RECORD") {
+                let dc_e_aa = null;
+                if (type(get(dc_en_rec, "allowAutomation")) == "BOOLEAN") { dc_e_aa = get(dc_en_rec, "allowAutomation"); }
+                let dc_e_nc = null;
+                if (type(get(dc_en_rec, "allowNewChat")) == "BOOLEAN") { dc_e_nc = get(dc_en_rec, "allowNewChat"); }
+                let dc_e_qa = null;
+                if (type(get(dc_en_rec, "quickAcknowledgement")) == "BOOLEAN") { dc_e_qa = get(dc_en_rec, "quickAcknowledgement"); }
+                let dc_e_busy_raw = get(dc_en_rec, "busyMessageMode");
+                let dc_e_busy = null;
+                if (dc_e_busy_raw == "queue" || dc_e_busy_raw == "steer") { dc_e_busy = dc_e_busy_raw; }
+                dc_map[dc_skey] = {allowAutomation: dc_e_aa, allowNewChat: dc_e_nc, quickAcknowledgement: dc_e_qa, busyMessageMode: dc_e_busy};
+            }
+        }
+    }
+    let dc_setting = get(dc_prec, "setting");
+    let dc_choice = get(dc_prec, "choice");
+    let dc_ids_raw = get(dc_prec, "agentIds");
+    if (!(type(dc_ids_raw) == "ARRAY")) {
+        dc_ids_raw = [];
+        if (type(get(dc_prec, "agentId")) == "STRING") { dc_ids_raw = [get(dc_prec, "agentId")]; }
+    }
+    let dc_apply_busy = false;
+    let dc_busy_val = null;
+    let dc_apply_flag = false;
+    let dc_flag_val = null;
+    if (dc_setting == "busyMessageMode") {
+        if (dc_choice == "default" || dc_choice == null) {
+            dc_apply_busy = true;
+            dc_busy_val = null;
+        } else if (dc_choice == "on" || dc_choice == "steer") {
+            dc_apply_busy = true;
+            dc_busy_val = "steer";
+        } else if (dc_choice == "off" || dc_choice == "queue") {
+            dc_apply_busy = true;
+            dc_busy_val = "queue";
+        }
+    } else if (dc_setting == "allowAutomation" || dc_setting == "allowNewChat" || dc_setting == "quickAcknowledgement") {
+        if (dc_choice == "default" || dc_choice == null) {
+            dc_apply_flag = true;
+            dc_flag_val = null;
+        } else if (dc_choice == "on") {
+            dc_apply_flag = true;
+            dc_flag_val = true;
+        } else if (dc_choice == "off") {
+            dc_apply_flag = true;
+            dc_flag_val = false;
+        } else if (type(dc_choice) == "BOOLEAN") {
+            dc_apply_flag = true;
+            dc_flag_val = dc_choice;
+        }
+    }
+    if (dc_apply_busy || dc_apply_flag) {
+        for (dc_id_raw in dc_ids_raw) {
+            if (type(dc_id_raw) == "STRING") {
+                let dc_sid = sanitize_id(dc_id_raw);
+                if (dc_sid != "") {
+                    let dc_cur_raw = get(dc_map, dc_sid);
+                    let dc_cur = if (type(dc_cur_raw) == "RECORD") { dc_cur_raw } else { {allowAutomation: null, allowNewChat: null, quickAcknowledgement: null, busyMessageMode: null} };
+                    if (dc_apply_busy) {
+                        dc_cur.busyMessageMode = dc_busy_val;
+                    } else {
+                        dc_cur[dc_setting] = dc_flag_val;
+                    }
+                    dc_map[dc_sid] = dc_cur;
+                }
+            }
+        }
+    }
+    let dc_write = {defaults: dc_defaults, busyMessageMode: dc_busy, agents: dc_map};
+    write_own("agent-defaults", dc_write);
+    let dc_agents = [];
+    let dc_rows = [];
+    try { dc_rows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents ORDER BY sort_order"); } catch (e) { dc_rows = []; }
+    if (type(dc_rows) == "ARRAY") {
+        for (dc_row in dc_rows) {
+            let dc_raw_id = if (type(dc_row) == "RECORD") { get(dc_row, "agent_id") } else { null };
+            let dc_entry_id = "";
+            let dc_skip = true;
+            if (type(dc_raw_id) == "STRING" && len(dc_raw_id) > 0 && len(dc_raw_id) <= 128) {
+                dc_entry_id = dc_raw_id;
+                dc_skip = false;
+            } else if (type(dc_raw_id) == "STRING") {
+                let dc_san = sanitize_id(dc_raw_id);
+                if (dc_san != "") { dc_entry_id = slice(dc_san, 0, 128); dc_skip = false; }
+            }
+            if (!dc_skip) {
+                let dc_key = sanitize_id(dc_entry_id);
+                let dc_own_raw = get(dc_map, dc_key);
+                let dc_own = if (type(dc_own_raw) == "RECORD") { dc_own_raw } else { {} };
+                let dc_o_aa = null;
+                if (type(get(dc_own, "allowAutomation")) == "BOOLEAN") { dc_o_aa = get(dc_own, "allowAutomation"); }
+                let dc_o_nc = null;
+                if (type(get(dc_own, "allowNewChat")) == "BOOLEAN") { dc_o_nc = get(dc_own, "allowNewChat"); }
+                let dc_o_qa = null;
+                if (type(get(dc_own, "quickAcknowledgement")) == "BOOLEAN") { dc_o_qa = get(dc_own, "quickAcknowledgement"); }
+                let dc_o_busy_raw = get(dc_own, "busyMessageMode");
+                let dc_o_busy = null;
+                if (dc_o_busy_raw == "queue" || dc_o_busy_raw == "steer") { dc_o_busy = dc_o_busy_raw; }
+                dc_agents = push(dc_agents, {agentId: dc_entry_id, allowAutomation: dc_o_aa, allowNewChat: dc_o_nc, quickAcknowledgement: dc_o_qa, busyMessageMode: dc_o_busy});
+            }
+        }
+    }
+    let dc_overview = {defaults: dc_defaults, busyMessageMode: dc_busy, agents: dc_agents};
+    dc_overview
+} else if (channel == "agent:admin:preview-template") {
+    {error: "agent:admin:preview-template not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:publish-template") {
+    {error: "agent:admin:publish-template not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:unpublish-template") {
+    {error: "agent:admin:unpublish-template not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:add-marketplace-agent") {
+    {error: "agent:admin:add-marketplace-agent not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:add-template-agent") {
+    {error: "agent:admin:add-template-agent not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:install-skill") {
+    {error: "agent:admin:install-skill not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:uninstall-skill") {
+    {error: "agent:admin:uninstall-skill not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:set-skill-enabled") {
+    {error: "agent:admin:set-skill-enabled not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:read-github-skills") {
+    {error: "agent:admin:read-github-skills not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:delete-library-skills") {
+    {error: "agent:admin:delete-library-skills not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:list-skills") {
+    let scoped = args[0] ?? {};
+    let entries = [];
+    try { entries = photon.fs.list(CFG + "local-skills"); } catch (e) { entries = []; }
+    filter(map(entries, fn(en) { let nm = get(en, "name") ?? ""; {skillId: nm, slug: nm, name: nm, installedVersion: 1, availableVersion: 1, state: "installed", enabled: true}; }), fn(s) { len(get(s, "skillId")) > 0 })
+} else if (channel == "agent:admin:list-library-skills") {
+    let entries = [];
+    try { entries = photon.fs.list(CFG + "local-skills"); } catch (e) { entries = []; }
+    filter(map(entries, fn(en) { let nm = get(en, "name") ?? ""; {id: nm, name: nm, description: "", agentIds: []}; }), fn(s) { len(get(s, "id")) > 0 })
+} else if (channel == "browser:send-live-view-input") {
+    let raw = args[0] ?? {};
+    photon.browser.live_input(json_stringify(raw));
+    null
+} else if (channel == "agent:tasks:list-archived") {
+    {tasks: [], hasMore: false}
+} else if (channel == "agent:tasks:read") {
+    let scoped = args[0] ?? {};
+    let p = scoped.payload ?? {};
+    let agent_id = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    if (agent_id == "") {
+        {error: "agent:tasks:read requires agentId"}
+    } else {
+        let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+        let thread_id = "";
+        let active_turn = null;
+        let revision = 0;
+        if (len(trows) > 0) {
+            thread_id = trows[0].thread_id ?? "";
+            active_turn = if ((trows[0].active_turn_id ?? "") == "") { null } else { trows[0].active_turn_id };
+            revision = trows[0].last_event_sequence ?? 0;
+        }
+        let rows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 50");
+        let msgs = map(reverse(rows), fn(r) { json_parse(r.message_json ?? "{}"); });
+        {
+            agentId: agent_id,
+            threadId: if (thread_id == "") { null } else { thread_id },
+            activeTurnId: active_turn,
+            revision: revision,
+            messages: msgs
+        }
+    }
+} else if (channel == "agent:tasks:read-page") {
+    let scoped = args[0] ?? {};
+    let p = scoped.payload ?? {};
+    let agent_id = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    if (agent_id == "") {
+        {error: "agent:tasks:read-page requires agentId"}
+    } else {
+        let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+        let thread_id = "";
+        let active_turn = null;
+        let revision = 0;
+        if (len(trows) > 0) {
+            thread_id = trows[0].thread_id ?? "";
+            active_turn = if ((trows[0].active_turn_id ?? "") == "") { null } else { trows[0].active_turn_id };
+            revision = trows[0].last_event_sequence ?? 0;
+        }
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id));
+        let total = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        let rows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 50");
+        let msgs = map(reverse(rows), fn(r) { json_parse(r.message_json ?? "{}"); });
+        {
+            conversation: {
+                agentId: agent_id,
+                threadId: if (thread_id == "") { null } else { thread_id },
+                activeTurnId: active_turn,
+                revision: revision,
+                messages: msgs
+            },
+            hasOlder: total > len(msgs)
+        }
+    }
+} else if (channel == "agent:tasks:read-around") {
+    let scoped = args[0] ?? {};
+    let p = scoped.payload ?? {};
+    let agent_id = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    if (agent_id == "") {
+        {error: "agent:tasks:read-around requires agentId"}
+    } else {
+        let trows = photon.sqlite.query(DB, "SELECT thread_id, active_turn_id, last_event_sequence FROM projection_threads WHERE agent_id = '" + agent_id + "' LIMIT 1");
+        let thread_id = "";
+        let active_turn = null;
+        let revision = 0;
+        if (len(trows) > 0) {
+            thread_id = trows[0].thread_id ?? "";
+            active_turn = if ((trows[0].active_turn_id ?? "") == "") { null } else { trows[0].active_turn_id };
+            revision = trows[0].last_event_sequence ?? 0;
+        }
+        let crows = photon.sqlite.query(DB, "SELECT COUNT(*) AS c FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id));
+        let total = if (len(crows) > 0) { crows[0].c ?? 0 } else { 0 };
+        let rows = photon.sqlite.query(DB, "SELECT message_id, message_json FROM projection_thread_messages WHERE thread_id = " + sql_str(thread_id) + " ORDER BY group_start DESC, group_first DESC, group_id DESC, turn_rank DESC, created_at DESC, ordinal DESC, message_id DESC LIMIT 50");
+        let msgs = map(reverse(rows), fn(r) { json_parse(r.message_json ?? "{}"); });
+        {
+            conversation: {
+                agentId: agent_id,
+                threadId: if (thread_id == "") { null } else { thread_id },
+                activeTurnId: active_turn,
+                revision: revision,
+                messages: msgs
+            },
+            hasOlder: total > len(msgs),
+            hasNewer: false
+        }
+    }
+} else if (channel == "agent:tasks:start") {
+    {error: "agent:tasks:start not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:run-queued-message") {
+    {error: "agent:tasks:run-queued-message not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:branch") {
+    {error: "agent:tasks:branch not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:stop") {
+    {error: "agent:tasks:stop not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:close") {
+    {error: "agent:tasks:close not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:reopen") {
+    {error: "agent:tasks:reopen not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:rename") {
+    {error: "agent:tasks:rename not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:delete") {
+    {error: "agent:tasks:delete not available in the Photon port (local mode)"}
+} else if (channel == "agent:tasks:mark-read") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let tid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "taskId") ?? "") };
+    let through_raw = if (type(p) == "STRING") { null } else { get(p, "throughMessageId") ?? null };
+    let through = if (type(through_raw) == "STRING" && sanitize_id(through_raw) != "") { sanitize_id(through_raw) } else { null };
+    if (tid == "") {
+        {error: "agent:tasks:mark-read requires taskId"}
+    } else {
+        let reads0 = read_own("task-reads");
+        let recs = if (type(reads0) == "RECORD") { reads0 } else { {} };
+        recs[tid] = through;
+        write_own("task-reads", recs);
+        {taskId: tid, unreadCount: 0, firstUnreadMessageId: null, throughMessageId: through}
+    }
+} else if (channel == "agent:tasks:compact-context") {
+    {error: "agent:tasks:compact-context not available in the Photon port (local mode)"}
+
+// --- agent:channels:* ---
+} else if (channel == "agent:channels:read") {
+    {error: "agent:channels:read not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:command") {
+    {error: "agent:channels:command not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:delete") {
+    {error: "agent:channels:delete not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:delete-message") {
+    {error: "agent:channels:delete-message not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:set-image") {
+    {error: "agent:channels:set-image not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:clear-context") {
+    {error: "agent:channels:clear-context not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:delete-history") {
+    {error: "agent:channels:delete-history not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:compact-context") {
+    {error: "agent:channels:compact-context not available in the Photon port (local mode)"}
+} else if (channel == "agent:channels:compact-availability") {
+    {available: false}
+
+// --- agent:channel-memories:* ---
+} else if (channel == "agent:channel-memories:list") {
+    []
+} else if (channel == "agent:channel-memories:create") {
+    {error: "agent:channel-memories:create not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-memories:update") {
+    {error: "agent:channel-memories:update not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-memories:delete") {
+    {error: "agent:channel-memories:delete not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-memories:clear") {
+    {error: "agent:channel-memories:clear not available in the Photon port (local mode)"}
+
+// --- agent:channel-routines:* ---
+} else if (channel == "agent:channel-routines:list") {
+    []
+} else if (channel == "agent:channel-routines:create") {
+    {error: "agent:channel-routines:create not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-routines:update") {
+    {error: "agent:channel-routines:update not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-routines:delete") {
+    {error: "agent:channel-routines:delete not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-routines:test") {
+    {error: "agent:channel-routines:test not available in the Photon port (local mode)"}
+} else if (channel == "agent:channel-routines:runs") {
+    []
+
+// --- agent:admin:*browser* ---
+} else if (channel == "agent:admin:list-browser-profiles") {
+    {profiles: [], sharedAgentIds: []}
+} else if (channel == "agent:admin:create-browser-profile") {
+    {error: "agent:admin:create-browser-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:edit-browser-profile") {
+    {error: "agent:admin:edit-browser-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:clear-browser-data") {
+    {error: "agent:admin:clear-browser-data not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:delete-browser-profile") {
+    {error: "agent:admin:delete-browser-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:get-browser-profile") {
+    {error: "agent:admin:get-browser-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:update-browser-profile") {
+    {error: "agent:admin:update-browser-profile not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:list-browser-proxies") {
+    {proxies: [], computers: []}
+} else if (channel == "agent:admin:save-browser-proxy") {
+    {error: "agent:admin:save-browser-proxy not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:delete-browser-proxy") {
+    {error: "agent:admin:delete-browser-proxy not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:set-browser-profile-proxy") {
+    {error: "agent:admin:set-browser-profile-proxy not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:get-browser-computer-sharing") {
+    null
+} else if (channel == "agent:admin:set-browser-computer-sharing") {
+    {error: "agent:admin:set-browser-computer-sharing not available in the Photon port (local mode)"}
+} else if (channel == "agent:admin:list-browser-tab-profiles") {
+    filter(map(photon.browser.tab_list(), fn(t) {
+        let raw_id = get(t, "id") ?? get(t, "tabId") ?? "";
+        {tabId: if (type(raw_id) == "STRING") { raw_id } else { "" }, name: null, hue: null}
+    }), fn(e) { type(e.tabId) == "STRING" && len(e.tabId) > 0 })
+
+// --- servers:mcp:* ---
+} else if (channel == "servers:mcp:save") {
+    {error: "servers:mcp:save not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:remove") {
+    {error: "servers:mcp:remove not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:set-enabled") {
+    {error: "servers:mcp:set-enabled not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:test") {
+    {error: "servers:mcp:test not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:sign-in") {
+    {error: "servers:mcp:sign-in not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:sign-in-page") {
+    null
+} else if (channel == "servers:mcp:sign-in-relay") {
+    null
+} else if (channel == "servers:mcp:open-sign-in-relay") {
+    {error: "servers:mcp:open-sign-in-relay not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:complete-sign-in-relay") {
+    {error: "servers:mcp:complete-sign-in-relay not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:cancel-sign-in") {
+    null
+} else if (channel == "servers:mcp:copy-sign-in-link") {
+    {error: "servers:mcp:copy-sign-in-link not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:sign-out") {
+    []
+} else if (channel == "servers:mcp:list-sign-ins") {
+    []
+} else if (channel == "servers:mcp:sign-in-app") {
+    {redirectUrl: null, app: null}
+} else if (channel == "servers:mcp:save-sign-in-app") {
+    {error: "servers:mcp:save-sign-in-app not available in the Photon port (local mode)"}
+} else if (channel == "servers:mcp:remove-sign-in-app") {
+    {redirectUrl: null, app: null}
+} else if (channel == "servers:mcp:get-access") {
+    let own = read_own("mcp-access");
+    let src = if (type(own) == "RECORD" && type(get(own, "revision")) == "INTEGER") { own } else { read_json_file(CFG + "openbot-mcp-access-v1.json") };
+    let levels = ["none", "use", "manage"];
+    let rev_raw = get(src, "revision") ?? 0;
+    let revision = if (type(rev_raw) == "INTEGER" && rev_raw >= 0) { rev_raw } else { 0 };
+    let mine_out = {};
+    let mine_raw = get(src, "mine") ?? {};
+    if (type(mine_raw) == "RECORD") {
+        for (mid in mine_raw) {
+            let lvl = get(mine_raw, mid);
+            let clean_mid = sanitize_id(mid);
+            if (clean_mid != "" && lvl in levels) {
+                mine_out[clean_mid] = lvl;
+            }
+        }
+    }
+    let servers_out = {};
+    let servers_raw = get(src, "servers") ?? {};
+    if (type(servers_raw) == "RECORD") {
+        for (srv_id in servers_raw) {
+            let acc = get(servers_raw, srv_id);
+            let clean_id = sanitize_id(srv_id);
+            if (type(acc) == "RECORD" && clean_id != "" && (get(acc, "everyone") ?? "") in levels) {
+                let agents_raw = get(acc, "agents") ?? null;
+                let agents_out = if (type(agents_raw) == "ARRAY") { filter(map(agents_raw, fn(a) { if (type(a) == "STRING") { sanitize_id(a) } else { "" } }), fn(a) { len(a) > 0 }) } else { null };
+                let roles_out = {};
+                let roles_raw = get(acc, "roles") ?? {};
+                if (type(roles_raw) == "RECORD") {
+                    for (rid in roles_raw) {
+                        let rlvl = get(roles_raw, rid);
+                        let clean_rid = sanitize_id(rid);
+                        if (clean_rid != "" && rlvl in levels) {
+                            roles_out[clean_rid] = rlvl;
+                        }
+                    }
+                }
+                servers_out[clean_id] = {agents: agents_out, everyone: get(acc, "everyone"), roles: roles_out};
+            }
+        }
+    }
+    {revision: revision, mine: mine_out, servers: servers_out}
+} else if (channel == "servers:mcp:set-access") {
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let levels = ["none", "use", "manage"];
+    let own = read_own("mcp-access");
+    let stored_rev_raw = if (type(own) == "RECORD") { get(own, "revision") ?? 0 } else { 0 };
+    let stored_rev = if (type(stored_rev_raw) == "INTEGER" && stored_rev_raw >= 0) { stored_rev_raw } else { 0 };
+    let mine_out = {};
+    let mine_raw = if (type(p) == "RECORD") { get(p, "mine") ?? {} } else { {} };
+    if (type(mine_raw) == "RECORD") {
+        for (mid in mine_raw) {
+            let lvl = get(mine_raw, mid);
+            let clean_mid = sanitize_id(mid);
+            if (clean_mid != "" && lvl in levels) {
+                mine_out[clean_mid] = lvl;
+            }
+        }
+    }
+    let servers_out = {};
+    let servers_raw = if (type(p) == "RECORD") { get(p, "servers") ?? {} } else { {} };
+    if (type(servers_raw) == "RECORD") {
+        for (srv_id in servers_raw) {
+            let acc = get(servers_raw, srv_id);
+            let clean_id = sanitize_id(srv_id);
+            if (type(acc) == "RECORD" && clean_id != "" && (get(acc, "everyone") ?? "") in levels) {
+                let agents_raw = get(acc, "agents") ?? null;
+                let agents_out = if (type(agents_raw) == "ARRAY") { filter(map(agents_raw, fn(a) { if (type(a) == "STRING") { sanitize_id(a) } else { "" } }), fn(a) { len(a) > 0 }) } else { null };
+                let roles_out = {};
+                let roles_raw = get(acc, "roles") ?? {};
+                if (type(roles_raw) == "RECORD") {
+                    for (rid in roles_raw) {
+                        let rlvl = get(roles_raw, rid);
+                        let clean_rid = sanitize_id(rid);
+                        if (clean_rid != "" && rlvl in levels) {
+                            roles_out[clean_rid] = rlvl;
+                        }
+                    }
+                }
+                servers_out[clean_id] = {agents: agents_out, everyone: get(acc, "everyone"), roles: roles_out};
+            }
+        }
+    }
+    let snap = {revision: stored_rev + 1, mine: mine_out, servers: servers_out};
+    write_own("mcp-access", snap);
+    snap
+
+// --- auth:company-sign-in:* ---
+} else if (channel == "auth:company-sign-in:get") {
+    {redirectUri: "https://openbot.run/auth/company/callback", scimUrl: "https://openbot.run/scim/v2", domainRecord: {name: "", value: ""}, domainCheck: false, connection: null}
+} else if (channel == "auth:company-sign-in:test") {
+    {error: "auth:company-sign-in:test not available in the Photon port (local mode)"}
+} else if (channel == "auth:company-sign-in:cancel-test") {
+    null
+} else if (channel == "auth:company-sign-in:set-enabled") {
+    {error: "auth:company-sign-in:set-enabled not available in the Photon port (local mode)"}
+} else if (channel == "auth:company-sign-in:remove") {
+    {error: "auth:company-sign-in:remove not available in the Photon port (local mode)"}
+} else if (channel == "auth:company-sign-in:create-scim-token") {
+    {error: "auth:company-sign-in:create-scim-token not available in the Photon port (local mode)"}
+} else if (channel == "auth:company-sign-in:revoke-scim-token") {
+    {error: "auth:company-sign-in:revoke-scim-token not available in the Photon port (local mode)"}
+
+// --- workflows:setPaused ---
+} else if (channel == "workflows:setPaused") {
+    {error: "workflows:setPaused not available in the Photon port (local mode)"}
 } else {
     {error: "unimplemented channel: " + channel}
 };
 
-if (type(out) == "RECORD" && has(out, "error")) {
+// Only a STRING error is a transport error. Success shapes may
+// carry error:null (disconnected-status records) — those must
+// stay wrapped as {value: ...} (audit E §5.0).
+if (type(out) == "RECORD" && type(get(out, "error")) == "STRING") {
     json_stringify(out)
 } else {
     json_stringify({value: out})
