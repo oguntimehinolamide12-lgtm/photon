@@ -100,7 +100,7 @@ try:
 except Exception:
     pass
 browser_win.add(browser_view)
-browser_state = {"visible": False, "url": "", "rect": None}
+browser_state = {"visible": False, "url": "", "rect": None, "bridge_visible": None}
 # Last main_view allocation a rect was measured against (for the
 # size-allocate delta sync below).
 _last_alloc = {"w": None, "h": None}
@@ -256,10 +256,30 @@ def on_script_message(_manager, message):
     if kind == "debug":
         print(f"[photon-shell] page: {data.get('text')}", flush=True)
         return
+    if kind == "visible":
+        # Electron contract (BrowserHost.setVisible): renderer alone
+        # decides visibility + bounds. Honor it authoritatively when
+        # present; DOM rect polls are only a fallback before the
+        # first signal arrives.
+        browser_state["bridge_visible"] = bool(data.get("visible"))
+        if browser_state["bridge_visible"]:
+            b = data.get("bounds")
+            rect = None
+            if isinstance(b, dict):
+                rect = _valid_rect([b.get("x"), b.get("y"), b.get("width"), b.get("height")])
+            if rect is not None:
+                try:
+                    factor = 10 ** main_view.get_zoom_level()
+                except Exception:
+                    factor = 1.0
+                ensure_browser_visible([rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor])
+        else:
+            hide_browser()
+        return
     if kind == "rect":
         rect = _valid_rect(data.get("rect"))
         url = normalize_url(data.get("url") or "")
-        if rect is not None and (url or browser_state["url"]):
+        if rect is not None and browser_state.get("bridge_visible") is not False and (url or browser_state["url"]):
             # Show only when a page is actually being browsed. The
             # panel rect exists (forced layout) even on the empty
             # "Open a page" state — showing the still-blank native

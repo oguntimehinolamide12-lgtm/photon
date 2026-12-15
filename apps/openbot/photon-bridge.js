@@ -161,13 +161,6 @@
       return true;
     } catch (e) { return false; }
   }
-  var plainBrowserActivated = false;
-  try {
-    document.addEventListener("click", function (e) {
-      var b = e.target && e.target.closest ? e.target.closest("button, [role='button'], a") : null;
-      if (b && /browser|expand|maximize/i.test((b.getAttribute("aria-label") || "") + " " + (b.textContent || ""))) plainBrowserActivated = true;
-    }, true);
-  } catch (e) { /* activation tracking best-effort */ }
   ensurePlainLayoutStyle();
 
   try {
@@ -272,30 +265,6 @@
   // hence the harmless :has CSS above). Solid re-applies hidden
   // only when its open signal changes, so this does not fight
   // per-render.
-  function plainUnhideSurfaces() {
-    try {
-      var els = document.querySelectorAll(".browser-full-surface");
-      for (var i = 0; i < els.length; i++) {
-        var sec = els[i].closest ? els[i].closest(".browser-full-view") : null;
-        if (!sec) continue;
-        if (sec.hasAttribute && sec.hasAttribute("hidden")) {
-          // [hidden] is Electron's intent signal (compact side-panel
-          // flow / closed). Only un-hide after an actual Browser/
-          // expand button press (tracked below) — stale restored
-          // omnibox values must not resurrect the 680px view over
-          // chat in compact flow.
-          if (!plainBrowserActivated) continue;
-          sec.removeAttribute("hidden");
-          window.__photonTrace.push("plain-unhide-view");
-        }
-        var backdrop = sec.closest ? sec.closest(".browser-expanded-backdrop") : null;
-        if (backdrop && backdrop.hasAttribute && backdrop.hasAttribute("hidden")) {
-          backdrop.removeAttribute("hidden");
-          window.__photonTrace.push("plain-unhide-backdrop");
-        }
-      }
-    } catch (e) { /* fake DOM */ }
-  }
   function plainSurfaces() {
     var out = [];
     try {
@@ -807,7 +776,6 @@
       // and paints the panel with its native overlay view. Do not
       // start a duplicate daemon live stream there.
       if (plainIsShellHost()) return;
-      plainUnhideSurfaces();
       var surfaces = plainSurfaces();
       if (!surfaces.length) {
         if (plainLiveTabId) stopPlainLiveView("surface-gone");
@@ -1382,6 +1350,22 @@
         }
         var value = parsed ? parsed.value : null;
         value = reviveBytes(value);
+        // Mirror Electron's BrowserHost.setVisible contract to the
+        // Shell: the renderer alone decides when the native browser
+        // view is shown and at what bounds. The Shell overlay must
+        // follow this signal, not DOM presence.
+        if (channel === "browser:set-visible") {
+          try {
+            var sv = (args[0] && args[0].payload) ? args[0].payload : args[0];
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.photonShell) {
+              window.webkit.messageHandlers.photonShell.postMessage(JSON.stringify({
+                kind: "visible",
+                visible: !!(sv && sv.visible),
+                bounds: sv && sv.bounds ? sv.bounds : null,
+              }));
+            }
+          } catch (e) { /* plain tab: no shell handler */ }
+        }
         try { afterInvoke(channel, args, value); } catch (e) { /* synth is best-effort */ }
         return value;
       })
