@@ -82,6 +82,8 @@
     if (m) return "/api/apps/openbot/attachment/" + encodeURIComponent(m[1]) + "?token=" + encodeURIComponent(TOKEN);
     var v = u.match(/^openbot-(?:remote-)?visual:\/\/(?:file\/)?(.+)$/);
     if (v) return "/api/apps/openbot/attachment/" + encodeURIComponent(v[1]) + "?token=" + encodeURIComponent(TOKEN);
+    var av = u.match(/^openbot-avatar:\/\/agent\/([^?]+)\?v=([^&]+)&type=([^&]+)$/);
+    if (av) return "/api/apps/openbot/avatar/" + encodeURIComponent(decodeURIComponent(av[1])) + "?v=" + encodeURIComponent(av[2]) + "&type=" + encodeURIComponent(av[3]) + "&token=" + encodeURIComponent(TOKEN);
     return u;
   }
   var origFetch = window.fetch.bind(window);
@@ -123,6 +125,8 @@
     ".browser-full-view .browser-full-card{height:100% !important;display:flex !important;flex-direction:column !important}" +
     ".browser-full-view .browser-full-browser{flex:1 !important;min-height:0 !important;position:relative !important}" +
     ".browser-full-view .browser-full-address-row{flex:none !important}" +
+    ".browser-expanded-backdrop:has(.browser-full-view){display:block !important;position:fixed !important;inset:0 !important;background:transparent !important;pointer-events:none !important}" +
+    ".browser-expanded-backdrop:has(.browser-full-view)>.browser-full-view{pointer-events:auto !important}" +
     ".photon-plain-browser-img{position:absolute !important;inset:0 !important;width:100% !important;height:100% !important;object-fit:contain !important;background:#0b0e14 !important}";
   function ensurePlainLayoutStyle() {
     try {
@@ -234,6 +238,32 @@
   // into a bridge-owned <img> inside the surface. If the renderer
   // ever mounts its own canvas, the bridge img is skipped/removed
   // from consideration and the renderer owns the paint again.
+  // The expanded section carries [hidden] while !open (Solid
+  // prop), which collapses the surface to 0x0; its
+  // .browser-expanded-backdrop sibling carries [hidden] too.
+  // Clear hidden on the painted section (and on a backdrop
+  // ancestor if one ever wraps it; live DOM has it as a sibling,
+  // hence the harmless :has CSS above). Solid re-applies hidden
+  // only when its open signal changes, so this does not fight
+  // per-render.
+  function plainUnhideSurfaces() {
+    try {
+      var els = document.querySelectorAll(".browser-full-surface");
+      for (var i = 0; i < els.length; i++) {
+        var sec = els[i].closest ? els[i].closest(".browser-full-view") : null;
+        if (!sec) continue;
+        if (sec.hasAttribute && sec.hasAttribute("hidden")) {
+          sec.removeAttribute("hidden");
+          window.__photonTrace.push("plain-unhide-view");
+        }
+        var backdrop = sec.closest ? sec.closest(".browser-expanded-backdrop") : null;
+        if (backdrop && backdrop.hasAttribute && backdrop.hasAttribute("hidden")) {
+          backdrop.removeAttribute("hidden");
+          window.__photonTrace.push("plain-unhide-backdrop");
+        }
+      }
+    } catch (e) { /* fake DOM */ }
+  }
   function plainSurfaces() {
     var out = [];
     try {
@@ -357,6 +387,7 @@
       // and paints the panel with its native overlay view. Do not
       // start a duplicate daemon live stream there.
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.photonShell) return;
+      plainUnhideSurfaces();
       var surfaces = plainSurfaces();
       if (!surfaces.length) {
         if (plainLiveTabId) stopPlainLiveView("surface-gone");
