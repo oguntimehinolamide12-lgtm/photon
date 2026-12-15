@@ -48,6 +48,55 @@ let sanitize_id = fn(s) {
 
 let sql_str = fn(s) { "'" + replace(s, "'", "''") + "'" };
 
+// MCP server configs (renderer McpServerConfig shape), persisted as
+// photon-pref-mcp-servers.json. No process is started and no server is contacted.
+let mcp_str = fn(v) { if (type(v) == "STRING") { v } else { "" } };
+let mcp_list_load = fn() {
+    let own = read_own("mcp-servers");
+    let raw = if (type(own) == "RECORD") { get(own, "servers") ?? [] } else { [] };
+    if (type(raw) == "ARRAY") { raw } else { [] }
+};
+let mcp_list_save = fn(list) { write_own("mcp-servers", {servers: list}); list };
+let mcp_strs = fn(raw, each) {
+    if (type(raw) != "ARRAY") { [] } else {
+        filter(map(raw, fn(s) { mcp_str(s) }), fn(s) { len(trim(s)) > 0 && len(s) <= each })
+    }
+};
+let mcp_pairs = fn(raw, each) {
+    if (type(raw) != "ARRAY") { [] } else {
+        filter(map(raw, fn(p) { if (type(p) == "RECORD") { {key: trim(mcp_str(get(p, "key"))), value: mcp_str(get(p, "value"))} } else { {key: "", value: ""} } }), fn(p) { len(p.key) > 0 && len(p.key) <= 255 && len(p.value) <= each })
+    }
+};
+let mcp_clean = fn(c, id, en) {
+    let stdio = get(c, "transport") == "stdio";
+    {
+        id: id,
+        name: trim(mcp_str(get(c, "name"))),
+        transport: get(c, "transport"),
+        enabled: en,
+        command: if (stdio) { trim(mcp_str(get(c, "command"))) } else { "" },
+        args: if (stdio) { mcp_strs(get(c, "args"), 4096) } else { [] },
+        env: if (stdio) { mcp_pairs(get(c, "env"), 8192) } else { [] },
+        envPassthrough: if (stdio) { mcp_strs(get(c, "envPassthrough"), 255) } else { [] },
+        workingDirectory: if (stdio) { trim(mcp_str(get(c, "workingDirectory"))) } else { "" },
+        url: if (stdio) { "" } else { trim(mcp_str(get(c, "url"))) },
+        headers: if (stdio) { [] } else { mcp_pairs(get(c, "headers"), 8192) }
+    }
+};
+let mcp_check = fn(c) {
+    if (type(c) != "RECORD") { return "Invalid MCP server config." }
+    let name = trim(mcp_str(get(c, "name")));
+    let lname = lower(name);
+    let transport = get(c, "transport");
+    let url = lower(trim(mcp_str(get(c, "url"))));
+    if (len(name) == 0 || len(name) > 80) { "Enter a name for this MCP server." }
+    else if (lname == "openbot" || lname == "openbot_browser" || lname == "computer_use") { "OpenBot already uses the name " + name + "." }
+    else if (transport != "stdio" && transport != "http") { "Unknown MCP transport." }
+    else if (transport == "stdio" && len(trim(mcp_str(get(c, "command")))) == 0) { "Enter the command that launches this server." }
+    else if (transport == "http" && !(starts_with(url, "http://") || starts_with(url, "https://"))) { "Enter an http or https address." }
+    else { "" }
+};
+
 // HELPERS — insert after sql_str (line 49). Uses DB, sanitize_id, sql_str.
 // ---------------------------------------------------------------------
 
@@ -870,7 +919,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     {revision: 0, sections: [], order: ["people", "unassigned"], agentAssignments: {}, agentOrder: []}
 } else if (channel == "browser:open") {
     let raw = args[0] ?? {};
-    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    let p = arg_payload(raw);
     let url = get(p, "url") ?? "about:blank";
     let tab = photon.browser.tab_open(url, get(p, "ownerThreadId") ?? null, get(p, "ownerAgentId") ?? null);
     if ((get(p, "focus") ?? true) == true) {
@@ -881,17 +930,17 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     photon.browser.tab_list()
 } else if (channel == "browser:activate") {
     let raw = args[0] ?? {};
-    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    let p = arg_payload(raw);
     photon.browser.tab_activate(get(p, "tabId") ?? "");
     null
 } else if (channel == "browser:close") {
     let raw = args[0] ?? {};
-    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    let p = arg_payload(raw);
     photon.browser.tab_close(get(p, "tabId") ?? "");
     null
 } else if (channel == "browser:navigate") {
     let raw = args[0] ?? {};
-    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
+    let p = arg_payload(raw);
     photon.browser.tab_navigate(get(p, "tabId") ?? "", get(p, "url") ?? "about:blank");
     null
 } else if (channel == "browser:reload") {
@@ -917,8 +966,9 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     []
 } else if (channel == "browser:capture-preview") {
     let raw = args[0] ?? {};
-    let p = if (has(raw, "payload")) { raw.payload ?? {} } else { raw };
-    photon.browser.capture_preview(get(p, "tabId") ?? "")
+    let p = arg_payload(raw);
+    let tid = if (type(p) == "STRING") { p } else { get(p, "tabId") ?? "" };
+    photon.browser.capture_preview(tid)
 } else if (channel == "browser:open-picture-in-picture" || channel == "browser:window-open") {
     {x: 0, y: 0, width: 960, height: 600}
 } else if (channel == "browser:local-sign-in-finish") {
@@ -1228,7 +1278,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:list-installed-skills") {
     []
 } else if (channel == "servers:mcp:list") {
-    []
+    mcp_list_load()
 } else if (channel == "agent:tasks:reads") {
     []
 } else if (channel == "host-admin:get-remote-chat-content") {
@@ -2490,7 +2540,87 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:save-skill-suggestion") {
     {error: "agent:save-skill-suggestion not available in the Photon port (local mode)"}
 } else if (channel == "agent:create") {
-    {error: "agent:create not available in the Photon port (local mode)"}
+    // REAL via photon.openbot.agent_create (Electron IPC agent:create ->
+    // parseCreateAgent -> AgentStore.createAgent -> replaceAgents dispatch:
+    // command agents:agent.created:<uuid>, aggregate agents/agents, payload
+    // {agents:[full roster]}, projection writeChangedAgents + roster prune).
+    // Payload = agent fields (renderer agents-context createAgent); unknown
+    // fields are dropped here like agent:update. name is required and must be
+    // unique (trimmed, case-sensitive). The daemon host fn re-validates strictly
+    // and generates the agentId. Returns decodeAgent shape read back from
+    // projection_agents. initialMessage is a chat concern and is not stored.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let ac_err = "";
+    let ac_patch = {};
+    if (type(p) != "RECORD") {
+        ac_err = "agent:create requires name";
+    }
+    if (ac_err == "" && type(get(p, "name")) != "STRING") {
+        ac_err = "agent:create requires name";
+    }
+    if (ac_err == "" && has(p, "role")) { ac_err = "agent:create invalid role"; }
+    if (ac_err == "" && trim(get(p, "name")) == "") { ac_err = "agent:create requires name"; }
+    if (ac_err == "") {
+        for (ac_sf in ["name", "title", "description", "provider", "model", "reasoningEffort", "access", "avatarSeed"]) {
+            if (has(p, ac_sf) && type(get(p, ac_sf)) == "STRING") { ac_patch[ac_sf] = get(p, ac_sf); }
+        }
+        for (ac_bf in ["notifications", "computerUse", "memory", "fastMode", "ultrafast", "leaveUsageLimit"]) {
+            if (has(p, ac_bf) && type(get(p, ac_bf)) == "BOOLEAN") { ac_patch[ac_bf] = get(p, ac_bf); }
+        }
+        for (ac_nb in ["allowAutomation", "allowNewChat", "quickAcknowledgement"]) {
+            let ac_nbv = get(p, ac_nb);
+            if (has(p, ac_nb) && (ac_nbv == null || type(ac_nbv) == "BOOLEAN")) { ac_patch[ac_nb] = ac_nbv; }
+        }
+        for (ac_ns in ["providerAccountId", "busyMessageMode", "chatColor", "liveVoice", "spokenVoice", "avatarColor"]) {
+            let ac_nsv = get(p, ac_ns);
+            if (has(p, ac_ns) && (ac_nsv == null || type(ac_nsv) == "STRING")) { ac_patch[ac_ns] = ac_nsv; }
+        }
+        if (has(p, "avatarHue")) {
+            let ac_hv = get(p, "avatarHue");
+            if (ac_hv == null || wf_is_int(ac_hv)) { ac_patch["avatarHue"] = ac_hv; }
+        }
+        if (has(p, "taskLimit")) {
+            let ac_tv = get(p, "taskLimit");
+            if (ac_tv == null || wf_is_int(ac_tv)) { ac_patch["taskLimit"] = ac_tv; }
+        }
+        if (has(p, "backupModels")) {
+            let ac_bmv = get(p, "backupModels");
+            if (ac_bmv == null || type(ac_bmv) == "RECORD") { ac_patch["backupModels"] = ac_bmv; }
+        }
+        if (get(ac_patch, "provider") != null && !(get(ac_patch, "provider") in ["codex", "claude", "grok", "opencode", "antigravity", "cursor", "cline", "pi", "muse", "inception", "deepseek", "openrouter", "hermes", "acp", "kimi", "devin", "copilot", "mistral"])) {
+            ac_err = "agent:create invalid provider";
+        }
+        if (ac_err == "" && get(ac_patch, "model") != null && !valid_model_id(get(ac_patch, "model"))) {
+            ac_err = "agent:create invalid model";
+        }
+    }
+    if (ac_err == "") {
+        let ac_want = trim(get(ac_patch, "name"));
+        let ac_all = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents");
+        for (ac_row in ac_all) {
+            let ac_ex = json_parse(ac_row.agent_json ?? "{}");
+            if (type(ac_ex) == "RECORD" && trim(ac_ex.name ?? "") == ac_want) { ac_err = "agent:create duplicate name: " + ac_want; }
+        }
+    }
+    let ac_rec = null;
+    if (ac_err == "") {
+        seed_random(now_ms());
+        let ac_op = sanitize_id("agentcreate-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        let ac_made = null;
+        try { ac_made = photon.openbot.agent_create(json_stringify(ac_patch), ac_op); } catch (e) { ac_err = "agent:create write failed in the Photon port"; }
+        if (ac_err == "" && type(ac_made) != "RECORD") { ac_err = "agent:create write failed in the Photon port"; }
+        if (ac_err == "") {
+            let ac_rr = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(get(ac_made, "id") ?? "") + " LIMIT 1");
+            if (len(ac_rr) > 0) { ac_rec = json_parse(ac_rr[0].agent_json ?? "{}"); }
+            if (type(ac_rec) != "RECORD") { ac_err = "agent:create write failed in the Photon port"; }
+        }
+    }
+    if (ac_err != "") {
+        {error: ac_err}
+    } else {
+        ac_rec
+    }
 } else if (channel == "agent:duplicate") {
     {error: "agent:duplicate not available in the Photon port (local mode)"}
 } else if (channel == "agent:update") {
@@ -7819,11 +7949,31 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 
 // --- servers:mcp:* ---
 } else if (channel == "servers:mcp:save") {
-    {error: "servers:mcp:save not available in the Photon port (local mode)"}
+    let mp = arg_payload(args[0] ?? {});
+    let mc = if (type(mp) == "RECORD") { get(mp, "config") ?? {} } else { {} };
+    let merr = mcp_check(mc);
+    if (merr != "") { {error: merr} } else {
+        let mlist = mcp_list_load();
+        let mid_in = if (type(get(mc, "id")) == "STRING") { sanitize_id(get(mc, "id")) } else { "" };
+        seed_random(now_ms());
+        let mid = if (len(mid_in) > 0) { mid_in } else { sanitize_id("mcp-" + str(now_ms()) + "-" + str(random_int(100000, 999999999))) };
+        let men = if (type(get(mc, "enabled")) == "BOOLEAN") { get(mc, "enabled") } else { true };
+        let mrow = mcp_clean(mc, mid, men);
+        let mfound = len(filter(mlist, fn(r) { get(r, "id") == mid })) > 0;
+        let mnext = if (mfound) { map(mlist, fn(r) { if (get(r, "id") == mid) { mrow } else { r } }) } else { push(mlist, mrow) };
+        mcp_list_save(mnext)
+    }
 } else if (channel == "servers:mcp:remove") {
-    {error: "servers:mcp:remove not available in the Photon port (local mode)"}
+    let mp = arg_payload(args[0] ?? {});
+    let mrm = if (type(mp) == "RECORD") { sanitize_id(mcp_str(get(mp, "mcpServerId"))) } else { "" };
+    let mlist = mcp_list_load();
+    mcp_list_save(filter(mlist, fn(r) { get(r, "id") != mrm }))
 } else if (channel == "servers:mcp:set-enabled") {
-    {error: "servers:mcp:set-enabled not available in the Photon port (local mode)"}
+    let mp = arg_payload(args[0] ?? {});
+    let msid = if (type(mp) == "RECORD") { sanitize_id(mcp_str(get(mp, "mcpServerId"))) } else { "" };
+    let men = if (type(mp) == "RECORD" && type(get(mp, "enabled")) == "BOOLEAN") { get(mp, "enabled") } else { false };
+    let mlist = mcp_list_load();
+    mcp_list_save(map(mlist, fn(r) { if (get(r, "id") == msid) { merge(r, {enabled: men}) } else { r } }))
 } else if (channel == "servers:mcp:test") {
     {error: "servers:mcp:test not available in the Photon port (local mode)"}
 } else if (channel == "servers:mcp:sign-in") {

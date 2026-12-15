@@ -206,7 +206,19 @@
       threadId: typeof page.threadId === "string" ? page.threadId : null,
       activeTurnId: typeof page.activeTurnId === "string" ? page.activeTurnId : null,
       revision: page.revision,
-      messages: page.messages,
+      // Stored traces (Electron-written) omit `steps` and streaming
+      // traces omit `endedAt`; the strict agent:event guard
+      // (isConversationTurnTrace) requires both. Normalize here so
+      // synthesized page dispatches aren't decoder-dropped.
+      messages: page.messages.map(function (m) {
+        if (m && typeof m === "object" && m.trace && typeof m.trace === "object" && !Array.isArray(m.trace)) {
+          var trace = Object.assign({}, m.trace);
+          if (!Array.isArray(trace.steps)) trace.steps = [];
+          if (trace.endedAt === undefined) trace.endedAt = null;
+          return Object.assign({}, m, { trace: trace });
+        }
+        return m;
+      }),
       references: page.references && typeof page.references === "object" && !Array.isArray(page.references) ? page.references : {},
       pageInfo: {
         hasOlder: !!(page.pageInfo && page.pageInfo.hasOlder),
