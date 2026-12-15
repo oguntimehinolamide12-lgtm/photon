@@ -312,7 +312,7 @@ INIT_SCRIPT = r"""
   // right so the native overlay view has exact geometry to follow.
   try {
     const style = document.createElement('style');
-    style.textContent = '.browser-full-view{display:block !important; position:fixed !important; right:0; top:0; bottom:0; width:680px; z-index:30; background:#0b0e14} .browser-full-card{height:100%; display:flex; flex-direction:column} .browser-full-browser{flex:1; min-height:0; position:relative} .browser-full-address-row{flex:none}';
+    style.textContent = '.browser-full-view:not([hidden]){display:block !important; position:fixed !important; right:0; top:0; bottom:0; width:680px; z-index:30; background:#0b0e14} .browser-full-view:not([hidden]) .browser-full-card{height:100%; display:flex; flex-direction:column} .browser-full-view:not([hidden]) .browser-full-browser{flex:1; min-height:0; position:relative} .browser-full-view:not([hidden]) .browser-full-address-row{flex:none} body:has(.browser-full-view:not([hidden])){padding-right:680px !important}';
     document.documentElement.appendChild(style);
   } catch (e) {}
   const findPanel = () => document.querySelector('.browser-full-view .browser-full-browser') || document.querySelector('.browser-full-browser');
@@ -344,9 +344,18 @@ INIT_SCRIPT = r"""
     if (!/\s/.test(v) && (v.includes('.') || v.split('/')[0].toLowerCase() === 'localhost')) return 'https://' + v;
     return search;
   };
+  let lastRectKey = '';
   setInterval(() => {
     const el = findPanel();
-    if (!el) { post({kind: 'hide'}); return; }
+    if (!el) { lastRectKey = ''; post({kind: 'hide'}); return; }
+    // Respect Electron's intent signal: [hidden] on the section means
+    // the compact side-panel flow (or closed) — never resurrect the
+    // 680px full view over the chat in that state.
+    const sec0 = el.closest('.browser-full-view');
+    if (sec0 && sec0.hasAttribute && sec0.hasAttribute('hidden') && !panelUrl()) {
+      if (lastRectKey !== 'hidden') { lastRectKey = 'hidden'; post({kind: 'hide'}); }
+      return;
+    }
     // Force a real layout box (renderer inline display:none wins
     // over stylesheets; inline !important wins over both).
     try {
@@ -379,8 +388,12 @@ INIT_SCRIPT = r"""
     if (r.width < 10 || r.height < 10) { post({kind: 'hide'}); return; }
     const u = panelUrl();
     if (u === lastUrl) { stable++ } else { lastUrl = u; stable = 0; }
-    post({kind: 'rect', rect: [rx, r.y, r.width, r.height], url: stable >= 3 ? u : ''});
-  }, 250);
+    const rectKey = [Math.round(rx), Math.round(r.y), Math.round(r.width), Math.round(r.height), stable >= 3 ? u : ''].join(',');
+    if (rectKey !== lastRectKey) {
+      lastRectKey = rectKey;
+      post({kind: 'rect', rect: [rx, r.y, r.width, r.height], url: stable >= 3 ? u : ''});
+    }
+  }, 400);
 })();
 """
 try:

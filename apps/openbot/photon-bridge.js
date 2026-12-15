@@ -67,6 +67,24 @@
   var plainLastCaptureAt = 0;
   var plainImgUrl = null;
   var plainFrameSeq = -1;
+  var plainFrameW = 0;
+  var plainFrameH = 0;
+  // Plain-paint pointer/keyboard forwarding (Phase 5 / T5) state:
+  // a single primary pointer (by pointerId) is tracked; moves are
+  // coalesced at ~30ms; plainCombo holds a Ctrl/Cmd+C/V/X press
+  // whose keyup must be swallowed (clipboard op sent instead of
+  // key events). Per-img listener records live in a WeakMap so a
+  // discarded img (and its listeners) can be GC'd.
+  var plainPrimaryId = null;
+  var plainPrimaryButton = "left";
+  var plainPrimaryImg = null;
+  var plainLastPoint = null;
+  var plainLastMoveAt = 0;
+  var plainPendingMove = null;
+  var plainMoveTimer = null;
+  var plainCombo = null;
+  var plainInputByImg = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  var plainWindowInputAttached = false;
 
   window.__photonMissingChannels = [];
   window.__photonBridgeErrors = [];
@@ -121,13 +139,14 @@
   // identical declarations, which is harmless.
   var PLAIN_LAYOUT_STYLE_ID = "photon-plain-browser-layout";
   var PLAIN_LAYOUT_CSS =
-    ".browser-full-view{display:block !important;position:fixed !important;right:0 !important;top:0 !important;bottom:0 !important;left:auto !important;width:680px !important;z-index:30 !important;background:#0b0e14 !important}" +
-    ".browser-full-view .browser-full-card{height:100% !important;display:flex !important;flex-direction:column !important}" +
-    ".browser-full-view .browser-full-browser{flex:1 !important;min-height:0 !important;position:relative !important}" +
-    ".browser-full-view .browser-full-address-row{flex:none !important}" +
-    ".browser-expanded-backdrop:has(.browser-full-view){display:block !important;position:fixed !important;inset:0 !important;background:transparent !important;pointer-events:none !important}" +
-    ".browser-expanded-backdrop:has(.browser-full-view)>.browser-full-view{pointer-events:auto !important}" +
-    ".photon-plain-browser-img{position:absolute !important;inset:0 !important;width:100% !important;height:100% !important;object-fit:contain !important;background:#0b0e14 !important}";
+    ".browser-full-view:not([hidden]){display:block !important;position:fixed !important;right:0 !important;top:0 !important;bottom:0 !important;left:auto !important;width:680px !important;z-index:30 !important;background:#0b0e14 !important}" +
+    ".browser-full-view:not([hidden]) .browser-full-card{height:100% !important;display:flex !important;flex-direction:column !important}" +
+    ".browser-full-view:not([hidden]) .browser-full-browser{flex:1 !important;min-height:0 !important;position:relative !important}" +
+    ".browser-full-view:not([hidden]) .browser-full-address-row{flex:none !important}" +
+    "body:has(.browser-full-view:not([hidden])){padding-right:680px !important}" +
+    ".browser-expanded-backdrop:has(.browser-full-view:not([hidden])){display:block !important;position:fixed !important;inset:0 !important;background:transparent !important;pointer-events:none !important}" +
+    ".browser-expanded-backdrop:has(.browser-full-view:not([hidden]))>.browser-full-view{pointer-events:auto !important}" +
+    ".photon-plain-browser-img{position:absolute !important;inset:0 !important;width:100% !important;height:100% !important;object-fit:contain !important;background:#0b0e14 !important;touch-action:none !important;cursor:pointer !important}";
   function ensurePlainLayoutStyle() {
     try {
       if (document.getElementById && document.getElementById(PLAIN_LAYOUT_STYLE_ID)) return true;
@@ -153,8 +172,8 @@
         if (mut.type === "attributes") rewriteEl(mut.target);
         else for (var n of mut.addedNodes) {
           if (n.nodeType === 1) {
-            rewriteEl(n);
-            if (n.querySelectorAll) n.querySelectorAll("[src],[href]").forEach(rewriteEl);
+            if (n.tagName === "IMG" || n.tagName === "A") rewriteEl(n);
+            if (n.querySelectorAll) n.querySelectorAll("img,a").forEach(rewriteEl);
           }
         }
       }
@@ -253,6 +272,16 @@
         var sec = els[i].closest ? els[i].closest(".browser-full-view") : null;
         if (!sec) continue;
         if (sec.hasAttribute && sec.hasAttribute("hidden")) {
+          // [hidden] is Electron's intent signal (compact side-panel
+          // flow / closed). Only un-hide when the user has actually
+          // typed a URL into the full-view omnibox — resurrecting the
+          // 680px view over chat in compact flow is the bug this fixes.
+          var omniVal = "";
+          try {
+            var omni = document.querySelector(".browser-full-capsule-input");
+            omniVal = omni && omni.value ? String(omni.value).trim() : "";
+          } catch (e) { /* ignore */ }
+          if (!omniVal) continue;
           sec.removeAttribute("hidden");
           window.__photonTrace.push("plain-unhide-view");
         }
@@ -294,7 +323,13 @@
     for (var i = 0; i < surfaces.length; i++) {
       var surface = surfaces[i];
       try {
-        if (surface.querySelector(".browser-live-view")) continue;
+        if (surface.querySelector(".browser-live-view")) {
+          // Renderer canvas owns the paint again: drop any input
+          // forwarding our (now stale) img may still carry.
+          var staleImg = surface.querySelector("img.photon-plain-browser-img");
+          if (staleImg) detachPlainInput(staleImg);
+          continue;
+        }
         var img = surface.querySelector("img.photon-plain-browser-img");
         if (!img) {
           img = document.createElement("img");
@@ -303,6 +338,22 @@
           surface.appendChild(img);
           window.__photonTrace.push("plain-img-mounted");
         }
+        // Pointer/keyboard forwarding surface (Phase 5 / T5):
+        // focusable, no native drag, no touch scrolling fighting
+        // pointermove, pointer cursor. Inline style duplicates
+        // the layout CSS so the contract holds even if the CSS
+        // rule is stripped; every write is guarded (fake DOMs
+        // may lack style/setAttribute).
+        try {
+          img.tabIndex = 0;
+          img.draggable = false;
+          if (typeof img.setAttribute === "function") {
+            img.setAttribute("tabindex", "0");
+            img.setAttribute("draggable", "false");
+          }
+          if (img.style) { img.style.touchAction = "none"; img.style.cursor = "pointer"; }
+        } catch (e) { /* attrs are progressive enhancement */ }
+        attachPlainInput(img);
         // The expanded section may carry inert (Solid sets
         // inert=!open). CSS un-hides it, but inert would block
         // clicks/typing in a plain tab; clear it on the section
@@ -346,6 +397,10 @@
           window.__photonTrace.push("plain-live-stopped:" + String(value.tabId));
           plainLiveTabId = null;
           plainLastFrameAt = 0;
+          plainFrameW = 0;
+          plainFrameH = 0;
+          resetPlainInputTracking();
+          detachAllPlainInputs();
         }
         return;
       }
@@ -353,6 +408,10 @@
       if (!plainLiveTabId || value.tabId !== plainLiveTabId) return;
       if (!(value.image instanceof Uint8Array) || !(value.image.length > 0)) return;
       if (typeof value.width !== "number" || typeof value.height !== "number") return;
+      // Frame size drives the object-fit:contain letterbox
+      // correction in plainPointFraction (renderer parity).
+      plainFrameW = value.width;
+      plainFrameH = value.height;
       var imgs = plainSurfaceImgs();
       if (!imgs.length) return;
       var url = plainFrameUrl(value.image);
@@ -375,9 +434,367 @@
     var tabId = plainLiveTabId;
     plainLiveTabId = null;
     plainLastFrameAt = 0;
+    plainFrameW = 0;
+    plainFrameH = 0;
+    resetPlainInputTracking();
+    detachAllPlainInputs();
     if (!tabId) return;
     window.__photonTrace.push("plain-live-stop:" + reason);
     invoke("browser:stop-live-view").catch(function () {});
+  }
+  // --- Plain-paint pointer/keyboard forwarding (Phase 5 / T5) ---
+  // The bridge <img> is the only input surface in a plain tab, so
+  // DOM pointer/key events on it are translated to the daemon
+  // live-input contract (browser:send-live-view-input ->
+  // photon.browser.live_input, daemon browser_live_input_script):
+  //   pointer {action:down|up|move|wheel,x,y:0..1 fractions,
+  //            button:left|middle|right,deltaX?,deltaY?}
+  //   key     {action:down|up|char,key,code,text?}
+  //   copy {} / paste {text} / cut {text}
+  // Sends go through the bridge-internal invoke() (same channel
+  // and payload as preload window.openbot.browser.sendLiveViewInput,
+  // which is electron.ipcRenderer.invoke on this same shim) —
+  // the S5 ack above already uses invoke() directly, and it works
+  // before the preload has run. Every send is fire-and-forget
+  // with .catch(()=>{}), mirroring the renderer's send(). In the
+  // Shell this whole block is inert: the tick never mounts the
+  // img there, and plainInputActive() double-guards.
+  // Multi-touch: only the first (primary) pointerdown is tracked,
+  // by pointerId; later fingers are ignored until it lifts.
+  // pointerleave ending a drag (rather than capture-retargeted
+  // moves) follows the task contract; a window pointerup/cancel/
+  // blur safety net still releases a stuck button if the up
+  // happens off-img or the img vanishes mid-drag.
+  function plainIsShellHost() {
+    try {
+      return !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.photonShell);
+    } catch (e) { return false; }
+  }
+  function plainInputActive() {
+    return !!plainLiveTabId && !plainIsShellHost();
+  }
+  function plainSendInput(input) {
+    try {
+      var p = invoke("browser:send-live-view-input", input);
+      if (p && typeof p.catch === "function") p.catch(function () {});
+    } catch (e) { /* input forwarding must never break the host page */ }
+  }
+  function resetPlainInputTracking() {
+    plainPrimaryId = null;
+    plainPrimaryImg = null;
+    plainLastPoint = null;
+    plainCombo = null;
+    plainPendingMove = null;
+    if (plainMoveTimer !== null) {
+      try { clearTimeout(plainMoveTimer); } catch (e) { /* ignore */ }
+      plainMoveTimer = null;
+    }
+  }
+  function plainButtonName(button) {
+    return button === 1 ? "middle" : button === 2 ? "right" : "left";
+  }
+  // Fractional 0..1 coords (daemon viewport space). The img CSS
+  // is object-fit:contain, so when a frame size is known the
+  // letterbox bars are removed first (same correction as the
+  // renderer's BrowserLiveView point()); out-of-rect points are
+  // clamped because a pointerup outside must still release.
+  function plainPointFraction(img, clientX, clientY) {
+    try {
+      if (!img || typeof img.getBoundingClientRect !== "function") return null;
+      if (typeof clientX !== "number" || typeof clientY !== "number") return null;
+      var r = img.getBoundingClientRect();
+      if (!r || !(r.width > 0) || !(r.height > 0)) return null;
+      var left = typeof r.left === "number" ? r.left : (typeof r.x === "number" ? r.x : 0);
+      var top = typeof r.top === "number" ? r.top : (typeof r.y === "number" ? r.y : 0);
+      var x;
+      var y;
+      if (plainFrameW > 0 && plainFrameH > 0) {
+        var scale = Math.min(r.width / plainFrameW, r.height / plainFrameH);
+        var w = plainFrameW * scale;
+        var h = plainFrameH * scale;
+        x = (clientX - left - (r.width - w) / 2) / w;
+        y = (clientY - top - (r.height - h) / 2) / h;
+      } else {
+        x = (clientX - left) / r.width;
+        y = (clientY - top) / r.height;
+      }
+      return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+    } catch (e) { return null; }
+  }
+  function plainPointerId(ev) {
+    return ev && typeof ev.pointerId === "number" ? ev.pointerId : 1;
+  }
+  function plainCancelPendingMove() {
+    plainPendingMove = null;
+    if (plainMoveTimer !== null) {
+      try { clearTimeout(plainMoveTimer); } catch (e) { /* ignore */ }
+      plainMoveTimer = null;
+    }
+  }
+  function plainSendMove(x, y, button) {
+    var now = Date.now();
+    if (now - plainLastMoveAt >= 30) {
+      plainLastMoveAt = now;
+      plainCancelPendingMove();
+      plainSendInput({ type: "pointer", action: "move", x: x, y: y, button: button });
+      return;
+    }
+    // Coalesce: keep only the latest point, flush on a ~30ms tick.
+    plainPendingMove = { x: x, y: y, button: button };
+    if (plainMoveTimer === null) {
+      plainMoveTimer = setTimeout(function () {
+        plainMoveTimer = null;
+        var p = plainPendingMove;
+        plainPendingMove = null;
+        if (!p || !plainInputActive() || plainPrimaryId === null) return;
+        plainLastMoveAt = Date.now();
+        plainSendInput({ type: "pointer", action: "move", x: p.x, y: p.y, button: p.button });
+      }, Math.max(0, 30 - (now - plainLastMoveAt)));
+    }
+  }
+  function plainEndPointer(img, ev) {
+    // Shared up path (pointerup / pointerleave / pointercancel /
+    // window safety net): the up carries its own coords, so it
+    // supersedes any coalesced pending move. Daemon synthesizes
+    // the click side on "up".
+    var pt = plainPointFraction(img, ev && ev.clientX, ev && ev.clientY) || plainLastPoint;
+    plainCancelPendingMove();
+    resetPlainInputTracking();
+    if (pt) plainSendInput({ type: "pointer", action: "up", x: pt.x, y: pt.y, button: plainPrimaryButton });
+  }
+  function plainPointerDown(img, ev) {
+    try {
+      if (!plainInputActive() || !ev) return;
+      if (plainPrimaryId !== null) return; // secondary finger: ignored
+      var pt = plainPointFraction(img, ev.clientX, ev.clientY);
+      if (!pt) return;
+      plainPrimaryId = plainPointerId(ev);
+      plainPrimaryButton = plainButtonName(ev.button);
+      plainPrimaryImg = img;
+      plainLastPoint = pt;
+      plainCancelPendingMove();
+      try { if (typeof img.focus === "function") img.focus(); } catch (e) { /* ignore */ }
+      plainSendInput({ type: "pointer", action: "down", x: pt.x, y: pt.y, button: plainPrimaryButton });
+      if (typeof ev.preventDefault === "function") { try { ev.preventDefault(); } catch (e) { /* ignore */ } }
+    } catch (e) { /* ignore */ }
+  }
+  function plainPointerMove(img, ev) {
+    try {
+      if (!plainInputActive() || !ev) return;
+      if (plainPrimaryId === null || plainPointerId(ev) !== plainPrimaryId) return;
+      var pt = plainPointFraction(img, ev.clientX, ev.clientY);
+      if (!pt) return;
+      plainLastPoint = pt;
+      plainSendMove(pt.x, pt.y, plainPrimaryButton);
+    } catch (e) { /* ignore */ }
+  }
+  function plainPointerUp(img, ev) {
+    try {
+      if (plainPrimaryId === null || !ev || plainPointerId(ev) !== plainPrimaryId) return;
+      if (!plainInputActive()) { resetPlainInputTracking(); return; }
+      plainEndPointer(img, ev);
+    } catch (e) { /* ignore */ }
+  }
+  function plainPointerLeave(img, ev) {
+    try {
+      if (plainPrimaryId === null || !ev || plainPointerId(ev) !== plainPrimaryId) return;
+      if (!plainInputActive()) { resetPlainInputTracking(); return; }
+      plainEndPointer(img, ev);
+    } catch (e) { /* ignore */ }
+  }
+  function plainWheel(img, ev) {
+    try {
+      if (!plainInputActive() || !ev) return;
+      var pt = plainPointFraction(img, ev.clientX, ev.clientY);
+      if (!pt) return;
+      if (typeof ev.preventDefault === "function") { try { ev.preventDefault(); } catch (e) { /* ignore */ } }
+      // Raw deltas; the daemon clamps to +-100000. deltaMode
+      // (line/page) is forwarded unconverted, renderer parity.
+      plainSendInput({
+        type: "pointer", action: "wheel", x: pt.x, y: pt.y, button: "left",
+        deltaX: typeof ev.deltaX === "number" ? ev.deltaX : 0,
+        deltaY: typeof ev.deltaY === "number" ? ev.deltaY : 0,
+      });
+    } catch (e) { /* ignore */ }
+  }
+  // Window safety net (attached once, never removed — it is
+  // inert unless a primary pointer is tracked): an up outside
+  // the img, a pointercancel, or a window blur must not leave
+  // the daemon-side button stuck down.
+  function plainWindowPointerUp(ev) {
+    try {
+      if (plainPrimaryId === null || !ev || plainPointerId(ev) !== plainPrimaryId) return;
+      var img = plainPrimaryImg;
+      var button = plainPrimaryButton;
+      var pt = plainPointFraction(img, ev.clientX, ev.clientY) || plainLastPoint;
+      resetPlainInputTracking();
+      if (!plainInputActive() || !pt) return;
+      plainSendInput({ type: "pointer", action: "up", x: pt.x, y: pt.y, button: button });
+    } catch (e) { /* ignore */ }
+  }
+  function plainWindowBlur() {
+    try {
+      if (plainPrimaryId === null) return;
+      var pt = plainLastPoint;
+      var button = plainPrimaryButton;
+      resetPlainInputTracking();
+      if (!plainInputActive() || !pt) return;
+      plainSendInput({ type: "pointer", action: "up", x: pt.x, y: pt.y, button: button });
+    } catch (e) { /* ignore */ }
+  }
+  function attachPlainWindowInput() {
+    if (plainWindowInputAttached) return;
+    if (typeof window.addEventListener !== "function") return;
+    plainWindowInputAttached = true;
+    try {
+      window.addEventListener("pointerup", plainWindowPointerUp);
+      window.addEventListener("pointercancel", plainWindowPointerUp);
+      window.addEventListener("blur", plainWindowBlur);
+    } catch (e) { /* ignore */ }
+  }
+  function plainClipboardLetter(ev) {
+    try {
+      if (!ev || !(ev.ctrlKey || ev.metaKey)) return null;
+      var k = typeof ev.key === "string" ? ev.key.toLowerCase() : "";
+      return k === "c" || k === "v" || k === "x" ? k : null;
+    } catch (e) { return null; }
+  }
+  function plainSendKey(action, ev) {
+    plainSendInput({
+      type: "key", action: action,
+      key: String((ev && ev.key) || "").slice(0, 64),
+      code: String((ev && ev.code) || "").slice(0, 64),
+    });
+  }
+  function plainReadClipboardText() {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        return navigator.clipboard.readText();
+      }
+    } catch (e) { /* fall through to the key-event fallback */ }
+    return null;
+  }
+  function plainKeyDown(ev) {
+    try {
+      if (!plainInputActive() || !ev) return;
+      var letter = plainClipboardLetter(ev);
+      if (letter) {
+        // Clipboard combos never become key events: Ctrl+C goes
+        // to the daemon copy path (eval selection -> Gtk
+        // clipboard -> copied live-view event); Ctrl+V/X try a
+        // local clipboard read first and only fall back to key
+        // events (which the daemon dispatches but cannot turn
+        // into an insertion — documented limitation) when the
+        // read is unavailable or rejected.
+        if (typeof ev.preventDefault === "function") { try { ev.preventDefault(); } catch (e) { /* ignore */ } }
+        plainCombo = { letter: letter, kind: "clip", code: typeof ev.code === "string" ? ev.code : "" };
+        if (letter === "c") {
+          plainSendInput({ type: "copy" });
+          return;
+        }
+        var pending = plainReadClipboardText();
+        if (!pending || typeof pending.then !== "function") {
+          plainCombo.kind = "fallback";
+          plainSendKey("down", ev);
+          return;
+        }
+        pending.then(function (text) {
+          if (typeof text === "string" && text) {
+            plainSendInput({ type: letter === "v" ? "paste" : "cut", text: text.slice(0, 100000) });
+          }
+          // Empty clipboard text is a no-op (renderer parity).
+        }).catch(function () {
+          // Late fallback: if the keyup already passed, this
+          // down has no matching up — harmless (daemon down/up
+          // only dispatch the DOM event, they never insert).
+          if (plainCombo && plainCombo.letter === letter) plainCombo.kind = "fallback";
+          plainSendKey("down", ev);
+        });
+        return;
+      }
+      // Every other key (incl. Tab/arrows/Space/Enter/Backspace
+      // and browser-shortcut combos) is forwarded and prevented
+      // so the host page never acts on it; the daemon page gets
+      // the key event instead.
+      if (typeof ev.preventDefault === "function") { try { ev.preventDefault(); } catch (e) { /* ignore */ } }
+      plainSendKey("down", ev);
+      // Printable keydown also inserts daemon-side via a char
+      // event (synthetic KeyboardEvent alone inserts nothing).
+      if (typeof ev.key === "string" && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) {
+        plainSendInput({
+          type: "key", action: "char", key: ev.key,
+          code: String(ev.code || "").slice(0, 64), text: ev.key,
+        });
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function plainKeyUp(ev) {
+    try {
+      if (!ev) return;
+      if (plainCombo) {
+        var sameCode = plainCombo.code && ev.code === plainCombo.code;
+        if (sameCode || plainClipboardLetter(ev) === plainCombo.letter) {
+          var wasFallback = plainCombo.kind === "fallback";
+          plainCombo = null;
+          if (typeof ev.preventDefault === "function") { try { ev.preventDefault(); } catch (e) { /* ignore */ } }
+          if (wasFallback && plainInputActive()) plainSendKey("up", ev);
+          return;
+        }
+      }
+      if (!plainInputActive()) return;
+      if (typeof ev.preventDefault === "function") { try { ev.preventDefault(); } catch (e) { /* ignore */ } }
+      plainSendKey("up", ev);
+    } catch (e) { /* ignore */ }
+  }
+  function attachPlainInput(img) {
+    try {
+      if (!img || typeof img.addEventListener !== "function") return;
+      if (plainInputByImg && plainInputByImg.get(img)) return;
+      var rec = [];
+      var on = function (type, handler, opts) {
+        img.addEventListener(type, handler, opts);
+        rec.push([type, handler]);
+      };
+      on("pointerdown", function (ev) { plainPointerDown(img, ev); });
+      on("pointermove", function (ev) { plainPointerMove(img, ev); });
+      on("pointerup", function (ev) { plainPointerUp(img, ev); });
+      on("pointerleave", function (ev) { plainPointerLeave(img, ev); });
+      on("pointercancel", function (ev) { plainPointerUp(img, ev); });
+      on("wheel", function (ev) { plainWheel(img, ev); }, { passive: false });
+      on("keydown", function (ev) { plainKeyDown(ev); });
+      on("keyup", function (ev) { plainKeyUp(ev); });
+      // Renderer parity: no host context menu over the surface
+      // (right-button pointer events still forward above).
+      on("contextmenu", function (ev) {
+        if (plainInputActive() && ev && typeof ev.preventDefault === "function") {
+          try { ev.preventDefault(); } catch (e) { /* ignore */ }
+        }
+      });
+      if (plainInputByImg) plainInputByImg.set(img, rec);
+      attachPlainWindowInput();
+      if (window.__photonTrace.length < 500) window.__photonTrace.push("plain-input-attached");
+    } catch (e) { /* fake DOM without listeners: paint still works */ }
+  }
+  function detachPlainInput(img) {
+    try {
+      if (!img || !plainInputByImg) return;
+      var rec = plainInputByImg.get(img);
+      if (!rec) return;
+      plainInputByImg.delete(img);
+      if (typeof img.removeEventListener === "function") {
+        for (var i = 0; i < rec.length; i++) {
+          try { img.removeEventListener(rec[i][0], rec[i][1]); } catch (e) { /* ignore */ }
+        }
+      }
+      if (plainPrimaryImg === img) resetPlainInputTracking();
+      if (window.__photonTrace.length < 500) window.__photonTrace.push("plain-input-detached");
+    } catch (e) { /* ignore */ }
+  }
+  function detachAllPlainInputs() {
+    try {
+      var imgs = plainSurfaceImgs();
+      for (var i = 0; i < imgs.length; i++) detachPlainInput(imgs[i]);
+    } catch (e) { /* ignore */ }
   }
   function plainBrowserTick() {
     try {
@@ -386,7 +803,7 @@
       // Shell host: photon-shell.py registers this message handler
       // and paints the panel with its native overlay view. Do not
       // start a duplicate daemon live stream there.
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.photonShell) return;
+      if (plainIsShellHost()) return;
       plainUnhideSurfaces();
       var surfaces = plainSurfaces();
       if (!surfaces.length) {
@@ -412,6 +829,9 @@
         plainLiveStartedAt = now;
         plainLastFrameAt = 0;
         plainFrameSeq = -1;
+        plainFrameW = 0;
+        plainFrameH = 0;
+        resetPlainInputTracking();
         window.__photonTrace.push("plain-live-start:" + tabId);
         invoke("browser:start-live-view", { tabId: tabId }).catch(function (e) {
           window.__photonBridgeErrors.push("plain-live-start: " + ((e && e.message) || e));
