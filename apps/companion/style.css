@@ -450,7 +450,7 @@ button, a { font: inherit; color: inherit; }
   .qr-plate { width: clamp(186px, 21vw, 286px); }
   .footbar { padding-top: 8px; padding-bottom: 10px; }
 }
-@media (max-width: 1000px) {
+@media (max-width: 960px) {
   body { overflow-y: auto; }
   .shell { height: auto; min-height: 100dvh; }
   .board { grid-template-columns: 1fr; padding-bottom: 12px; }
