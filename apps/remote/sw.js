@@ -2,7 +2,7 @@
 // Network-first for the shell (so UI updates land on the next load) with a
 // cache fallback when the PC is unreachable. /api/* and the stream are never
 // touched: pairing, capabilities and the live feed always go to the daemon.
-const CACHE = "photon-remote-v3";
+const CACHE = "photon-remote-v4";
 const SHELL = [
   "./",
   "./index.html",

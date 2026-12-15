@@ -19,14 +19,20 @@ as a Photon app. The backend is the daemon's `remote` module
 
 ## Use it
 
-1. On the PC, make sure Photon is serving and `tailscale serve` proxies the
-   daemon port (7420) on your tailnet.
-2. Run `photon remote` (or look at the daemon log) to see the phone URL and
-   the one-time pairing code. The code rotates after every pairing and
-   expires after 10 minutes; 8 wrong tries lock pairing for a minute.
-3. On the phone (same tailnet), open `https://<pc>.<tailnet>.ts.net/apps/remote/`,
-   enter the code, optionally add it to the home screen, and the stream starts.
-   `…/apps/remote/#code=ABC123` skips typing the code.
+1. On the PC, run `photon remote`. It prints a terminal QR and opens the
+   **Remote Companion** window (`apps/companion/`, desktop launcher
+   "Photon Remote Companion"). If tailnet HTTPS isn't proxying the daemon
+   port yet, the window offers a one-click **Enable tailnet HTTPS** button.
+2. Point the phone camera at the QR code. It opens
+   `https://<pc>.<tailnet>.ts.net/apps/remote/#code=ABC123`; the PWA pairs
+   itself with that code and goes straight to the live desktop — nothing to
+   type. A code learned from a link skips the install screen too.
+3. The companion window shows the live stream (phones connected, fps, Mbps,
+   capture pipeline) and the paired phones, each with a two-step **Revoke**
+   that also drops its open stream. The code rotates after every pairing and
+   expires after 10 minutes (the window auto-refreshes it); 8 wrong tries
+   lock pairing for a minute. `photon remote --no-window` prints the code and
+   QR in the terminal only.
 4. In **Settings** pick capture (`xdamage`/`poll`), encoder (`auto`,
    `vaapi-ihd`, `x264`; unavailable ones are greyed with the reason),
    quality (540/720/768), fps (30/60/on change) and latency. Changes restart
@@ -56,3 +62,6 @@ design/screenshot work.
 - `index.html`, `manifest.json`, `icon-*.png` — app shell / PWA install.
 - `sw.js` — network-first shell cache; `/api/*` is never cached.
 - `main.as` — trivial `ping` action (the UI does not depend on it).
+
+The PC companion lives in `apps/companion/` (UI) and
+`scripts/remote-companion.py` (the GTK/WebKit window `photon remote` opens).

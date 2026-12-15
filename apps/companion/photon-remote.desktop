@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Photon Remote Companion
+Name[en]=Photon Remote Companion
+GenericName=Remote Desktop Companion
+Comment=Scan a QR code to control this PC from your phone
+Exec=photon remote --no-qr
+Icon=photon-remote
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;phone;photon;tailscale;qr;
+StartupNotify=true
+StartupWMClass=photon-remote

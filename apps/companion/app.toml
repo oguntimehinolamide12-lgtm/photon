@@ -1,0 +1,3 @@
+name = "Remote Companion"
+entry = "main.as"
+trusted = true

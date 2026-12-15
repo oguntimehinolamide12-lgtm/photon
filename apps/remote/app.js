@@ -1978,9 +1978,12 @@
     }
   }
 
-  async function onPairSubmit() {
+  async function onPairSubmit(opts) {
     const input = $("#pair-code"), btn = $("#pair-btn");
     if (!input || !btn) return;
+    // A code that arrived from the companion's QR (#code=...) means the phone
+    // was just pointed at the PC: skip the install screen and go live.
+    const scanned = !!(opts && opts.scanned);
     const code = input.value.trim().toUpperCase();
     if (code.length !== 6) { toast("Enter the 6-character pairing code"); input.focus(); return; }
     haptic(10);
@@ -2003,6 +2006,7 @@
     applyHostInfo({ ok: true, host: r.data.host, tailnet: r.data.tailnet, display: r.data.display, device: r.data.device });
     toast(`Paired with ${r.data.host}`, 2200);
     state.kbd = false;
+    if (scanned) { startConnect(true); return; }
     showScreen("install");
     echoApp();
   }
@@ -2046,7 +2050,7 @@
       return;
     }
     showScreen("pair"); echoApp();
-    if (code) { $("#pair-code").value = code; onPairSubmit(); }
+    if (code) { $("#pair-code").value = code; onPairSubmit({ scanned: true }); }
   }
 
   /* ───────────────────────── keys + composer ───────────────────────── */

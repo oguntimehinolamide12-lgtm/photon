@@ -7,19 +7,25 @@
 //!   GET  /api/remote/stat            live host telemetry (temps, RAM, net, procs)
 //!   POST /api/remote/input           inject mouse/key/text via xdotool
 //!   GET  /api/remote/ws              WebSocket: H.264 Annex-B down, JSON input up
-//!   GET  /api/remote/pairing         current code (master token only, console)
+//!   GET  /api/remote/pairing         current code + QR SVG (master token only, companion)
 //!   POST /api/remote/pairing/rotate  fresh code (master token only)
+//!   GET  /api/remote/devices         paired devices + streaming state (master)
+//!   POST /api/remote/devices/remove  revoke one device + its live sockets (master)
+//!   POST /api/remote/serve           enable `tailscale serve` for this port (master)
 //!   POST /api/remote/forget          drop this device's cookie + token
 //!
 //! Auth: the master Bearer token (console) or a device cookie minted by pairing.
 //! The cookie is HttpOnly; Secure; SameSite=Strict. Only its SHA-256 is stored
 //! on disk (data/remote-devices.json, 0600).
 
+#[path = "qr.rs"]
+pub mod qr;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -485,6 +491,27 @@ pub fn handle_http(
                 (200, vec![], pairing_json(&st))
             }
         }
+        ("GET", "/api/remote/devices") => {
+            if !master {
+                (401, vec![], err_body("master token required"))
+            } else {
+                (200, vec![], devices_json(&st).to_string())
+            }
+        }
+        ("POST", "/api/remote/devices/remove") => {
+            if !master {
+                (401, vec![], err_body("master token required"))
+            } else {
+                remove_device(&st, body)
+            }
+        }
+        ("POST", "/api/remote/serve") => {
+            if !master {
+                (401, vec![], err_body("master token required"))
+            } else {
+                (200, vec![], enable_serve().to_string())
+            }
+        }
         _ => (404, vec![], err_body("not found")),
     };
     let _ = query;
@@ -492,18 +519,140 @@ pub fn handle_http(
 }
 
 fn pairing_json(st: &RemoteState) -> String {
+    // An expired code is replaced on the next poll, so the companion window
+    // and the printed QR never show a dead code.
+    let expired = {
+        let p = st.pairing.lock().unwrap_or_else(|e| e.into_inner());
+        p.expires_at <= now_secs() && p.locked_until <= now_secs()
+    };
+    if expired {
+        rotate_code(st);
+    }
     let p = st.pairing.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_secs();
     let tail = tailnet_host();
     let url = if tail.is_empty() { String::new() } else { format!("https://{}/apps/remote/", tail) };
+    let pair_url = if url.is_empty() { String::new() } else { format!("{}#code={}", url, p.code) };
+    let qr = if pair_url.is_empty() {
+        Value::Null
+    } else {
+        match qr::encode(&pair_url) {
+            Some(q) => json!({
+                "svg": q.svg(3, "#17120f", "#fbf6ef"),
+                "size": q.size,
+                "version": q.version,
+                "modules": q.modules.len(),
+                "dark": q.modules.iter().filter(|&&m| m).count(),
+            }),
+            None => Value::Null,
+        }
+    };
     json!({
+        "ok": true,
         "code": p.code,
         "expires_in": p.expires_at.saturating_sub(now),
+        "ttl": PAIR_TTL_SECS,
         "url": url,
+        "pair_url": pair_url,
+        "qr": qr,
         "tailnet": tail,
+        "host": host_name(),
+        "serve": serve_ok(false),
         "devices": st.devices.lock().map(|d| d.len()).unwrap_or(0),
     })
     .to_string()
+}
+
+/// Is `tailscale serve` proxying this daemon's port on the tailnet? Cached for a few seconds.
+fn serve_ok(force: bool) -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if !force {
+        if let Ok(g) = CACHE.lock() {
+            if let Some((at, v)) = *g {
+                if at.elapsed() < Duration::from_secs(5) {
+                    return v;
+                }
+            }
+        }
+    }
+    let port = port_hint().to_string();
+    let v = Command::new("tailscale")
+        .args(["serve", "status"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&port))
+        .unwrap_or(false);
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), v));
+    }
+    v
+}
+
+fn enable_serve() -> Value {
+    if serve_ok(true) {
+        return json!({"ok": true, "served": true, "message": "Tailnet HTTPS is already proxying this PC."});
+    }
+    let port = port_hint().to_string();
+    let out = Command::new("tailscale").args(["serve", "--bg", &port]).output();
+    let served = serve_ok(true);
+    match out {
+        Ok(_) if served => json!({"ok": true, "served": true, "message": "Tailnet HTTPS enabled for this PC."}),
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            json!({"ok": false, "served": false, "message": if msg.is_empty() { "tailscale serve did not start".to_string() } else { msg }})
+        }
+        Err(e) => json!({"ok": false, "served": false, "message": format!("could not run tailscale: {}", e)}),
+    }
+}
+
+fn devices_json(st: &RemoteState) -> Value {
+    let live: Vec<String> = st
+        .clients_v
+        .lock()
+        .map(|c| c.iter().filter(|h| !h.is_closed()).filter_map(|h| h.device.clone()).collect())
+        .unwrap_or_default();
+    let devices = st.devices.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<Value> = devices
+        .iter()
+        .map(|(k, d)| {
+            json!({
+                "id": k,
+                "name": d.name,
+                "created": d.created,
+                "last_seen": d.last_seen,
+                "streaming": live.iter().any(|x| x == k),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b["created"].as_u64().cmp(&a["created"].as_u64()));
+    json!({"ok": true, "devices": list, "streaming": live.len(), "clients": live.len()})
+}
+
+fn remove_device(st: &RemoteState, body: &str) -> (u16, Vec<String>, String) {
+    let id = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    let removed = {
+        let mut devices = st.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let r = devices.remove(&id).is_some();
+        if r {
+            save_devices(&st.dir, &devices);
+        }
+        r
+    };
+    if !removed {
+        return (404, vec![], err_body("no such device"));
+    }
+    // Revoke live sockets that authenticated with this device's cookie.
+    if let Ok(clients) = st.clients_v.lock() {
+        for h in clients.iter() {
+            if h.device.as_deref() == Some(id.as_str()) {
+                h.closed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    eprintln!("remote: removed device {} ({} device(s) now)", &id[..8.min(id.len())], st.devices.lock().map(|d| d.len()).unwrap_or(0));
+    (200, vec![], devices_json(st).to_string())
 }
 
 fn rotate_code(st: &RemoteState) {
@@ -1358,6 +1507,8 @@ struct ClientHandle {
     cfg: Mutex<CaptureCfg>,
     await_idr: std::sync::atomic::AtomicBool,
     closed: std::sync::atomic::AtomicBool,
+    /// SHA-256 of the device cookie this socket authenticated with (None = master token).
+    device: Option<String>,
 }
 
 impl ClientHandle {
@@ -1899,6 +2050,7 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
         cfg: Mutex::new(default_cfg.clone()),
         await_idr: std::sync::atomic::AtomicBool::new(true),
         closed: std::sync::atomic::AtomicBool::new(false),
+        device: device_from_headers(headers, &st),
     });
     if let Ok(mut clients) = st.clients_v.lock() {
         clients.push(handle.clone());
@@ -2001,36 +2153,155 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
 }
 
 
-/// `photon remote` — show the pairing URL and code written by the running daemon.
-pub fn print_pairing(dir: &PathBuf) {
-    let path = dir.join("remote-pairing.json");
-    let v = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    println!("Photon Remote");
-    match v {
-        Some(v) => {
-            let exp = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(0);
-            let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            println!("  Open on your phone: {}", url);
-            println!("  Pairing code:       {}", code);
-            if exp > 0 {
-                println!("  Code valid for:     {} min", (exp + 59) / 60);
-            } else {
-                println!("  Code expired — open the phone page or rotate it from the Photon console.");
-            }
-            let devices = load_devices(dir).len();
-            println!("  Paired devices:     {}", devices);
-            if !tailnet_host().is_empty() && url.starts_with("https://") {
-                let sv = Command::new("tailscale").args(["serve", "status"]).output();
-                let served = sv.map(|o| String::from_utf8_lossy(&o.stdout).contains("7420")).unwrap_or(false);
-                if !served {
-                    println!("  Note: tailscale serve is not proxying port 7420 yet. Run:");
-                    println!("        tailscale serve --bg {}   (or tailscale serve --bg http://127.0.0.1:{})", 7420, 7420);
-                }
+/// Ask the running daemon for the live pairing state (rotates an expired code,
+/// includes the QR SVG). Falls back to None when the daemon is not reachable.
+fn fetch_pairing_live(dir: &PathBuf) -> Option<Value> {
+    let meta: Value = serde_json::from_str(&fs::read_to_string(dir.join("daemon.json")).ok()?).ok()?;
+    let token = meta.get("token")?.as_str()?.to_string();
+    let port = meta.get("port").and_then(|p| p.as_u64()).unwrap_or(port_hint() as u64);
+    let res = ureq::get(&format!("http://127.0.0.1:{}/api/remote/pairing", port))
+        .set("Authorization", &format!("Bearer {}", token))
+        .timeout(Duration::from_secs(2))
+        .call()
+        .ok()?;
+    let v: Value = serde_json::from_str(&res.into_string().ok()?).ok()?;
+    if v.get("ok").and_then(|o| o.as_bool()) == Some(true) { Some(v) } else { None }
+}
+
+/// Locate remote-companion.py: env override, the install prefix
+/// (<prefix>/share/photon/), or the repo checkout next to target/.
+fn find_companion_script() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PHOTON_COMPANION_SCRIPT") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    if let Some(prefix) = exe.parent().and_then(|b| b.parent()) {
+        let p = prefix.join("share/photon/remote-companion.py");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for anc in exe.ancestors().skip(1) {
+        let p = anc.join("scripts/remote-companion.py");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn uid() -> u32 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| t.lines().find(|l| l.starts_with("Uid:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()))
+        .unwrap_or(1000)
+}
+
+/// Detached GTK/WebKit companion window pointing at http://127.0.0.1:<port>/apps/companion/.
+pub fn open_companion(dir: &PathBuf) -> bool {
+    let Some(script) = find_companion_script() else {
+        return false;
+    };
+    let port = fs::read_to_string(dir.join("daemon.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
+        .unwrap_or(port_hint() as u64);
+    let url = format!("http://127.0.0.1:{}/apps/companion/", port);
+    let mut cmd = Command::new("setsid");
+    cmd.arg("python3")
+        .arg(&script)
+        .arg("--url")
+        .arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Launched from a non-graphical shell (SSH, cron, agent): point GTK at the
+    // logged-in desktop session of this user.
+    let missing = |k: &str| std::env::var(k).map(|v| v.is_empty()).unwrap_or(true);
+    let rt = format!("/run/user/{}", uid());
+    if missing("DISPLAY") {
+        cmd.env("DISPLAY", ":0");
+        if missing("XAUTHORITY") {
+            let xa = format!("{}/gdm/Xauthority", rt);
+            if std::path::Path::new(&xa).is_file() {
+                cmd.env("XAUTHORITY", xa);
             }
         }
-        None => {
-            println!("  No pairing info yet — start `photon serve` first (it writes data/remote-pairing.json).");
+    }
+    if missing("XDG_RUNTIME_DIR") && std::path::Path::new(&rt).is_dir() {
+        cmd.env("XDG_RUNTIME_DIR", &rt);
+        if missing("DBUS_SESSION_BUS_ADDRESS") {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", rt));
+        }
+    }
+    cmd.spawn().map(|_| true).unwrap_or(false)
+}
+
+/// `photon remote` — print the pairing URL, code and terminal QR, and open the
+/// PC companion window (unless --no-window / PHOTON_REMOTE_NO_WINDOW).
+pub fn print_pairing(dir: &PathBuf) {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let no_window = args.iter().any(|a| a == "--no-window")
+        || std::env::var("PHOTON_REMOTE_NO_WINDOW").map(|v| !v.is_empty()).unwrap_or(false);
+    let no_qr = args.iter().any(|a| a == "--no-qr");
+
+    // Prefer the live daemon state (fresh code, auto-rotate); fall back to the file.
+    let live = fetch_pairing_live(dir);
+    let file: Option<Value> = fs::read_to_string(dir.join("remote-pairing.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+    println!("Photon Remote");
+    if live.is_none() && file.is_none() {
+        println!("  No pairing info yet — start `photon serve` first (it writes data/remote-pairing.json).");
+        return;
+    }
+    let v = live.clone().or(file);
+    let v = v.unwrap_or(Value::Null);
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let left = if v.get("expires_in").is_some() {
+        v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(0)
+    } else {
+        v.get("expires_at").and_then(|x| x.as_u64()).unwrap_or(0).saturating_sub(now_secs())
+    };
+    let devices = v
+        .get("devices")
+        .map(|d| d.as_u64().map(|n| n as usize).or_else(|| d.as_array().map(|a| a.len())).unwrap_or_else(|| load_devices(dir).len()))
+        .unwrap_or(0);
+    if live.is_none() {
+        println!("  (daemon not reachable on port {} — showing the last code written to disk)", port_hint());
+    }
+    println!("  Open on your phone: {}", url);
+    println!("  Pairing code:       {}", code);
+    if left > 0 {
+        println!("  Code valid for:     {} min", (left + 59) / 60);
+    } else {
+        println!("  Code expired — ask the companion window or the phone page for a fresh one.");
+    }
+    println!("  Paired devices:     {}", devices);
+    let served = v.get("serve").and_then(|x| x.as_bool()).unwrap_or_else(|| serve_ok(false));
+    if !tailnet_host().is_empty() && url.starts_with("https://") && !served {
+        println!("  Note: tailscale serve is not proxying port {} yet. Run:", port_hint());
+        println!("        tailscale serve --bg {}   (or press Enable in the companion window)", port_hint());
+    }
+    if !no_qr && std::io::stdout().is_terminal() && !url.is_empty() && !code.is_empty() {
+        let pair_url = format!("{}#code={}", url, code);
+        if let Some(q) = qr::encode(&pair_url) {
+            println!();
+            print!("{}", q.terminal());
+            println!();
+        }
+    }
+    if !no_window {
+        if open_companion(dir) {
+            println!("  Companion window:   opening on this PC — scan its QR code with your phone");
+        } else {
+            println!(
+                "  Companion window:   unavailable here (needs python3 + WebKitGTK). Open http://127.0.0.1:{}/apps/companion/ in a browser.",
+                port_hint()
+            );
         }
     }
 }
