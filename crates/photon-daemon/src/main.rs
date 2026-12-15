@@ -27,6 +27,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod remote;
+
 const DEFAULT_PORT: u16 = 7420;
 
 fn port() -> u16 {
@@ -437,6 +439,7 @@ fn main() {
             );
         }
         Some("doctor") => doctor(),
+        Some("remote") => remote::print_pairing(&data_dir()),
         Some("new") => scaffold_app(args.get(2)),
         Some("eval") => {
             let source = args[2..].join(" ");
@@ -631,6 +634,7 @@ fn serve() {
         &dir,
         &json!({ "token": token, "port": port, "pid": std::process::id() }),
     );
+    let _remote = remote::init(dir.clone());
     let store = Arc::new(Store::open(&dir.join("photon.db")).expect("open store"));
     // Orphan sweep: sessions left Running/Blocked by a previous daemon
     // lifetime can never resume (their processes are gone). Transition
@@ -814,6 +818,8 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
                 .map(|(name, _)| name)
                 .unwrap_or(&h);
             matches!(bare, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+                || ((path.starts_with("/apps/remote") || path.starts_with("/api/remote/"))
+                    && remote::host_allowed(bare))
                 || (team_lan_enabled()
                     && (path.starts_with("/api/team/v1/")
                         || path.starts_with("/apps/teamapp")))
@@ -880,6 +886,14 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
         } else {
             handle_sse(stream, &ctx, &path, &query, &headers);
         }
+        return;
+    }
+
+    // Photon Remote (app-scoped remote desktop): own cookie auth, raw
+    // WebSocket upgrade, /proc telemetry. Must run before the generic
+    // master/scoped token gate in route().
+    if path.starts_with("/api/remote/") {
+        remote::handle_http(stream, &method, &path, &query, &body_text, &headers, &ctx.token);
         return;
     }
 

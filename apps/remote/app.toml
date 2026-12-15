@@ -1,0 +1,6 @@
+name = "Remote"
+entry = "main.as"
+# The PWA never holds the daemon master token: pairing is an app-scoped
+# exchange handled by /api/remote/pair (cookie), so the strict app CSP
+# (external script/style only) is the right boundary.
+trusted = false

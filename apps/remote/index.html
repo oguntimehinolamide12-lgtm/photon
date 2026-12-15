@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0c0e">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Photon Remote</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3h-6A3.5 3.5 0 0 0 3 6.5v6A2.5 2.5 0 0 0 5.5 15"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M4.5 12.5l5 5 10-11"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M5.5 9.5L12 16l6.5-6.5"/></symbol>
+  <symbol id="i-pointer" viewBox="0 0 24 24"><path d="M5.5 3.5l5.2 15.2 2.4-6 6-2.4z"/><path d="M13.2 13.2l5 5"/></symbol>
+  <symbol id="i-tap" viewBox="0 0 24 24"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V11"/><path d="M12 9.5a1.5 1.5 0 0 1 3 0V11"/><path d="M15 10.5a1.5 1.5 0 0 1 3 0V15a6 6 0 0 1-6 6h-1.2a5 5 0 0 1-4-2L4 14.5a1.6 1.6 0 0 1 2.5-2l2.5 2.3"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M7 14h10"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2.5 12h4l2.5-6.5 5 13 2.5-6.5h5"/></symbol>
+  <symbol id="i-backspace" viewBox="0 0 24 24"><path d="M9 5.5h10.5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9L2.5 12z"/><path d="M12 9.5l5 5M17 9.5l-5 5"/></symbol>
+  <symbol id="i-enter" viewBox="0 0 24 24"><path d="M20 5v7.5a3.5 3.5 0 0 1-3.5 3.5H5"/><path d="M9 11.5L4.5 16 9 20.5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7.5 3v6c0 4.3-3 7.6-7.5 9-4.5-1.4-7.5-4.7-7.5-9V6z"/><path d="M8.8 12.2l2.3 2.3 4.3-4.8"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></symbol>
+  <symbol id="i-cloud-off" viewBox="0 0 24 24"><path d="M4 4l16 16"/><path d="M8.2 6.6A6 6 0 0 1 17.6 9a4.5 4.5 0 0 1 3.7 6"/><path d="M18.4 18.5H7a4.2 4.2 0 0 1-1.2-8.2"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.8l9.2 16H2.8z"/><path d="M12 10v4.2M12 17.2h.01"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v4.5h-4.5"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2.5"/><path d="M8.5 20h7M12 16.5V20"/></symbol>
+  <symbol id="i-monitor-off" viewBox="0 0 24 24"><path d="M9 4h8.5A2.5 2.5 0 0 1 20 6.5v7M16 16.5H4.5A2.5 2.5 0 0 1 2 14V6.5A2.5 2.5 0 0 1 4 4.1"/><path d="M8.5 20h7M12 16.5V20M3.5 3.5l17 17"/></symbol>
+  <symbol id="i-power-off" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.8 6.6a8 8 0 1 0 10.4 0"/></symbol>
+  <symbol id="i-wifi-off" viewBox="0 0 24 24"><path d="M3.5 3.5l17 17"/><path d="M5 12.5a10 10 0 0 1 4-2.3M12 9c2.4 0 4.7.9 6.4 2.4"/><path d="M8.2 16a5.5 5.5 0 0 1 6.5-.7M12 19.5h.01"/><path d="M2.5 8.6A15 15 0 0 1 7 6M12 5c3.4 0 6.6 1.2 9.1 3.4"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 4.5H4.5V9M15 4.5h4.5V9M9 19.5H4.5V15M15 19.5h4.5V15"/></symbol>
+  <symbol id="i-install" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><path d="M12 7v7M9 11l3 3 3-3"/></symbol>
+</svg>
+
+<div class="backdrop" aria-hidden="true"></div>
+
+<main class="stage-wrap" id="stage-wrap">
+  <div class="phone" id="phone">
+    <div class="device-status" aria-hidden="true">
+      <span id="clock">14:42</span>
+      <span class="ds-notch"></span>
+      <span class="ds-icons">
+        <svg viewBox="0 0 16 12" class="ds-sig"><rect x="0" y="8" width="2.6" height="4" rx=".6"/><rect x="4.4" y="5.5" width="2.6" height="6.5" rx=".6"/><rect x="8.8" y="3" width="2.6" height="9" rx=".6"/><rect x="13.2" y=".5" width="2.6" height="11.5" rx=".6"/></svg>
+        <svg viewBox="0 0 16 12" class="ds-sig"><path d="M8 11.2l-2-2.4a3.1 3.1 0 0 1 4 0zM8 6.3a6 6 0 0 0-4.2 1.7L2.4 6.5a8.2 8.2 0 0 1 11.2 0l-1.4 1.5A6 6 0 0 0 8 6.3z"/></svg>
+        <svg viewBox="0 0 26 12" class="ds-bat"><rect x=".8" y=".8" width="21" height="10.4" rx="3" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="3" y="3" width="14.5" height="6" rx="1.4"/><rect x="23" y="4" width="2" height="4" rx="1"/></svg>
+      </span>
+    </div>
+
+    <div class="app" id="app" data-mode="trackpad">
+
+      <!-- ───────────── Pair ───────────── -->
+      <section class="screen screen-pair" data-screen="pair" aria-labelledby="pair-title">
+        <div class="pair-top">
+          <div class="brand-row"><img src="icon-192.png" alt="" class="brand-glyph"><span>Photon Remote</span></div>
+        </div>
+        <div class="pair-hero">
+          <p class="eyebrow"><span class="pulse-dot"></span>Your tailnet · no cloud relay</p>
+          <h1 id="pair-title">Your PC,<br>in your pocket.</h1>
+          <p class="lede">A live stream of your desktop, straight from your own machine. Nothing public, no accounts.</p>
+        </div>
+        <div class="card pair-card">
+          <label class="field-label" for="pc-address">PC address</label>
+          <div class="address-row">
+            <code id="pc-address">kyouka-v2.tail3f0e29.ts.net</code>
+            <button class="icon-btn icon-btn-quiet" id="copy-address" type="button" aria-label="Copy PC address"><svg class="i"><use href="#i-copy"/></svg></button>
+          </div>
+          <label class="field-label" for="pair-code">Pairing code</label>
+          <input id="pair-code" class="code-input" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="6" value="" placeholder="ABC123" aria-describedby="pair-hint">
+          <p id="pair-hint" class="hint">Run photon remote on your PC to show its one-time pairing code.</p>
+          <button class="btn btn-primary btn-block" id="pair-btn" type="button">Pair device</button>
+        </div>
+        <ul class="trust-row" aria-label="Privacy">
+          <li><svg class="i"><use href="#i-shield"/></svg><span>Tailnet only</span></li>
+          <li><svg class="i"><use href="#i-lock"/></svg><span>WireGuard</span></li>
+          <li><svg class="i"><use href="#i-cloud-off"/></svg><span>No relay</span></li>
+        </ul>
+      </section>
+
+      <!-- ───────────── Install ───────────── -->
+      <section class="screen screen-install" data-screen="install" aria-labelledby="install-title" hidden>
+        <div class="center-col install-col">
+          <img src="icon-192.png" alt="" class="install-icon">
+          <h1 id="install-title">Add Remote to your home screen</h1>
+          <p class="lede center">Opens full screen, no browser bars, straight into your PC.</p>
+          <div class="card steps-card">
+            <ol class="steps">
+              <li><span class="step-num">1</span><div><b>Tap the Chrome menu</b><span>The ⋮ button, top right of the browser</span></div></li>
+              <li><span class="step-num">2</span><div><b>Add to Home screen</b><span>Then confirm with Add</span></div></li>
+              <li><span class="step-num">3</span><div><b>Open Remote</b><span>It launches without the address bar</span></div></li>
+            </ol>
+          </div>
+          <div class="actions-col">
+            <button class="btn btn-primary btn-block" id="install-btn" type="button"><svg class="i"><use href="#i-install"/></svg>Add to home screen</button>
+            <button class="btn btn-ghost btn-block" id="install-skip" type="button">Not now</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ───────────── Connecting ───────────── -->
+      <section class="screen screen-connect" data-screen="connect" aria-labelledby="connect-title" hidden>
+        <div class="center-col connect-col">
+          <div class="radar" aria-hidden="true">
+            <span class="radar-ring"></span><span class="radar-ring"></span>
+            <img src="icon-192.png" alt="" class="radar-core">
+          </div>
+          <h1 id="connect-title">Connecting to <span class="mono">kyouka-v2</span></h1>
+          <p class="lede center">Waking the live stream on your PC.</p>
+          <ul class="conn-steps" aria-label="Connection progress">
+            <li class="done"><span class="cs-ico"><svg class="i"><use href="#i-check"/></svg></span><span>Tailnet route</span><em class="mono">100.113.170.57</em></li>
+            <li class="done"><span class="cs-ico"><svg class="i"><use href="#i-check"/></svg></span><span>Photon daemon</span><em>ready</em></li>
+            <li class="active"><span class="cs-ico cs-spin"></span><span>Starting live stream</span><em>60 fps</em></li>
+          </ul>
+          <button class="btn btn-ghost" id="connect-cancel" type="button">Cancel</button>
+        </div>
+      </section>
+
+      <!-- ───────────── Live ───────────── -->
+      <section class="screen screen-live" data-screen="live" aria-label="Live desktop" hidden>
+        <div class="live-layout" id="live-layout">
+          <div class="pad-layer" id="pad-layer" aria-hidden="true">
+            <div class="pad-hint" id="pad-hint">
+              <svg class="i"><use href="#i-pointer"/></svg>
+              <b>Whole screen is the trackpad</b>
+              <span>Drag anywhere · tap to click · two fingers to scroll</span>
+            </div>
+          </div>
+
+          <header class="topbar">
+            <div class="status-pill" id="status-pill" role="status">
+              <span class="sdot" aria-hidden="true"></span>
+              <span id="status-text">Live</span>
+              <span class="status-meta"><span id="status-meta">60 fps</span><span class="status-bw" id="status-bw"> · 0.6 Mbps</span></span>
+            </div>
+            <div class="topbar-actions">
+              <button class="mode-btn" id="mode-btn" type="button" aria-label="Switch between trackpad and direct touch">
+                <svg class="i"><use id="mode-icon" href="#i-pointer"/></svg><span id="mode-label">Trackpad</span>
+              </button>
+              <button class="icon-btn" id="monitor-btn" type="button" aria-label="PC monitor"><svg class="i"><use href="#i-monitor"/></svg></button>
+              <button class="icon-btn" id="settings-btn" type="button" aria-label="Stream settings"><svg class="i"><use href="#i-sliders"/></svg></button>
+            </div>
+          </header>
+
+          <div class="stage" id="stage">
+            <canvas id="feed" width="1366" height="768" aria-label="Live desktop feed"></canvas>
+            <span class="stage-chip demo-chip">Demo feed</span>
+            <span class="stage-chip meta-chip" id="stage-meta">1280×720 · VAAPI iHD</span>
+            <span class="stage-chip hint-chip" id="hint-chip">Tap to click · pinch to zoom</span>
+            <span class="stage-chip zoom-chip" id="zoom-chip" hidden>1.6×</span>
+            <button class="zoom-reset" id="zoom-reset" type="button" hidden>Reset zoom</button>
+            <div class="reconnect-scrim" id="reconnect-scrim" hidden>
+              <div class="reconnect-card">
+                <span class="spinner" aria-hidden="true"></span>
+                <b>Stream dropped</b>
+                <span>Trying to reach kyouka-v2 again. Your desktop hasn't changed.</span>
+                <div class="row">
+                  <button class="btn btn-primary btn-sm" id="retry-btn" type="button">Retry now</button>
+                  <button class="btn btn-ghost btn-sm" id="disconnect-btn" type="button">Disconnect</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer" id="composer" hidden>
+            <input id="composer-input" class="composer-input" type="text" placeholder="Type on your PC…" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="Text to type on the PC">
+            <button class="key key-accent" id="send-btn" type="button" aria-label="Send Return"><svg class="i"><use href="#i-enter"/></svg></button>
+            <button class="icon-btn" id="composer-close" type="button" aria-label="Close keyboard"><svg class="i"><use href="#i-chevron-down"/></svg></button>
+          </div>
+
+          <div class="keybar" id="keybar" role="toolbar" aria-label="Shortcut keys">
+            <div class="keyrow keyrow-mods">
+              <button class="key mod" data-mod="Ctrl" type="button">Ctrl</button>
+              <button class="key mod" data-mod="Alt" type="button">Alt</button>
+              <button class="key mod" data-mod="Shift" type="button">Shift</button>
+              <button class="key mod" data-mod="Super" type="button">Super</button>
+            </div>
+            <div class="keyrow keyrow-keys">
+              <button class="key key-kbd" data-key="keyboard" type="button" aria-label="Toggle keyboard"><svg class="i"><use href="#i-keyboard"/></svg></button>
+              <button class="key" data-key="Tab" type="button">Tab</button>
+              <button class="key" data-key="Esc" type="button">Esc</button>
+              <button class="key" data-key="Enter" type="button" aria-label="Enter"><svg class="i"><use href="#i-enter"/></svg></button>
+              <button class="key" data-key="Backspace" type="button" aria-label="Backspace"><svg class="i"><use href="#i-backspace"/></svg></button>
+            </div>
+          </div>
+
+          <div class="fake-kb" id="fake-kb" aria-label="Keyboard"></div>
+        </div>
+      </section>
+
+      <!-- ───────────── Offline ───────────── -->
+      <section class="screen screen-offline" data-screen="offline" aria-labelledby="offline-title" hidden>
+        <div class="center-col offline-col">
+          <div class="state-icon"><svg class="i"><use id="offline-icon" href="#i-monitor-off"/></svg></div>
+          <h1 id="offline-title">PC is offline</h1>
+          <p class="lede center" id="offline-body">kyouka-v2 isn't reachable on your tailnet right now. Check that the PC is awake and Tailscale is connected.</p>
+          <div class="actions-col">
+            <button class="btn btn-primary btn-block" id="offline-retry" type="button"><svg class="i"><use href="#i-refresh"/></svg>Try again</button>
+            <button class="btn btn-ghost btn-block" id="offline-pair" type="button">Pair a different PC</button>
+          </div>
+          <p class="footnote" id="offline-foot">kyouka-v2 · last seen 2 min ago</p>
+        </div>
+      </section>
+
+      <!-- ───────────── Sheets ───────────── -->
+      <div class="scrim" id="scrim"></div>
+
+      <section class="sheet" id="sheet-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title" aria-hidden="true">
+        <div class="sheet-grab" aria-hidden="true"></div>
+        <header class="sheet-head">
+          <div><h2 id="settings-title">Stream settings</h2><p>Saved on this phone · applies to this device</p></div>
+          <button class="icon-btn sheet-close" type="button" data-close aria-label="Close settings"><svg class="i"><use href="#i-close"/></svg></button>
+        </header>
+        <div class="sheet-body" id="settings-body"></div>
+        <footer class="sheet-foot">
+          <button class="btn btn-ghost btn-sm" id="settings-reset" type="button">Reset to auto</button>
+          <button class="btn btn-primary btn-sm" type="button" data-close>Done</button>
+        </footer>
+      </section>
+
+      <section class="sheet sheet-monitor" id="sheet-monitor" role="dialog" aria-modal="true" aria-labelledby="mon-title" aria-hidden="true">
+        <div class="sheet-grab" aria-hidden="true"></div>
+        <header class="sheet-head">
+          <div><h2 id="mon-title">This PC</h2><p id="mon-sub">kyouka-v2 · live host readings</p></div>
+          <span class="tag tag-demo">Demo data</span>
+          <button class="icon-btn sheet-close" type="button" data-close aria-label="Close monitor"><svg class="i"><use href="#i-close"/></svg></button>
+        </header>
+        <div class="tabs" role="tablist" aria-label="Monitor view">
+          <button class="tab active" type="button" role="tab" data-tab="pc" aria-selected="true"><svg class="i"><use href="#i-monitor"/></svg>This PC</button>
+          <button class="tab" type="button" role="tab" data-tab="stream" aria-selected="false"><svg class="i"><use href="#i-activity"/></svg>Stream</button>
+        </div>
+        <div class="sheet-body sheet-body-diag">
+          <div class="tab-panel" id="panel-pc">
+            <div class="stat-grid">
+              <div class="stat stat-pc stat-hero">
+                <span class="stat-k">CPU temp</span>
+                <span class="stat-v" id="p-cpu-temp">56<i>°C</i></span>
+                <div class="meter"><span id="p-cpu-meter" style="width:56%"></span></div>
+                <span class="stat-sub" id="p-cpu-sub">4 cores · 34% load</span>
+              </div>
+              <div class="stat stat-pc">
+                <span class="stat-k">GPU temp</span>
+                <span class="stat-v" id="p-gpu-temp">48<i>°C</i></span>
+                <div class="meter meter-aqua"><span id="p-gpu-meter" style="width:44%"></span></div>
+                <span class="stat-sub" id="p-gpu-sub">Intel UHD · 21% load</span>
+              </div>
+              <div class="stat stat-pc">
+                <span class="stat-k">Memory</span>
+                <span class="stat-v" id="p-ram">5.8<i>/ 7.7 GB</i></span>
+                <div class="meter"><span id="p-ram-meter" style="width:75%"></span></div>
+                <span class="stat-sub" id="p-ram-sub">1.9 GB available</span>
+              </div>
+              <div class="stat stat-pc">
+                <span class="stat-k">Network speed</span>
+                <span class="net-v"><span class="stat-v" id="p-down">4.2<i>MB/s ↓</i></span><span class="stat-v stat-v-sm" id="p-up">0.6<i>MB/s ↑</i></span></span>
+                <span class="stat-sub" id="p-net-sub">Wi-Fi · 866 Mbps link</span>
+              </div>
+            </div>
+            <div class="proc-card">
+              <div class="proc-head"><span>Running programs</span><span id="p-proc-count">7 · by memory</span></div>
+              <ul class="proc-list" id="p-proc-list"></ul>
+            </div>
+          </div>
+          <div class="tab-panel tab-panel-stream" id="panel-stream" hidden>
+            <div class="stat-grid">
+            <div class="stat stat-hero"><span class="stat-k">Frame rate</span><span class="stat-v" id="d-fps">60.0<i>fps</i></span></div>
+            <div class="stat"><span class="stat-k">Bitrate</span><span class="stat-v" id="d-bitrate">0.62<i>Mbps</i></span></div>
+            <div class="stat"><span class="stat-k">Glass to glass</span><span class="stat-v" id="d-latency">42<i>ms</i></span></div>
+            <div class="stat"><span class="stat-k">Dropped frames</span><span class="stat-v ok" id="d-dropped">0</span></div>
+            </div>
+            <div class="spark-card">
+            <div class="spark-head"><span>Bitrate</span><span id="d-spark-label">last 60 s</span></div>
+            <canvas id="spark" width="640" height="120" aria-label="Bitrate over the last 60 seconds"></canvas>
+            </div>
+            <dl class="kv">
+            <div><dt>Encoder</dt><dd id="d-encoder">VAAPI iHD · H.264</dd></div>
+            <div><dt>Capture</dt><dd id="d-capture">XDamage · event-driven</dd></div>
+            <div><dt>Transport</dt><dd id="d-transport">WebSocket · WebCodecs</dd></div>
+            <div><dt>Resolution</dt><dd id="d-resolution">1280 × 720</dd></div>
+            <div><dt>Latency mode</dt><dd id="d-latencymode">Low latency · no lookahead</dd></div>
+            <div><dt>Send queue</dt><dd id="d-queue">0 frames</dd></div>
+            <div><dt>Screen wake lock</dt><dd id="d-wake" class="ok">Active</dd></div>
+            </dl>
+          </div>
+        </div>
+        <footer class="sheet-foot">
+          <button class="btn btn-ghost btn-sm" id="mon-copy" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy report</button>
+          <button class="btn btn-primary btn-sm" type="button" data-close>Close</button>
+        </footer>
+      </section>
+
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <aside class="preview-dock" id="preview-dock" aria-label="Screen preview switcher">
+    <header class="dock-head">
+      <div class="dock-title">Remote <span>UI prototype</span></div>
+      <span class="tag tag-demo">Stream simulated</span>
+    </header>
+    <p class="dock-note">Every screen and state of the PWA. Click one to preview it. On a phone this panel is hidden and the app runs on its own.</p>
+    <div class="dock-groups">
+      <div class="dock-group">
+        <div class="dock-label">Onboarding</div>
+        <button class="pd-item" data-preview="pair" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Pair phone</b><small>address + pairing code</small></span></button>
+        <button class="pd-item" data-preview="install" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Install to home screen</b><small>PWA install prompt</small></span></button>
+      </div>
+      <div class="dock-group">
+        <div class="dock-label">Live desktop</div>
+        <button class="pd-item" data-preview="connect" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Connecting</b><small>tailnet → daemon → stream</small></span></button>
+        <button class="pd-item" data-preview="trackpad" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Live · Trackpad</b><small>portrait default</small></span></button>
+        <button class="pd-item" data-preview="direct" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Live · Direct touch</b><small>tap, drag, zoom</small></span></button>
+        <button class="pd-item" data-preview="keyboard" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Typing</b><small>composer open, keyboard up</small></span></button>
+        <button class="pd-item" data-preview="landscape" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Live · Landscape</b><small>stage full-bleed, side rail</small></span></button>
+      </div>
+      <div class="dock-group">
+        <div class="dock-label">Sheets</div>
+        <button class="pd-item" data-preview="pc" type="button"><span class="pd-dot"></span><span class="pd-text"><b>This PC</b><small>temps, RAM, network, programs</small></span></button>
+        <button class="pd-item" data-preview="diagnostics" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Stream health</b><small>fps, bitrate, latency</small></span></button>
+        <button class="pd-item" data-preview="settings" type="button"><span class="pd-dot"></span><span class="pd-text"><b>Stream settings</b><small>every mode, picked per device</small></span></button>
+      </div>
+      <div class="dock-group">
+        <div class="dock-label">Edge states</div>
+        <button class="pd-item" data-preview="reconnect" type="button"><span class="pd-dot pd-dot-warn"></span><span class="pd-text"><b>Reconnecting</b><small>stream dropped, retrying</small></span></button>
+        <button class="pd-item" data-preview="offline-pc" type="button"><span class="pd-dot pd-dot-err"></span><span class="pd-text"><b>PC offline</b><small>unreachable on tailnet</small></span></button>
+        <button class="pd-item" data-preview="offline-daemon" type="button"><span class="pd-dot pd-dot-err"></span><span class="pd-text"><b>Daemon stopped</b><small>PC up, Photon not serving</small></span></button>
+      </div>
+    </div>
+    <footer class="dock-foot">Try the keys and trackpad in <b>Live · Trackpad</b> — the demo desktop responds.</footer>
+  </aside>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
