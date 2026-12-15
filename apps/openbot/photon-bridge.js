@@ -54,6 +54,19 @@
   // on settle, instead of spawning a fetch per DB-seq advance.
   var ssePageInFlight = Object.create(null);
   var ssePagePending = Object.create(null);
+  // Plain-tab browser paint (Phase 4 / S5) state:
+  // lastBrowserDisplayState is the last normalized display-state
+  // synth (or a raw get-display-state fetch); plainLiveTabId is the
+  // tab the bridge itself started a daemon live view for. See
+  // plainBrowserTick below.
+  var lastBrowserDisplayState = null;
+  var plainLiveTabId = null;
+  var plainLiveStartedAt = 0;
+  var plainLastFrameAt = 0;
+  var plainLastStateFetchAt = 0;
+  var plainLastCaptureAt = 0;
+  var plainImgUrl = null;
+  var plainFrameSeq = -1;
 
   window.__photonMissingChannels = [];
   window.__photonBridgeErrors = [];
@@ -90,8 +103,48 @@
       });
     } catch (e) { /* ignore */ }
   }
+  // Plain-tab browser panel layout (Phase 4 / S5): in Electron the
+  // surface is sized by the native BrowserView; in the Shell by
+  // photon-shell.py's INIT_SCRIPT (a <style> plus 250ms inline
+  // forcing, tools/photon-shell.py:313-374). A plain WebKit tab has
+  // neither, so .browser-full-surface collapses to 0x0 (live
+  // baseline: surface rect [0,0,0,0] inside a [hidden] section)
+  // and the panel never paints. Copy the Shell rules here, all
+  // !important so they beat the app stylesheet and the section's
+  // [hidden] display:none. Unscoped on purpose (Shell parity):
+  // the expanded section carries [hidden] while the side-panel
+  // Browser flow is active, and display:block !important is what
+  // un-hides it in the Shell too. Idempotent by element id; in
+  // the Shell these duplicate the INIT_SCRIPT stylesheet with
+  // identical declarations, which is harmless.
+  var PLAIN_LAYOUT_STYLE_ID = "photon-plain-browser-layout";
+  var PLAIN_LAYOUT_CSS =
+    ".browser-full-view{display:block !important;position:fixed !important;right:0 !important;top:0 !important;bottom:0 !important;left:auto !important;width:680px !important;z-index:30 !important;background:#0b0e14 !important}" +
+    ".browser-full-view .browser-full-card{height:100% !important;display:flex !important;flex-direction:column !important}" +
+    ".browser-full-view .browser-full-browser{flex:1 !important;min-height:0 !important;position:relative !important}" +
+    ".browser-full-view .browser-full-address-row{flex:none !important}" +
+    ".photon-plain-browser-img{position:absolute !important;inset:0 !important;width:100% !important;height:100% !important;object-fit:contain !important;background:#0b0e14 !important}";
+  function ensurePlainLayoutStyle() {
+    try {
+      if (document.getElementById && document.getElementById(PLAIN_LAYOUT_STYLE_ID)) return true;
+      if (!document.createElement) return false;
+      var style = document.createElement("style");
+      style.id = PLAIN_LAYOUT_STYLE_ID;
+      style.textContent = PLAIN_LAYOUT_CSS;
+      var host = document.head || document.documentElement;
+      if (!host || !host.appendChild) return false;
+      host.appendChild(style);
+      window.__photonTrace.push("plain-layout-style-injected");
+      return true;
+    } catch (e) { return false; }
+  }
+  ensurePlainLayoutStyle();
+
   try {
     new MutationObserver(function (muts) {
+      // Panel mounts later than bridge load; re-ensure the layout
+      // style (idempotent) whenever the tree changes.
+      ensurePlainLayoutStyle();
       for (var mut of muts) {
         if (mut.type === "attributes") rewriteEl(mut.target);
         else for (var n of mut.addedNodes) {
@@ -141,6 +194,12 @@
             msg.value.image = bytes;
           } catch (e) { /* leave as-is; decoder will surface the error */ }
         }
+        // Plain-tab paint: when the bridge owns the live view (the
+        // renderer's BrowserLiveView canvas never mounts for the
+        // local Photon server — see plainBrowserTick), paint the
+        // frame into the bridge <img> as well. No-op otherwise:
+        // paintPlainLiveFrame returns unless tabId matches ours.
+        if (msg.channel === "browser:live-view-event") paintPlainLiveFrame(msg.value);
         var set = listeners.get(msg.channel);
         if (set) {
           for (var handler of Array.from(set)) {
@@ -158,6 +217,197 @@
       };
     } catch (e) { /* events are best-effort in the spike */ }
   }
+
+  // --- Plain-tab browser paint (Phase 4 / S5) ---
+  // Why this exists: the renderer only mounts its BrowserLiveView
+  // <canvas> when liveViewTabId is non-null, and the adapter gates
+  // that on `props.server?.kind === "remote" && serverSupportsCapability
+  // (server, "browser-view")` (BrowserFullViewAdapter-*.js). The
+  // Photon server is kind:"local" (main.as servers:list), so the
+  // canvas never mounts, startLiveView is never invoked, and the
+  // surface stays three empty comment nodes. Electron local mode
+  // paints via a native BrowserView overlay; the Shell via its
+  // native overlay view. A plain tab has neither. So the bridge:
+  // starts the daemon live view itself for the active tab while a
+  // sized .browser-full-surface is present with no renderer canvas,
+  // and paints the SSE frames (already Uint8Array-revived above)
+  // into a bridge-owned <img> inside the surface. If the renderer
+  // ever mounts its own canvas, the bridge img is skipped/removed
+  // from consideration and the renderer owns the paint again.
+  function plainSurfaces() {
+    var out = [];
+    try {
+      var els = document.querySelectorAll(".browser-full-surface");
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || !(r.width >= 10) || !(r.height >= 10)) continue;
+        out.push(el);
+      }
+    } catch (e) { /* fake DOM / no layout: no surfaces */ }
+    return out;
+  }
+  function plainSurfaceImgs() {
+    var imgs = [];
+    var surfaces = plainSurfaces();
+    for (var i = 0; i < surfaces.length; i++) {
+      try {
+        var img = surfaces[i].querySelector("img.photon-plain-browser-img");
+        if (img) imgs.push(img);
+      } catch (e) { /* element without querySelector (fake DOM) */ }
+    }
+    return imgs;
+  }
+  function ensurePlainImgs() {
+    var imgs = [];
+    var surfaces = plainSurfaces();
+    for (var i = 0; i < surfaces.length; i++) {
+      var surface = surfaces[i];
+      try {
+        if (surface.querySelector(".browser-live-view")) continue;
+        var img = surface.querySelector("img.photon-plain-browser-img");
+        if (!img) {
+          img = document.createElement("img");
+          img.className = "photon-plain-browser-img";
+          img.alt = "";
+          surface.appendChild(img);
+          window.__photonTrace.push("plain-img-mounted");
+        }
+        // The expanded section may carry inert (Solid sets
+        // inert=!open). CSS un-hides it, but inert would block
+        // clicks/typing in a plain tab; clear it on the section
+        // we paint. Solid re-applies it on the next open change.
+        var sec = surface.closest ? surface.closest(".browser-full-view") : null;
+        if (sec && sec.inert) {
+          sec.inert = false;
+          window.__photonTrace.push("plain-section-uninert");
+        }
+        imgs.push(img);
+      } catch (e) { /* skip this surface */ }
+    }
+    return imgs;
+  }
+  function plainFrameUrl(bytes) {
+    var mime = bytes[0] === 0x89 && bytes[1] === 0x50 ? "image/png" : "image/jpeg";
+    try {
+      if (typeof URL !== "undefined" && URL.createObjectURL && typeof Blob !== "undefined") {
+        var url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        if (plainImgUrl && plainImgUrl !== url && URL.revokeObjectURL) {
+          try { URL.revokeObjectURL(plainImgUrl); } catch (e) { /* ignore */ }
+        }
+        plainImgUrl = url;
+        return url;
+      }
+    } catch (e) { /* fall through to data URL */ }
+    try {
+      var bin = "";
+      var CHUNK = 0x8000;
+      for (var i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+      }
+      return "data:" + mime + ";base64," + btoa(bin);
+    } catch (e) { return null; }
+  }
+  function paintPlainLiveFrame(value) {
+    try {
+      if (!value || typeof value !== "object") return;
+      if (value.type === "stopped") {
+        if (plainLiveTabId && value.tabId === plainLiveTabId) {
+          window.__photonTrace.push("plain-live-stopped:" + String(value.tabId));
+          plainLiveTabId = null;
+          plainLastFrameAt = 0;
+        }
+        return;
+      }
+      if (value.type !== "frame") return;
+      if (!plainLiveTabId || value.tabId !== plainLiveTabId) return;
+      if (!(value.image instanceof Uint8Array) || !(value.image.length > 0)) return;
+      if (typeof value.width !== "number" || typeof value.height !== "number") return;
+      var imgs = plainSurfaceImgs();
+      if (!imgs.length) return;
+      var url = plainFrameUrl(value.image);
+      if (!url) return;
+      for (var i = 0; i < imgs.length; i++) imgs[i].src = url;
+      plainLastFrameAt = Date.now();
+      if (value.sequence !== plainFrameSeq) {
+        plainFrameSeq = value.sequence;
+        if (window.__photonTrace.length < 500) {
+          window.__photonTrace.push("plain-frame:" + value.sequence + ":" + value.width + "x" + value.height);
+        }
+      }
+      // Mirror the renderer's per-frame ack. The daemon treats ack
+      // as an immediate no-op (browser_live_input, main.rs), so this
+      // is protocol parity, not flow control.
+      invoke("browser:send-live-view-input", { type: "ack", sequence: value.sequence }).catch(function () {});
+    } catch (e) { /* paint is best-effort; tick capture fallback remains */ }
+  }
+  function stopPlainLiveView(reason) {
+    var tabId = plainLiveTabId;
+    plainLiveTabId = null;
+    plainLastFrameAt = 0;
+    if (!tabId) return;
+    window.__photonTrace.push("plain-live-stop:" + reason);
+    invoke("browser:stop-live-view").catch(function () {});
+  }
+  function plainBrowserTick() {
+    try {
+      ensurePlainLayoutStyle();
+      if (!document.querySelectorAll) return;
+      // Shell host: photon-shell.py registers this message handler
+      // and paints the panel with its native overlay view. Do not
+      // start a duplicate daemon live stream there.
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.photonShell) return;
+      var surfaces = plainSurfaces();
+      if (!surfaces.length) {
+        if (plainLiveTabId) stopPlainLiveView("surface-gone");
+        return;
+      }
+      var imgs = ensurePlainImgs();
+      if (!imgs.length) return; // renderer canvas owns the paint
+      var tabId = lastBrowserDisplayState && typeof lastBrowserDisplayState.activeTabId === "string"
+        ? lastBrowserDisplayState.activeTabId : null;
+      var now = Date.now();
+      if (!tabId) {
+        if (now - plainLastStateFetchAt > 5000) {
+          plainLastStateFetchAt = now;
+          invoke("browser:get-display-state").then(function (state) {
+            if (state && Array.isArray(state.tabs)) lastBrowserDisplayState = state;
+          }).catch(function () {});
+        }
+        return;
+      }
+      if (plainLiveTabId !== tabId) {
+        plainLiveTabId = tabId;
+        plainLiveStartedAt = now;
+        plainLastFrameAt = 0;
+        plainFrameSeq = -1;
+        window.__photonTrace.push("plain-live-start:" + tabId);
+        invoke("browser:start-live-view", { tabId: tabId }).catch(function (e) {
+          window.__photonBridgeErrors.push("plain-live-start: " + ((e && e.message) || e));
+          if (plainLiveTabId === tabId) plainLiveTabId = null;
+        });
+        return;
+      }
+      // Capture-preview fallback: daemon SSE emits a frame ~every
+      // 2s while live; if none has arrived yet, paint a preview
+      // JPEG so the panel is not blank while live view warms up
+      // (or if the live path fails). Guard mirrors the preload
+      // decoder decodeBrowserPreviewFromMain (photon-preload.js:
+      // 11671-11682): jpeg dataUrl, len<=2e6, 0<w<=960, 0<h<=600.
+      if (!plainLastFrameAt && now - plainLiveStartedAt > 6000 && now - plainLastCaptureAt > 4000) {
+        plainLastCaptureAt = now;
+        invoke("browser:capture-preview", { tabId: tabId }).then(function (preview) {
+          if (!preview || typeof preview.dataUrl !== "string") return;
+          if (preview.dataUrl.length > 2000000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(preview.dataUrl)) return;
+          if (!(preview.width > 0 && preview.width <= 960 && preview.height > 0 && preview.height <= 600)) return;
+          var fresh = plainSurfaceImgs();
+          for (var i = 0; i < fresh.length; i++) fresh[i].src = preview.dataUrl;
+          window.__photonTrace.push("plain-capture-fallback:" + preview.width + "x" + preview.height);
+        }).catch(function () {});
+      }
+    } catch (e) { /* the tick must never break the bridge */ }
+  }
+  setInterval(plainBrowserTick, 1000);
 
   function dispatchLocal(channel, value) {
     var set = listeners.get(channel);
@@ -605,6 +855,8 @@
             tabs: tabs,
             activeTabId: state && typeof state.activeTabId === "string" ? state.activeTabId : null,
           };
+          // Plain-tab paint tick reads the active tab from here.
+          lastBrowserDisplayState = normalizedState;
           var errorsBefore = window.__photonBridgeErrors.length;
           dispatchLocal("browser:display-state-event", normalizedState);
           // Decoder rejection is swallowed into

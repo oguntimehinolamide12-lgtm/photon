@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photon Team</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Photon Team</h1>
+  <span class="sub">Photon Team API v1 client &middot; member session only &middot; no master token</span>
+  <span class="spacer"></span>
+  <span id="member-label" class="member-label" hidden></span>
+  <span id="sse-status" class="pill" title="Server-Sent Events connection to /api/team/v1/events">events: not connected</span>
+  <button id="logout-button" class="secondary" type="button" hidden>Log out</button>
+</header>
+
+<!-- Join screen: shown when there is no stored member session. -->
+<section id="join-view" class="join-view">
+  <form id="join-form" class="join-card" autocomplete="off">
+    <h2>Join a team</h2>
+    <p class="hint">
+      Enter the single-use invite token issued by the Photon owner
+      (master) and the display name you want to use. Joining calls
+      <code>POST /api/team/v1/join</code> and stores the returned
+      member <code>sessionToken</code> in this browser only.
+    </p>
+    <label for="invite-token">Invite token</label>
+    <input type="password" id="invite-token" name="inviteToken"
+           placeholder="invite token from the Photon owner"
+           autocomplete="off" required>
+    <label for="display-name">Display name</label>
+    <input type="text" id="display-name" name="displayName"
+           placeholder="e.g. Alex" maxlength="64" autocomplete="off" required>
+    <div class="row" style="margin-top:12px;">
+      <button id="join-button" type="submit">Join</button>
+    </div>
+    <p id="join-error" class="error" role="alert" hidden></p>
+    <p class="hint">
+      No invite yet? The owner creates one with the master token,
+      e.g. <code>POST /api/team/v1/invites</code> (see README.md).
+      Never paste the master token into this page.
+    </p>
+  </form>
+</section>
+
+<!-- App screen: agents + session-local chat. -->
+<main id="app-view" hidden>
+  <aside>
+    <div class="row">
+      <h2 style="margin:0;">Agents</h2>
+      <span class="spacer"></span>
+      <button id="refresh-agents" class="secondary" type="button">Refresh</button>
+    </div>
+    <div id="agents-list"><div class="hint">loading agents&hellip;</div></div>
+    <h2>Presence</h2>
+    <div id="presence-list" class="hint">waiting for presence events&hellip;</div>
+    <p class="hint">
+      Presence arrives over the Team SSE stream and reflects the
+      30&nbsp;s heartbeat this client sends to
+      <code>POST /api/team/v1/presence/heartbeat</code>.
+    </p>
+  </aside>
+
+  <section class="chat">
+    <div class="chat-head">
+      <h2 id="chat-title">Select an agent</h2>
+      <span id="send-status" class="hint" role="status"></span>
+    </div>
+    <div id="messages" aria-live="polite">
+      <div class="empty">
+        Select an agent on the left.<br>
+        Team API v1 has no message-history endpoint: only messages
+        sent from this browser session are shown here.
+      </div>
+    </div>
+    <div class="composer">
+      <label for="message-input">Message</label>
+      <textarea id="message-input" placeholder="Message the selected agent&hellip; (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+      <div class="row" style="margin-top:8px; justify-content:flex-end;">
+        <span class="hint" style="margin-right:auto;">Text only in v1 &middot; sends to <code>POST /api/team/v1/agents/{id}/messages</code></span>
+        <button id="send-button" type="button" disabled>Send</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -7383,7 +7383,10 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     // Discriminated by payload.type (parseChannelCommand, chunk 5532):
     // save (create unless update:true)/archive/restore/read(markRead) REAL via
     // photon.openbot.channel_save / channel_mark_read (spec E2-report §5);
-    // send/request/stop/resume/reassign/cancel honest (turn engine = v2).
+    // send REAL v1 (sequential lead-coordinator) via
+    // photon.openbot.channel_send below; request (routine-originated,
+    // origin.kind routine) and stop/resume/reassign/cancel (task ops —
+    // v1 creates no channel tasks) honest v2.
     let raw = args[0] ?? {};
     let p = arg_payload(raw);
     let cid0 = if (type(p) == "RECORD") { get(p, "channelId") } else { null };
@@ -7396,10 +7399,9 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     if (type(p) != "RECORD") { cmd_err = "agent:channels:command requires a command record"; }
     if (cmd_err == "" && cid == "") { cmd_err = "agent:channels:command requires channelId"; }
     if (cmd_err == "" && opid == "") { cmd_err = "agent:channels:command requires operationId"; }
-    if (cmd_err == "" && ctype == "send") { cmd_err = "agent:channels:command send not available in the Photon port (local mode; channel turn engine is v2)"; }
-    if (cmd_err == "" && ctype == "request") { cmd_err = "agent:channels:command request not available in the Photon port (local mode; channel turn engine is v2)"; }
+    if (cmd_err == "" && ctype == "request") { cmd_err = "agent:channels:command request not available in the Photon port (local mode; routine-originated channel requests are v2)"; }
     if (cmd_err == "" && (ctype == "stop" || ctype == "resume" || ctype == "reassign" || ctype == "cancel")) { cmd_err = "agent:channels:command " + ctype + " not available in the Photon port (local mode; channel task engine is v2)"; }
-    if (cmd_err == "" && ctype != "save" && ctype != "archive" && ctype != "restore" && ctype != "read") { cmd_err = "agent:channels:command requires a valid type"; }
+    if (cmd_err == "" && ctype != "save" && ctype != "archive" && ctype != "restore" && ctype != "read" && ctype != "send") { cmd_err = "agent:channels:command requires a valid type"; }
     let ex_rec = null;
     let ex_rows = if (cmd_err == "") { photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1") } else { [] };
     if (len(ex_rows) > 0) { ex_rec = json_parse(ex_rows[0].channel_json ?? "{}"); }
@@ -7565,6 +7567,39 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
                 let rr_rows2 = photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
                 if (len(rr_rows2) > 0) { ex_rec = json_parse(rr_rows2[0].channel_json ?? "{}"); }
                 if (type(ex_rec) != "RECORD") { ex_rec = rec2; }
+            }
+        }
+    }
+    if (cmd_err == "" && ctype == "send") {
+        // REAL v1 (sequential lead-coordinator) via
+        // photon.openbot.channel_send: member message commits first
+        // (operationId receipt), then the lead agent answers headless
+        // and its reply appends as a coordinator message. Electron
+        // send additionally creates queued tasks + lead routing +
+        // per-member assignments — none of that exists in v1, so
+        // recipient-specific sends, reply threading and attachment
+        // drafts stay honest v2 errors here (daemon re-validates
+        // text/archived/lead). Return is the updated CHANNEL record
+        // (preload decodeChannel for every command type).
+        let send_text = get(p, "text");
+        if (ex_rec == null) { cmd_err = "agent:channels:command unknown channel: " + cid; }
+        if (cmd_err == "" && get(ex_rec, "archived") == true) { cmd_err = "agent:channels:command channel is archived"; }
+        if (cmd_err == "" && (!is_string(send_text) || len(trim(send_text)) == 0)) { cmd_err = "agent:channels:command send requires text"; }
+        if (cmd_err == "" && len(send_text) > 100000) { cmd_err = "agent:channels:command send text too long (max 100000)"; }
+        let send_recip = get(p, "recipientAgentId");
+        if (cmd_err == "" && send_recip != null && !is_string(send_recip)) { cmd_err = "agent:channels:command send invalid recipientAgentId"; }
+        if (cmd_err == "" && is_string(send_recip)) {
+            let send_lead = get(ex_rec, "leadAgentId");
+            if (send_lead == null || sanitize_id(send_recip) != send_lead) { cmd_err = "agent:channels:command send to a specific member is not available in the Photon port v1 (lead coordinator only; multi-member routing is v2)"; }
+        }
+        if (cmd_err == "" && get(p, "replyToMessageId") != null) { cmd_err = "agent:channels:command send reply threading is not available in the Photon port v1 (replyToMessageId is v2)"; }
+        let send_att = get(p, "attachmentDraftIds");
+        if (cmd_err == "" && is_array(send_att) && len(send_att) > 0) { cmd_err = "agent:channels:command send attachments are not available in the Photon port v1 (text only)"; }
+        if (cmd_err == "") {
+            try { photon.openbot.channel_send(cid, send_text, null, opid); } catch (e) { cmd_err = "agent:channels:command send failed in the Photon port"; }
+            if (cmd_err == "") {
+                let rr_rows4 = photon.sqlite.query(DB, "SELECT channel_json FROM projection_channels WHERE channel_id = " + sql_str(cid) + " LIMIT 1");
+                if (len(rr_rows4) > 0) { ex_rec = json_parse(rr_rows4[0].channel_json ?? "{}"); }
             }
         }
     }

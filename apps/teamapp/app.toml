@@ -1,0 +1,10 @@
+name = "Photon Team"
+entry = "main.as"
+# Deliberately NOT trusted: this client must never receive or use the
+# daemon master token. It authenticates only with the per-member
+# sessionToken minted by POST /api/team/v1/join. Because the app is
+# untrusted, the daemon serves it under the strict APP_CSP
+# (script-src 'self', no inline script), so app.js / style.css are
+# external files and there is intentionally no photon-token
+# placeholder anywhere in this app.
+trusted = false
