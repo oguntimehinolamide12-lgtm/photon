@@ -345,70 +345,83 @@ INIT_SCRIPT = r"""
     return search;
   };
   let lastRectKey = '';
-  let browserActivated = false;
-  try {
-    document.addEventListener('click', (e) => {
-      const b = e.target && e.target.closest ? e.target.closest('button, [role="button"], a') : null;
-      if (b && /browser|expand|maximize/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))) browserActivated = true;
-    }, true);
-  } catch (e) {}
+  let lastTabUrl = '';
+  let lastStateFetch = 0;
+  const fetchTabUrl = () => {
+    const now = Date.now();
+    if (now - lastStateFetch < 2000) return;
+    lastStateFetch = now;
+    try {
+      const p = window.openbot && window.openbot.browser && window.openbot.browser.getDisplayState ? window.openbot.browser.getDisplayState() : null;
+      if (p && p.then) p.then((s) => {
+        if (s && Array.isArray(s.tabs)) {
+          const t = s.tabs.find((x) => x.id === s.activeTabId) || s.tabs[0];
+          if (t && t.url) lastTabUrl = t.url;
+        }
+      }).catch(() => {});
+    } catch (e) {}
+  };
+  const postRect = (rect, url) => {
+    const key = [Math.round(rect[0]), Math.round(rect[1]), Math.round(rect[2]), Math.round(rect[3]), url || ''].join(',');
+    if (key !== lastRectKey) {
+      lastRectKey = key;
+      post({kind: 'rect', rect: rect, url: url || ''});
+    }
+  };
   setInterval(() => {
-    const el = findPanel();
-    if (!el) { lastRectKey = ''; post({kind: 'hide'}); return; }
-    // Respect Electron's intent signal: [hidden] on the section means
-    // the compact side-panel flow (or closed) — never resurrect the
-    // 680px full view over the chat in that state. Stale restored
-    // omnibox values must NOT activate it (that was the takeover bug);
-    // only an actual Browser/expand button press activates, and the
-    // renderer itself never un-hides in Photon local mode (bridge
-    // tick is Shell-skipped), so activation is what un-hides here.
-    const sec0 = el.closest('.browser-full-view');
-    if (sec0 && sec0.hasAttribute && sec0.hasAttribute('hidden')) {
-      if (!browserActivated) {
-        if (lastRectKey !== 'hidden') { lastRectKey = 'hidden'; post({kind: 'hide'}); }
+    const sec = document.querySelector('.browser-full-view');
+    // Expanded flow: renderer removed [hidden] itself (verified live
+    // in the Shell). Force layout box + track the SURFACE rect.
+    if (sec && !sec.hasAttribute('hidden')) {
+      const el = sec.querySelector('.browser-full-browser');
+      if (!el) { post({kind: 'hide'}); return; }
+      try {
+        const alreadyForced = sec.dataset && sec.dataset.photonForced === '1' && Math.abs(sec.getBoundingClientRect().width - 680) <= 1;
+        if (!alreadyForced) {
+          if (sec.dataset) sec.dataset.photonForced = '1';
+          sec.style.setProperty('display', 'block', 'important');
+          sec.style.setProperty('position', 'fixed', 'important');
+          sec.style.setProperty('right', '0', 'important');
+          sec.style.setProperty('left', 'auto', 'important');
+          sec.style.setProperty('top', '0', 'important');
+          sec.style.setProperty('bottom', '0', 'important');
+          sec.style.setProperty('width', '680px', 'important');
+          sec.style.setProperty('z-index', '30', 'important');
+          sec.style.setProperty('background', '#0b0e14', 'important');
+          const card = el.closest('.browser-full-card');
+          if (card) {
+            card.style.setProperty('height', '100%', 'important');
+            card.style.setProperty('display', 'flex', 'important');
+            card.style.setProperty('flex-direction', 'column', 'important');
+          }
+          el.style.setProperty('flex', '1', 'important');
+          el.style.setProperty('min-height', '0', 'important');
+          el.style.setProperty('position', 'relative', 'important');
+        }
+      } catch (e) {}
+      const surf = el.querySelector('.browser-full-surface') || el;
+      const r = surf.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) { post({kind: 'hide'}); return; }
+      const u = panelUrl();
+      if (u === lastUrl) { stable++ } else { lastUrl = u; stable = 0; }
+      fetchTabUrl();
+      postRect([r.x, r.y, r.width, r.height], stable >= 3 ? u : lastTabUrl);
+      return;
+    }
+    // Compact flow: full view hidden/absent, browser lives in the
+    // side-panel preview card. Overlay tracks the CARD rect so the
+    // real browser renders inside the agent's browser UI (~360px),
+    // never as a floating half-screen takeover.
+    const card = document.querySelector('.browser-preview-card');
+    if (card) {
+      const r = card.getBoundingClientRect();
+      if (r.width >= 10 && r.height >= 10) {
+        fetchTabUrl();
+        postRect([r.x, r.y, r.width, r.height], lastTabUrl);
         return;
       }
-      sec0.removeAttribute('hidden');
     }
-    // Force a real layout box (renderer inline display:none wins
-    // over stylesheets; inline !important wins over both).
-    try {
-      const sec = el.closest('.browser-full-view');
-      const alreadyForced = sec && sec.dataset && sec.dataset.photonForced === '1' && Math.abs(sec.getBoundingClientRect().width - 680) <= 1;
-      if (sec && !alreadyForced) {
-        if (sec.dataset) sec.dataset.photonForced = '1';
-        sec.style.setProperty('display', 'block', 'important');
-        sec.style.setProperty('position', 'fixed', 'important');
-        sec.style.setProperty('right', '0', 'important');
-        sec.style.setProperty('left', 'auto', 'important');
-        sec.style.setProperty('top', '0', 'important');
-        sec.style.setProperty('bottom', '0', 'important');
-        sec.style.setProperty('width', '680px', 'important');
-        sec.style.setProperty('z-index', '30', 'important');
-        sec.style.setProperty('background', '#0b0e14', 'important');
-      }
-      const card = el.closest('.browser-full-card');
-      if (card) {
-        card.style.setProperty('height', '100%', 'important');
-        card.style.setProperty('display', 'flex', 'important');
-        card.style.setProperty('flex-direction', 'column', 'important');
-      }
-      el.style.setProperty('flex', '1', 'important');
-      el.style.setProperty('min-height', '0', 'important');
-      el.style.setProperty('position', 'relative', 'important');
-    } catch (e) {}
-    const r = el.getBoundingClientRect();
-    const secEl = el.closest('.browser-full-view');
-    const sr = secEl ? secEl.getBoundingClientRect() : r;
-    const rx = sr.width >= 10 ? sr.x : r.x;
-    if (r.width < 10 || r.height < 10) { post({kind: 'hide'}); return; }
-    const u = panelUrl();
-    if (u === lastUrl) { stable++ } else { lastUrl = u; stable = 0; }
-    const rectKey = [Math.round(rx), Math.round(r.y), Math.round(r.width), Math.round(r.height), stable >= 3 ? u : ''].join(',');
-    if (rectKey !== lastRectKey) {
-      lastRectKey = rectKey;
-      post({kind: 'rect', rect: [rx, r.y, r.width, r.height], url: stable >= 3 ? u : ''});
-    }
+    if (lastRectKey !== 'hidden') { lastRectKey = 'hidden'; post({kind: 'hide'}); }
   }, 400);
 })();
 """
