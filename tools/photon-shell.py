@@ -345,16 +345,30 @@ INIT_SCRIPT = r"""
     return search;
   };
   let lastRectKey = '';
+  let browserActivated = false;
+  try {
+    document.addEventListener('click', (e) => {
+      const b = e.target && e.target.closest ? e.target.closest('button, [role="button"], a') : null;
+      if (b && /browser|expand|maximize/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || ''))) browserActivated = true;
+    }, true);
+  } catch (e) {}
   setInterval(() => {
     const el = findPanel();
     if (!el) { lastRectKey = ''; post({kind: 'hide'}); return; }
     // Respect Electron's intent signal: [hidden] on the section means
     // the compact side-panel flow (or closed) — never resurrect the
-    // 680px full view over the chat in that state.
+    // 680px full view over the chat in that state. Stale restored
+    // omnibox values must NOT activate it (that was the takeover bug);
+    // only an actual Browser/expand button press activates, and the
+    // renderer itself never un-hides in Photon local mode (bridge
+    // tick is Shell-skipped), so activation is what un-hides here.
     const sec0 = el.closest('.browser-full-view');
-    if (sec0 && sec0.hasAttribute && sec0.hasAttribute('hidden') && !panelUrl()) {
-      if (lastRectKey !== 'hidden') { lastRectKey = 'hidden'; post({kind: 'hide'}); }
-      return;
+    if (sec0 && sec0.hasAttribute && sec0.hasAttribute('hidden')) {
+      if (!browserActivated) {
+        if (lastRectKey !== 'hidden') { lastRectKey = 'hidden'; post({kind: 'hide'}); }
+        return;
+      }
+      sec0.removeAttribute('hidden');
     }
     // Force a real layout box (renderer inline display:none wins
     // over stylesheets; inline !important wins over both).

@@ -161,6 +161,13 @@
       return true;
     } catch (e) { return false; }
   }
+  var plainBrowserActivated = false;
+  try {
+    document.addEventListener("click", function (e) {
+      var b = e.target && e.target.closest ? e.target.closest("button, [role='button'], a") : null;
+      if (b && /browser|expand|maximize/i.test((b.getAttribute("aria-label") || "") + " " + (b.textContent || ""))) plainBrowserActivated = true;
+    }, true);
+  } catch (e) { /* activation tracking best-effort */ }
   ensurePlainLayoutStyle();
 
   try {
@@ -273,15 +280,11 @@
         if (!sec) continue;
         if (sec.hasAttribute && sec.hasAttribute("hidden")) {
           // [hidden] is Electron's intent signal (compact side-panel
-          // flow / closed). Only un-hide when the user has actually
-          // typed a URL into the full-view omnibox — resurrecting the
-          // 680px view over chat in compact flow is the bug this fixes.
-          var omniVal = "";
-          try {
-            var omni = document.querySelector(".browser-full-capsule-input");
-            omniVal = omni && omni.value ? String(omni.value).trim() : "";
-          } catch (e) { /* ignore */ }
-          if (!omniVal) continue;
+          // flow / closed). Only un-hide after an actual Browser/
+          // expand button press (tracked below) — stale restored
+          // omnibox values must not resurrect the 680px view over
+          // chat in compact flow.
+          if (!plainBrowserActivated) continue;
           sec.removeAttribute("hidden");
           window.__photonTrace.push("plain-unhide-view");
         }
