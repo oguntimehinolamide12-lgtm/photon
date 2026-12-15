@@ -319,6 +319,28 @@ struct Ctx {
     team_typing: Mutex<HashMap<String, Option<String>>>,
     team_join_attempts: Mutex<HashMap<String, std::collections::VecDeque<i64>>>,
     turn_deltas: Arc<Mutex<TurnDeltaRing>>,
+    /// Live provider pid per turn (turn_id -> pid), registered by the turn
+    /// engine right after start_turn_provider, removed on drop at finish.
+    /// task_stop / agent:interrupt kill through this map (and/or the
+    /// cancel set below, which covers the pre-pid window).
+    turn_pids: Mutex<HashMap<String, u32>>,
+    /// Turn ids whose stop was requested. Inserted before the pid may be
+    /// known; the turn loop polls it every recv tick and kills its own pid.
+    turn_cancels: Mutex<std::collections::HashSet<String>>,
+    /// Workflow run ids whose stop was requested (stop-run / rejected
+    /// approval). Checked between steps and polled by the provider
+    /// collect loop during agent steps.
+    workflow_cancels: Mutex<std::collections::HashSet<String>>,
+    /// Workflow step ids whose stop was requested (stop-step; also set
+    /// per open step by stop-run). Polled by the collect loop.
+    workflow_step_cancels: Mutex<std::collections::HashSet<String>>,
+    /// Live provider pid per workflow agent step (step_id -> pid), so
+    /// stop handlers can kill eagerly; the collect-loop poll is the
+    /// correctness backstop.
+    workflow_step_pids: Mutex<HashMap<String, u32>>,
+    /// Thread ids with a context compaction summarization in flight
+    /// (reserve guard mirroring Electron's compaction.heldThreads).
+    compacting_threads: Mutex<std::collections::HashSet<String>>,
 }
 
 struct RenderSession {
@@ -652,6 +674,12 @@ fn serve() {
             next_seq: 1,
             entries: VecDeque::new(),
         })),
+        turn_pids: Mutex::new(HashMap::new()),
+        turn_cancels: Mutex::new(std::collections::HashSet::new()),
+        workflow_cancels: Mutex::new(std::collections::HashSet::new()),
+        workflow_step_cancels: Mutex::new(std::collections::HashSet::new()),
+        workflow_step_pids: Mutex::new(HashMap::new()),
+        compacting_threads: Mutex::new(std::collections::HashSet::new()),
     });
     spawn_scheduler(Arc::clone(&ctx));
     spawn_openbot_turn_engine(Arc::clone(&ctx));
@@ -833,6 +861,10 @@ fn handle(mut stream: TcpStream, ctx: Arc<Ctx>) {
         String::from_utf8_lossy(&body).into_owned()
     };
 
+    if method == "GET" && path.starts_with("/api/apps/openbot/avatar/") {
+        handle_openbot_avatar(&mut stream, &path, &query, &headers, &ctx);
+        return;
+    }
     if method == "GET" && path.starts_with("/api/apps/openbot/attachment/") {
         handle_openbot_attachment(&mut stream, &path, &query, &headers, &ctx);
         return;
@@ -941,6 +973,133 @@ fn openbot_paths_record() -> alloyscript::Object {
 /// (media elements cannot send Authorization headers, hence the
 /// query token — scoped to this app only, like the SSE endpoint).
 /// Files are confined to the OpenBot home tree.
+fn handle_openbot_avatar(
+    stream: &mut TcpStream,
+    path: &str,
+    query: &str,
+    headers: &HashMap<String, String>,
+    ctx: &Arc<Ctx>,
+) {
+    let deny = |stream: &mut TcpStream, code: u16, reason: &str, body: &str| {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            code,
+            reason,
+            body.len(),
+            body
+        );
+    };
+    let qtoken = query_param(query, "token").unwrap_or_default();
+    let header_ok = headers.get("authorization").map(|s| s.as_str())
+        == Some(format!("Bearer {}", ctx.token).as_str())
+        || scoped_app_allowed(
+            headers.get("authorization").map(|s| s.as_str()),
+            "GET",
+            "/api/apps/openbot/avatar/x",
+            &ctx.token,
+        );
+    let query_ok = qtoken == ctx.token || qtoken == scoped_token(&ctx.token, "openbot");
+    if !header_ok && !query_ok {
+        deny(stream, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
+        return;
+    }
+    let id = path
+        .strip_prefix("/api/apps/openbot/avatar/")
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':')
+    {
+        deny(stream, 400, "Bad Request", "{\"error\":\"bad avatar id\"}");
+        return;
+    }
+    let version = query_param(query, "v").unwrap_or_default();
+    let mime = query_param(query, "type").unwrap_or_default();
+    if !agent_is_uuid_shaped(&version) || agent_avatar_extension(&mime).is_none() {
+        deny(stream, 400, "Bad Request", "{\"error\":\"bad avatar version\"}");
+        return;
+    }
+    let db = openbot_db_path();
+    let conn = match rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            deny(stream, 500, "Internal Server Error", &format!("{{\"error\":\"db: {}\"}}", e));
+            return;
+        }
+    };
+    let agent_json: String = match conn.query_row(
+        "SELECT agent_json FROM projection_agents WHERE agent_id = ?1 LIMIT 1",
+        rusqlite::params![id],
+        |r| r.get(0),
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            deny(stream, 404, "Not Found", "{\"error\":\"agent not found\"}");
+            return;
+        }
+    };
+    let stored: Value = serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+    match agent_parse_avatar_url(stored.get("avatarUrl").and_then(|v| v.as_str()).unwrap_or(""), id) {
+        Some((v, m)) if v == version && m == mime => {}
+        _ => {
+            deny(stream, 404, "Not Found", "{\"error\":\"avatar not found\"}");
+            return;
+        }
+    }
+    let file_path = match agent_avatar_path(id, &version, &mime) {
+        Some(p) => p,
+        None => {
+            deny(stream, 404, "Not Found", "{\"error\":\"avatar not found\"}");
+            return;
+        }
+    };
+    let canon_file = match std::fs::canonicalize(&file_path) {
+        Ok(p) => p,
+        Err(_) => {
+            deny(stream, 404, "Not Found", "{\"error\":\"avatar file missing\"}");
+            return;
+        }
+    };
+    let root = match std::fs::canonicalize(agent_avatars_root()) {
+        Ok(p) => p,
+        Err(_) => {
+            deny(stream, 500, "Internal Server Error", "{\"error\":\"avatars dir missing\"}");
+            return;
+        }
+    };
+    if !canon_file.starts_with(&root) {
+        deny(stream, 403, "Forbidden", "{\"error\":\"avatar outside avatars dir\"}");
+        return;
+    }
+    let bytes = match std::fs::read(&canon_file) {
+        Ok(b) => b,
+        Err(_) => {
+            deny(stream, 404, "Not Found", "{\"error\":\"avatar unreadable\"}");
+            return;
+        }
+    };
+    if !agent_avatar_sniff_ok(&mime, &bytes) {
+        deny(stream, 404, "Not Found", "{\"error\":\"avatar invalid\"}");
+        return;
+    }
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: private, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nConnection: close\r\n\r\n",
+        mime,
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&bytes);
+}
+
 fn handle_openbot_attachment(
     stream: &mut TcpStream,
     path: &str,
@@ -1192,7 +1351,13 @@ fn handle_bridge_sse(stream: &mut TcpStream, path: &str, query: &str, ctx: &Arc<
     );
     let _ = stream.flush();
     let presence_line = "data: {\"channel\":\"servers:presence\",\"value\":{\"serverId\":\"local\",\"snapshot\":{\"serverId\":\"local\",\"members\":[{\"id\":\"local-user\",\"username\":\"you\",\"name\":null,\"email\":null,\"role\":\"owner\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"disabled\":false,\"online\":true,\"typingAgentId\":null}],\"updatedAt\":\"2026-12-13T00:00:00.000Z\"}}}\n\n";
-    let status_line = "data: {\"channel\":\"agent:event\",\"value\":{\"serverId\":\"local\",\"event\":{\"type\":\"status\",\"status\":{\"phase\":\"ready\",\"cliVersion\":null,\"message\":null,\"auth\":{\"kind\":\"photon\"},\"capabilities\":{\"chat\":\"ready\",\"browser\":\"ready\",\"computerUse\":\"unavailable\"},\"providers\":[],\"fullAccess\":true}}}}\n\n";
+    let (cd, cx, cs) = computer_probe_parts();
+    let computer_capability = if cd && cx && cs { "ready" } else { "unavailable" };
+    let status_line = "data: {\"channel\":\"agent:event\",\"value\":{\"serverId\":\"local\",\"event\":{\"type\":\"status\",\"status\":{\"phase\":\"ready\",\"cliVersion\":null,\"message\":null,\"auth\":{\"kind\":\"photon\"},\"capabilities\":{\"chat\":\"ready\",\"browser\":\"ready\",\"computerUse\":\"unavailable\"},\"providers\":[],\"fullAccess\":true}}}}\n\n"
+        .replace(
+            "\"computerUse\":\"unavailable\"",
+            &format!("\"computerUse\":\"{}\"", computer_capability),
+        );
     if app == "openbot" {
         // Presence snapshot (shape per preload
         // decodeScopedTeamPresence). Emitted every cycle below, not
@@ -2435,11 +2600,24 @@ fn make_host(
                 || name == "photon.openbot.read_instructions"
                 || name == "photon.openbot.write_instructions"
                 || name == "photon.openbot.workflow_start"
+                || name == "photon.openbot.workflow_step_run"
+                || name == "photon.openbot.workflow_step_retry"
+                || name == "photon.openbot.workflow_stop_step"
+                || name == "photon.openbot.workflow_stop_run"
+                || name == "photon.openbot.workflow_decide"
+                || name == "photon.openbot.task_stop"
+                || name == "photon.openbot.turn_interrupt"
+                || name == "photon.openbot.task_compact"
                 || name == "photon.openbot.db_write"
                 || name == "photon.openbot.instance_export"
                 || name == "photon.openbot.channel_save"
                 || name == "photon.openbot.agent_create"
                 || name == "photon.openbot.agent_update"
+                || name == "photon.openbot.agent_duplicate"
+                || name == "photon.openbot.agent_set_avatar"
+                || name == "photon.github_status"
+                || name == "photon.github_repositories"
+                || name == "photon.storage_disk"
                 || name == "photon.openbot.channel_mark_read"
                 || name == "photon.openbot.channel_delete_message"
                 || name == "photon.openbot.channel_delete"
@@ -2707,6 +2885,26 @@ fn make_host(
                     "photon.openbot.agent_update(agentId, patchJson, operationId)".to_string(),
                 ),
             },
+            "photon.openbot.agent_duplicate" => match args.as_slice() {
+                [O::Str(source_id), O::Str(operation_id)] => {
+                    openbot_agent_duplicate(source_id, operation_id)
+                }
+                _ => Err(
+                    "photon.openbot.agent_duplicate(sourceAgentId, operationId)".to_string(),
+                ),
+            },
+            "photon.openbot.agent_set_avatar" => match args.as_slice() {
+                [
+                    O::Str(agent_id),
+                    O::Str(mime_type),
+                    O::Str(base64),
+                    O::Str(operation_id),
+                ] => openbot_agent_set_avatar(agent_id, mime_type, base64, operation_id),
+                _ => Err(
+                    "photon.openbot.agent_set_avatar(agentId, mimeType, base64, operationId)"
+                        .to_string(),
+                ),
+            },
             "photon.openbot.channel_mark_read" => match args.as_slice() {
                 [O::Str(channel_id), O::Int(through), O::Str(operation_id)] => {
                     openbot_channel_mark_read(channel_id, *through, operation_id)
@@ -2749,6 +2947,18 @@ fn make_host(
                     "photon.openbot.send_to_task(agentId, taskId, text, clientMessageId|null)"
                         .to_string(),
                 ),
+            },
+            "photon.github_status" => match args.as_slice() {
+                [] => Ok(github_status_object()),
+                _ => Err("photon.github_status() takes no arguments".to_string()),
+            },
+            "photon.github_repositories" => match args.as_slice() {
+                [] => Ok(github_repositories_object()),
+                _ => Err("photon.github_repositories() takes no arguments".to_string()),
+            },
+            "photon.storage_disk" => match args.as_slice() {
+                [] => storage_disk_object(),
+                _ => Err("photon.storage_disk() takes no arguments".to_string()),
             },
             "photon.browser.search" => match args.as_slice() {
                 [O::Str(query)] => browser_search(query, &ctx),
@@ -2832,6 +3042,60 @@ fn make_host(
                 _ => Err(
                     "photon.openbot.workflow_start(workflowId[, requestId])".to_string(),
                 ),
+            },
+            "photon.openbot.workflow_step_run" => match args.as_slice() {
+                [O::Str(workflow_id), O::Str(node_id), O::Str(request_id)] => {
+                    openbot_workflow_step_run(&ctx, workflow_id, node_id, request_id)
+                }
+                _ => Err(
+                    "photon.openbot.workflow_step_run(workflowId, nodeId, requestId)"
+                        .to_string(),
+                ),
+            },
+            "photon.openbot.workflow_step_retry" => match args.as_slice() {
+                [O::Str(step_id), O::Str(request_id)] => {
+                    openbot_workflow_step_retry(&ctx, step_id, request_id)
+                }
+                _ => Err("photon.openbot.workflow_step_retry(stepId, requestId)".to_string()),
+            },
+            "photon.openbot.workflow_stop_step" => match args.as_slice() {
+                [O::Str(step_id)] => {
+                    openbot_workflow_stop_step(&ctx, step_id).map(|_| O::Bool(true))
+                }
+                _ => Err("photon.openbot.workflow_stop_step(stepId)".to_string()),
+            },
+            "photon.openbot.workflow_stop_run" => match args.as_slice() {
+                [O::Str(run_id)] => {
+                    openbot_workflow_stop_run(&ctx, run_id).map(|_| O::Bool(true))
+                }
+                _ => Err("photon.openbot.workflow_stop_run(runId)".to_string()),
+            },
+            "photon.openbot.workflow_decide" => match args.as_slice() {
+                [O::Str(step_id), O::Bool(approved)] => {
+                    openbot_workflow_decide(&ctx, step_id, *approved).map(|_| O::Bool(true))
+                }
+                _ => Err("photon.openbot.workflow_decide(stepId, approved)".to_string()),
+            },
+            "photon.openbot.task_stop" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(task_id)] => {
+                    openbot_task_stop(&ctx, agent_id, task_id).map(|_| O::Bool(true))
+                }
+                _ => Err("photon.openbot.task_stop(agentId, taskId)".to_string()),
+            },
+            "photon.openbot.turn_interrupt" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(turn_id)] => {
+                    openbot_turn_interrupt(&ctx, agent_id, turn_id).map(|_| O::Bool(true))
+                }
+                _ => Err("photon.openbot.turn_interrupt(agentId, turnId)".to_string()),
+            },
+            "photon.openbot.task_compact" => match args.as_slice() {
+                [O::Str(agent_id), O::Str(task_id)] => {
+                    openbot_task_compact(&ctx, agent_id, task_id).map(|_| O::Bool(true))
+                }
+                [O::Str(agent_id)] => {
+                    openbot_task_compact(&ctx, agent_id, "").map(|_| O::Bool(true))
+                }
+                _ => Err("photon.openbot.task_compact(agentId[, taskId])".to_string()),
             },
             "photon.browser.tab_open" => match args.as_slice() {
                 [O::Str(url)] => browser_tab_open(&ctx, url, None, None),
@@ -5519,18 +5783,33 @@ fn load_turn_claim(
             delivery_id
         ));
     }
+    // Phase 4 compaction: the latest thread summary
+    // (projection_thread_summaries, Electron thread.summary-created
+    // shape) replaces all history at or before through_message_id.
+    // Photon turns carry no provider session, so this prompt
+    // substitution IS the compaction effect. No row -> ordinal -1 (no-op).
+    let (summary_text, summary_ordinal): (Option<String>, i64) = match conn.query_row(
+        "SELECT s.summary_text, m.ordinal FROM projection_thread_summaries s \
+         JOIN projection_thread_messages m ON m.thread_id = s.thread_id AND m.message_id = s.through_message_id \
+         WHERE s.thread_id = ?1 ORDER BY s.created_at DESC, s.summary_id DESC LIMIT 1",
+        params![thread_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    ) {
+        Ok((text, ordinal)) => (Some(text), ordinal),
+        Err(_) => (None, -1),
+    };
     let mut history_desc: Vec<(bool, String)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
                 "SELECT author, message_json FROM projection_thread_messages \
-                 WHERE thread_id = ?1 AND ordinal < ?2 \
+                 WHERE thread_id = ?1 AND ordinal < ?2 AND ordinal > ?3 \
                  AND (author = 'user' OR (author = 'assistant' AND item_type IN ('final_answer','commentary'))) \
                  ORDER BY ordinal DESC LIMIT 40",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![thread_id, user_ordinal], |r| {
+            .query_map(params![thread_id, user_ordinal, summary_ordinal], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(|e| e.to_string())?;
@@ -5564,6 +5843,15 @@ fn load_turn_claim(
         kept.push(item);
     }
     kept.reverse();
+    if let Some(summary) = summary_text {
+        let capped = cap_chars(summary.trim(), 8000);
+        if !capped.is_empty() {
+            kept.insert(
+                0,
+                (false, format!("Summary of earlier conversation:\n{}", capped)),
+            );
+        }
+    }
     Ok(TurnClaim {
         delivery_id: delivery_id.to_string(),
         agent_id,
@@ -5724,6 +6012,11 @@ fn start_provider_for(
     Ok((pid, rx, is_json))
 }
 
+/// Sentinel error returned by `collect_provider_output_cancellable` when
+/// the caller's cancel predicate fired — distinguishable from real
+/// failures so workflow steps settle `stopped`, not `failed`.
+const PROVIDER_CANCELLED: &str = "\u{1}photon-provider-cancelled";
+
 /// Run a provider headless to completion and collect its reply text
 /// (workflow agent steps; the turn engine keeps its streaming variant in
 /// `run_claimed_turn_inner`). Same timeout/kill/drain discipline and
@@ -5737,12 +6030,37 @@ fn collect_provider_output(
     prompt: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    collect_provider_output_cancellable(
+        ctx, provider, model, cwd, prompt, timeout_secs, None, None,
+    )
+}
+
+/// Cancellable variant: `cancel` is polled on every recv tick (100ms);
+/// when it fires the provider process group is killed and the call
+/// returns Err(PROVIDER_CANCELLED). `on_pid` (if any) receives the
+/// provider pid right after start so stop handlers can also kill eagerly
+/// — the poll alone is sufficient for correctness.
+#[allow(clippy::too_many_arguments)]
+fn collect_provider_output_cancellable(
+    ctx: &Ctx,
+    provider: &str,
+    model: &str,
+    cwd: &std::path::Path,
+    prompt: &str,
+    timeout_secs: u64,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    on_pid: Option<&(dyn Fn(u32) + Sync)>,
+) -> Result<String, String> {
     let (pid, rx, is_json) = start_provider_for(ctx, provider, model, cwd, prompt)?;
+    if let Some(cb) = on_pid {
+        cb(pid);
+    }
     let mut buffer = String::new();
     let mut err_tail = String::new();
     let mut provider_errors: Vec<String> = Vec::new();
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut kill_at: Option<std::time::Instant> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     loop {
@@ -5759,6 +6077,17 @@ fn collect_provider_output(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         let now = std::time::Instant::now();
+        if !cancelled {
+            if let Some(f) = cancel {
+                if f() {
+                    cancelled = true;
+                    kill_process_group(pid);
+                    if kill_at.is_none() {
+                        kill_at = Some(now);
+                    }
+                }
+            }
+        }
         if kill_at.is_none() && now >= deadline {
             timed_out = true;
             kill_at = Some(now);
@@ -5784,6 +6113,9 @@ fn collect_provider_output(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+    }
+    if cancelled {
+        return Err(PROVIDER_CANCELLED.to_string());
     }
     if timed_out {
         return Err(format!(
@@ -6245,6 +6577,161 @@ fn finish_turn_failure(
     }
 }
 
+/// RAII registration of a live turn's provider pid: inserts
+/// (turn_id -> pid) for task_stop / agent:interrupt targeting and
+/// removes both maps on drop (every return path of
+/// run_claimed_turn_inner). The cancel set is the authoritative stop
+/// signal (the turn loop polls it and kills its own pid), so a stop
+/// requested before the pid registers still lands on the first tick.
+struct TurnPidGuard<'a> {
+    ctx: &'a Ctx,
+    turn_id: String,
+}
+
+impl<'a> TurnPidGuard<'a> {
+    fn new(ctx: &'a Ctx, turn_id: String, pid: u32) -> Self {
+        ctx.turn_pids
+            .lock()
+            .unwrap()
+            .insert(turn_id.clone(), pid);
+        Self { ctx, turn_id }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.ctx
+            .turn_cancels
+            .lock()
+            .unwrap()
+            .contains(&self.turn_id)
+    }
+}
+
+impl Drop for TurnPidGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.turn_pids.lock().unwrap().remove(&self.turn_id);
+        self.ctx
+            .turn_cancels
+            .lock()
+            .unwrap()
+            .remove(&self.turn_id);
+    }
+}
+
+/// Interrupted-turn finalize (task_stop / agent:interrupt): mirrors
+/// finish_turn_failure's event/delivery writes with status
+/// `interrupted` (Electron turn/delivery samples carry `interrupted`;
+/// the user message's delivery status becomes `interrupted` too). A
+/// non-empty partial reply is kept as an `interrupted` final_answer row
+/// (the conversation guard admits that status; Electron keeps
+/// interrupted plan rows); an empty placeholder is deleted exactly like
+/// the failure path.
+fn finish_turn_interrupted(
+    conn: &rusqlite::Connection,
+    claim: &TurnClaim,
+    seq: &mut i64,
+    assistant_id: &str,
+    started_at: &str,
+    ended_at: &str,
+    text: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        mark_user_delivery_status(
+            conn,
+            &claim.thread_id,
+            &claim.user_message_id,
+            "interrupted",
+        )?;
+        let user_changed: Vec<Value> = conn
+            .query_row(
+                "SELECT message_json FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                params![claim.thread_id, claim.user_message_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+            .map(|v| vec![v])
+            .unwrap_or_default();
+        let message_count = thread_message_count_capped(conn, &claim.thread_id)?;
+        let keep = !text.trim().is_empty();
+        let mut changed: Vec<Value> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+        let mut assistant_json: Option<String> = None;
+        if keep {
+            let value = assistant_message_value(
+                assistant_id,
+                &claim.turn_id,
+                text,
+                started_at,
+                "interrupted",
+                started_at,
+                Some(ended_at),
+            );
+            assistant_json = Some(value.to_string());
+            changed.push(value);
+        } else {
+            conn.execute(
+                "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2 AND author = 'assistant'",
+                params![claim.thread_id, assistant_id],
+            )
+            .map_err(|e| e.to_string())?;
+            removed.push(assistant_id.to_string());
+        }
+        changed.extend(user_changed);
+        *seq = insert_thread_lifecycle_event(
+            conn,
+            &claim.thread_id,
+            "turn.completed",
+            &claim.turn_id,
+            Some("interrupted"),
+            None,
+            message_count,
+            changed,
+            removed,
+            ended_at,
+        )?;
+        if let Some(json) = assistant_json {
+            conn.execute(
+                "UPDATE projection_thread_messages SET status = 'interrupted', message_json = ?1, last_event_sequence = ?2 \
+                 WHERE thread_id = ?3 AND message_id = ?4",
+                params![json, *seq, claim.thread_id, assistant_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "UPDATE projection_turns SET status = 'interrupted', completed_at = ?1, last_event_sequence = ?2 WHERE turn_id = ?3",
+            params![ended_at, *seq, claim.turn_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_deliveries SET status = 'interrupted', turn_id = ?1, error = NULL, last_event_sequence = ?2, \
+             delivery_json = json_set(delivery_json,'$.status','interrupted','$.turnId',?1,'$.error',NULL) \
+             WHERE delivery_id = ?3",
+            params![claim.turn_id, *seq, claim.delivery_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_threads SET active_turn_id = CASE WHEN active_turn_id = ?1 THEN NULL ELSE active_turn_id END, \
+             updated_at = ?2, last_event_sequence = ?3 WHERE thread_id = ?4",
+            params![claim.turn_id, ended_at, *seq, claim.thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match body {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
 fn run_claimed_turn_inner(
     ctx: &Arc<Ctx>,
     conn: &rusqlite::Connection,
@@ -6357,12 +6844,14 @@ fn run_claimed_turn_inner(
         claim.delivery_id, claim.agent_id, claim.turn_id, claim.provider, claim.model
     );
     let (pid, rx, is_json) = start_turn_provider(ctx, claim, &workspace, &prompt)?;
+    let _turn_pid_guard = TurnPidGuard::new(ctx, claim.turn_id.clone(), pid);
     let mut buffer = String::new();
     let mut last_delta_sent = String::new();
     let mut err_tail = String::new();
     let mut provider_errors: Vec<String> = Vec::new();
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
+    let mut interrupted = false;
     let mut kill_at: Option<std::time::Instant> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     let mut last_write = std::time::Instant::now();
@@ -6391,6 +6880,13 @@ fn run_claimed_turn_inner(
             if now.duration_since(k) >= std::time::Duration::from_secs(2) {
                 break;
             }
+        }
+        if !interrupted && _turn_pid_guard.cancelled() {
+            interrupted = true;
+            if kill_at.is_none() {
+                kill_at = Some(now);
+            }
+            kill_process_group(pid);
         }
         if dirty && last_write.elapsed() >= std::time::Duration::from_secs(1) {
             let ts = now_iso_ms().1;
@@ -6486,6 +6982,19 @@ fn run_claimed_turn_inner(
     } else {
         None
     };
+    if interrupted {
+        finish_turn_interrupted(
+            conn, claim, seq, &assistant_id, &started_at, &ended_at, &buffer,
+        )?;
+        eprintln!(
+            "[turn-engine] interrupted delivery={} agent={} turn={} chars={}",
+            claim.delivery_id,
+            claim.agent_id,
+            claim.turn_id,
+            buffer.chars().count()
+        );
+        return Ok(());
+    }
     if let Some(f) = failure {
         return Err(cap_chars(&f, 2000));
     }
@@ -6595,6 +7104,7 @@ fn openbot_turn_engine_once(ctx: &Arc<Ctx>) -> Result<bool, String> {
 // detail — run row plus steps as stored — without allocating a number
 // or spawning a second execution.
 
+#[allow(dead_code)] // referenced by the engine header; the walk matches kinds directly
 const WORKFLOW_STEP_KINDS: &[&str] = &[
     "prompt", "asset", "llm", "agent", "image", "trigger", "condition", "approval", "output",
 ];
@@ -6789,7 +7299,7 @@ fn workflow_step_settle(
         .map_err(|e| e.to_string())?;
     let result = conn.execute(
         "UPDATE workflow_steps SET status = ?1, output = ?2, error = ?3, ended_at = ?4, updated_at = ?4 \
-         WHERE step_id = ?5 AND status = 'running'",
+         WHERE step_id = ?5 AND status IN ('running', 'approval')",
         params![status, output, error.map(|e| cap_chars(e, 2000)), now, step_id],
     );
     match result {
@@ -6797,6 +7307,337 @@ fn workflow_step_settle(
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
             Err(e.to_string())
+        }
+    }
+}
+
+/// Outcome of executing ONE begun step (see workflow_execute_node_step).
+#[derive(Debug)]
+enum WorkflowNodeOutcome {
+    Done(String),
+    Failed(String),
+    Stopped,
+    ApprovalPaused,
+}
+
+/// Terminal/paused outcome of a sequential node suffix walk.
+#[derive(Debug)]
+enum WorkflowRunEnd {
+    Done,
+    Failed(String),
+    Stopped,
+    ApprovalPaused,
+}
+
+fn workflow_cancel_requested(ctx: &Ctx, run_id: &str) -> bool {
+    ctx.workflow_cancels.lock().unwrap().contains(run_id)
+}
+
+fn workflow_node_agent_id(node: &WorkflowNodeRow) -> Option<String> {
+    node.agent_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let f = workflow_field_text(&node.fields, "agentId");
+            if f.trim().is_empty() {
+                None
+            } else {
+                Some(f)
+            }
+        })
+}
+
+/// Step kind as stored in workflow_steps (the CHECK admits no `text`;
+/// text nodes surface as `prompt` steps — see engine header).
+fn workflow_stored_step_kind(kind: &str) -> &str {
+    if kind == "text" {
+        "prompt"
+    } else {
+        kind
+    }
+}
+
+/// Execute ONE already-begun (`running`) step to settlement and return
+/// its outcome. Shared by the full-run loop, solo run-step, retry, and
+/// decide-resume continuation so every path settles steps identically.
+/// The caller owns `prior` (done outputs feeding agent prompts) and
+/// pushes onto it for Done outcomes.
+fn workflow_execute_node_step(
+    ctx: &Arc<Ctx>,
+    conn: &rusqlite::Connection,
+    _workflow_id: &str,
+    run_id: Option<&str>,
+    node: &WorkflowNodeRow,
+    prior: &[(String, String)],
+    step_id: &str,
+) -> WorkflowNodeOutcome {
+    let kind = node.kind.as_str();
+    match kind {
+        "trigger" | "prompt" | "text" => {
+            let output = workflow_field_text(&node.fields, "text");
+            match workflow_step_settle(conn, step_id, "done", Some(&output), None) {
+                Ok(()) => {
+                    eprintln!(
+                        "[workflow-engine] node-done run={:?} node={} kind={} step={}",
+                        run_id, node.node_id, kind, step_id
+                    );
+                    WorkflowNodeOutcome::Done(output)
+                }
+                Err(e) => WorkflowNodeOutcome::Failed(cap_chars(&e, 2000)),
+            }
+        }
+        "approval" => {
+            // Electron execute(): awaitApproval (running -> approval) +
+            // notify; the run pauses (status `approval`, set by the
+            // caller via workflow_run_end_settle) until workflows:decide.
+            use rusqlite::params;
+            let now = now_iso_ms().1;
+            match conn.execute(
+                "UPDATE workflow_steps SET status = 'approval', updated_at = ?1 \
+                 WHERE step_id = ?2 AND status = 'running'",
+                params![now, step_id],
+            ) {
+                Ok(1) => {
+                    eprintln!(
+                        "[workflow-engine] node-approval run={:?} node={} step={} (paused; workflows:decide resumes)",
+                        run_id, node.node_id, step_id
+                    );
+                    WorkflowNodeOutcome::ApprovalPaused
+                }
+                Ok(_) => WorkflowNodeOutcome::Stopped,
+                Err(e) => WorkflowNodeOutcome::Failed(cap_chars(&e.to_string(), 2000)),
+            }
+        }
+        "agent" => {
+            let agent_id = workflow_node_agent_id(node);
+            let outcome: Result<String, String> = match &agent_id {
+                None => Err("agent node has no agent_id".to_string()),
+                Some(aid) => (|| {
+                    let (provider, model, name) = resolve_workflow_agent(conn, aid)?;
+                    let workspace = openbot_workspace_for_agent(conn, aid)?;
+                    let agents_md = std::fs::read_to_string(workspace.join("AGENTS.md"))
+                        .map(|t| cap_chars(&t, 32000))
+                        .unwrap_or_default();
+                    let prompt =
+                        build_workflow_agent_prompt(&name, &node.fields, prior, &agents_md);
+                    eprintln!(
+                        "[workflow-engine] agent-run run={:?} node={} step={} agent={} provider={} model={}",
+                        run_id, node.node_id, step_id, aid, provider, model
+                    );
+                    let run_s: Option<String> = run_id.map(|s| s.to_string());
+                    let step_s = step_id.to_string();
+                    let ctx_c = Arc::clone(ctx);
+                    let cancel = move || -> bool {
+                        let by_run = run_s
+                            .as_deref()
+                            .map(|r| {
+                                ctx_c.workflow_cancels.lock().unwrap().contains(r)
+                            })
+                            .unwrap_or(false);
+                        by_run
+                            || ctx_c
+                                .workflow_step_cancels
+                                .lock()
+                                .unwrap()
+                                .contains(&step_s)
+                    };
+                    let pid_ctx = Arc::clone(ctx);
+                    let pid_step = step_id.to_string();
+                    let on_pid = move |pid: u32| {
+                        pid_ctx
+                            .workflow_step_pids
+                            .lock()
+                            .unwrap()
+                            .insert(pid_step.clone(), pid);
+                    };
+                    collect_provider_output_cancellable(
+                        ctx,
+                        &provider,
+                        &model,
+                        &workspace,
+                        &prompt,
+                        600,
+                        Some(&cancel),
+                        Some(&on_pid),
+                    )
+                })(),
+            };
+            ctx.workflow_step_pids
+                .lock()
+                .unwrap()
+                .remove(step_id);
+            match outcome {
+                Ok(text) => {
+                    let out = cap_chars(&text, 32_000);
+                    match workflow_step_settle(conn, step_id, "done", Some(&out), None) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[workflow-engine] node-done run={:?} node={} kind=agent step={} chars={}",
+                                run_id,
+                                node.node_id,
+                                step_id,
+                                out.chars().count()
+                            );
+                            WorkflowNodeOutcome::Done(out)
+                        }
+                        Err(e) => WorkflowNodeOutcome::Failed(cap_chars(&e, 2000)),
+                    }
+                }
+                Err(e) if e == PROVIDER_CANCELLED => {
+                    let _ =
+                        workflow_step_settle(conn, step_id, "stopped", None, None);
+                    eprintln!(
+                        "[workflow-engine] node-stopped run={:?} node={} step={}",
+                        run_id, node.node_id, step_id
+                    );
+                    WorkflowNodeOutcome::Stopped
+                }
+                Err(e) => {
+                    let _ =
+                        workflow_step_settle(conn, step_id, "failed", None, Some(&e));
+                    eprintln!(
+                        "[workflow-engine] node-failed run={:?} node={} kind=agent step={}: {}",
+                        run_id, node.node_id, step_id, e
+                    );
+                    WorkflowNodeOutcome::Failed(cap_chars(&e, 2000))
+                }
+            }
+        }
+        _ => {
+            // asset/llm/image/condition/output and anything else:
+            // executable in Electron, unsupported in Photon v1.
+            let _ = workflow_step_settle(
+                conn,
+                step_id,
+                "failed",
+                None,
+                Some(WORKFLOW_UNSUPPORTED),
+            );
+            eprintln!(
+                "[workflow-engine] node-failed run={:?} node={} kind={} step={}: {}",
+                run_id, node.node_id, kind, step_id, WORKFLOW_UNSUPPORTED
+            );
+            WorkflowNodeOutcome::Failed(WORKFLOW_UNSUPPORTED.to_string())
+        }
+    }
+}
+
+/// Sequentially execute nodes[start_index..] (the v1 position-order
+/// walk), beginning + settling one step per non-decorative node. Stops
+/// at the first failure, on cooperative cancel (checked between steps;
+/// the collect loop polls during agent steps), or at an approval node
+/// (ApprovalPaused — caller persists run status `approval`).
+/// Invariant relied on by retry/decide-resume: nodes after start_index
+/// have no step rows in this run yet (the walk stops at the first
+/// failure/approval), so attempt/request naming never collides.
+fn workflow_execute_nodes(
+    ctx: &Arc<Ctx>,
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+    run_id: &str,
+    nodes: &[WorkflowNodeRow],
+    start_index: usize,
+    prior: &mut Vec<(String, String)>,
+) -> WorkflowRunEnd {
+    let mut idx = start_index;
+    while idx < nodes.len() {
+        let node = &nodes[idx];
+        idx += 1;
+        if workflow_cancel_requested(ctx, run_id) {
+            eprintln!(
+                "[workflow-engine] run-cancelled run={} before node={}",
+                run_id, node.node_id
+            );
+            return WorkflowRunEnd::Stopped;
+        }
+        let kind = node.kind.as_str();
+        if kind == "note" || kind == "shape" {
+            let output = workflow_field_text(&node.fields, "text");
+            eprintln!(
+                "[workflow-engine] node-done run={} node={} kind={} (decorative, no step row) chars={}",
+                run_id,
+                node.node_id,
+                kind,
+                output.chars().count()
+            );
+            prior.push((node.node_id.clone(), output));
+            continue;
+        }
+        let step_kind = workflow_stored_step_kind(kind);
+        let input = if matches!(kind, "trigger" | "prompt" | "text") {
+            workflow_field_text(&node.fields, "text")
+        } else {
+            build_workflow_agent_input(&node.fields, prior)
+        };
+        let agent_id = if kind == "agent" {
+            workflow_node_agent_id(node)
+        } else {
+            None
+        };
+        let step_id = match workflow_step_begin(
+            conn,
+            workflow_id,
+            run_id,
+            node,
+            step_kind,
+            agent_id.as_deref(),
+            &input,
+        ) {
+            Ok(id) => id,
+            Err(e) => return WorkflowRunEnd::Failed(cap_chars(&e, 2000)),
+        };
+        if ctx
+            .workflow_step_cancels
+            .lock()
+            .unwrap()
+            .contains(&step_id)
+        {
+            let _ = workflow_step_settle(conn, &step_id, "stopped", None, None);
+            return WorkflowRunEnd::Stopped;
+        }
+        match workflow_execute_node_step(
+            ctx, conn, workflow_id, Some(run_id), node, prior, &step_id,
+        ) {
+            WorkflowNodeOutcome::Done(out) => {
+                prior.push((node.node_id.clone(), out));
+            }
+            WorkflowNodeOutcome::Failed(e) => return WorkflowRunEnd::Failed(e),
+            WorkflowNodeOutcome::Stopped => return WorkflowRunEnd::Stopped,
+            WorkflowNodeOutcome::ApprovalPaused => {
+                return WorkflowRunEnd::ApprovalPaused
+            }
+        }
+    }
+    WorkflowRunEnd::Done
+}
+
+/// Persist a run's terminal/paused status for a walk end. Guarded to
+/// open statuses so a racing stop-run finalize wins exactly once.
+fn workflow_run_end_settle(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    end: &WorkflowRunEnd,
+) -> bool {
+    use rusqlite::params;
+    let now = now_iso_ms().1;
+    let (status, error, ended): (&str, Option<&str>, Option<String>) = match end {
+        WorkflowRunEnd::Done => ("done", None, Some(now.clone())),
+        WorkflowRunEnd::Failed(e) => ("failed", Some(e.as_str()), Some(now.clone())),
+        WorkflowRunEnd::Stopped => ("stopped", None, Some(now.clone())),
+        WorkflowRunEnd::ApprovalPaused => ("approval", None, None),
+    };
+    match conn.execute(
+        "UPDATE workflow_runs SET status = ?1, error = ?2, ended_at = ?3, updated_at = ?4 \
+         WHERE run_id = ?5 AND status IN ('running', 'stopping', 'approval')",
+        params![status, error, ended, now, run_id],
+    ) {
+        Ok(n) => n > 0,
+        Err(e) => {
+            eprintln!(
+                "[workflow-engine] run-end FAILED run={}: {}",
+                run_id, e
+            );
+            false
         }
     }
 }
@@ -6825,188 +7666,14 @@ fn openbot_workflow_execute(
         nodes.len()
     );
     let mut prior: Vec<(String, String)> = Vec::new();
-    let mut run_error: Option<String> = None;
-    for node in &nodes {
-        if run_error.is_some() {
-            break;
-        }
-        let kind = node.kind.as_str();
-        if kind == "note" || kind == "shape" {
-            // Pure canvas decoration: complete silently, no step row (the
-            // workflow_steps.kind CHECK admits no such kind; Electron's
-            // executor likewise creates no steps for them).
-            let output = workflow_field_text(&node.fields, "text");
-            eprintln!(
-                "[workflow-engine] node-done run={} node={} kind={} (decorative, no step row) chars={}",
-                run_id,
-                node.node_id,
-                kind,
-                output.chars().count()
-            );
-            prior.push((node.node_id.clone(), output));
-            continue;
-        }
-        if kind == "trigger" || kind == "prompt" || kind == "text" {
-            // `text` nodes surface as schema-valid `prompt` steps (the
-            // workflow_steps.kind CHECK excludes `text`; Electron prompt
-            // steps settle done with output = fields.text). Output also
-            // feeds later agent prompts via `prior`.
-            let output = workflow_field_text(&node.fields, "text");
-            let step_kind = if kind == "text" { "prompt" } else { kind };
-            match workflow_step_begin(&conn, &workflow_id, &run_id, node, step_kind, None, &output) {
-                Ok(step_id) => {
-                    if let Err(e) =
-                        workflow_step_settle(&conn, &step_id, "done", Some(&output), None)
-                    {
-                        run_error = Some(cap_chars(&e, 2000));
-                    } else {
-                        eprintln!(
-                            "[workflow-engine] node-done run={} node={} kind={} step={}",
-                            run_id, node.node_id, kind, step_id
-                        );
-                        prior.push((node.node_id.clone(), output));
-                    }
-                }
-                Err(e) => run_error = Some(cap_chars(&e, 2000)),
-            }
-            continue;
-        }
-        if kind == "agent" {
-            let agent_id = node
-                .agent_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    let f = workflow_field_text(&node.fields, "agentId");
-                    if f.trim().is_empty() {
-                        None
-                    } else {
-                        Some(f)
-                    }
-                });
-            let input = build_workflow_agent_input(&node.fields, &prior);
-            let step_id = match workflow_step_begin(
-                &conn,
-                &workflow_id,
-                &run_id,
-                node,
-                "agent",
-                agent_id.as_deref(),
-                &input,
-            ) {
-                Ok(id) => id,
-                Err(e) => {
-                    run_error = Some(cap_chars(&e, 2000));
-                    continue;
-                }
-            };
-            let outcome: Result<String, String> = match &agent_id {
-                None => Err("agent node has no agent_id".to_string()),
-                Some(aid) => (|| {
-                    let (provider, model, name) = resolve_workflow_agent(&conn, aid)?;
-                    let workspace = openbot_workspace_for_agent(&conn, aid)?;
-                    let agents_md = std::fs::read_to_string(workspace.join("AGENTS.md"))
-                        .map(|t| cap_chars(&t, 32000))
-                        .unwrap_or_default();
-                    let prompt =
-                        build_workflow_agent_prompt(&name, &node.fields, &prior, &agents_md);
-                    eprintln!(
-                        "[workflow-engine] agent-run run={} node={} step={} agent={} provider={} model={}",
-                        run_id, node.node_id, step_id, aid, provider, model
-                    );
-                    collect_provider_output(&ctx, &provider, &model, &workspace, &prompt, 600)
-                })(),
-            };
-            match outcome {
-                Ok(text) => {
-                    let out = cap_chars(&text, 32_000);
-                    match workflow_step_settle(&conn, &step_id, "done", Some(&out), None) {
-                        Ok(()) => {
-                            eprintln!(
-                                "[workflow-engine] node-done run={} node={} kind=agent step={} chars={}",
-                                run_id,
-                                node.node_id,
-                                step_id,
-                                out.chars().count()
-                            );
-                            prior.push((node.node_id.clone(), out));
-                        }
-                        Err(e) => run_error = Some(cap_chars(&e, 2000)),
-                    }
-                }
-                Err(e) => {
-                    let _ =
-                        workflow_step_settle(&conn, &step_id, "failed", None, Some(&e));
-                    eprintln!(
-                        "[workflow-engine] node-failed run={} node={} kind=agent step={}: {}",
-                        run_id, node.node_id, step_id, e
-                    );
-                    run_error = Some(cap_chars(&e, 2000));
-                }
-            }
-            continue;
-        }
-        if WORKFLOW_STEP_KINDS.contains(&kind) {
-            // Executable in Electron, unsupported in Photon v1.
-            let input = build_workflow_agent_input(&node.fields, &prior);
-            match workflow_step_begin(&conn, &workflow_id, &run_id, node, kind, None, &input) {
-                Ok(step_id) => {
-                    let _ = workflow_step_settle(
-                        &conn,
-                        &step_id,
-                        "failed",
-                        None,
-                        Some(WORKFLOW_UNSUPPORTED),
-                    );
-                    eprintln!(
-                        "[workflow-engine] node-failed run={} node={} kind={} step={}: {}",
-                        run_id, node.node_id, kind, step_id, WORKFLOW_UNSUPPORTED
-                    );
-                }
-                Err(e) => eprintln!(
-                    "[workflow-engine] node-failed run={} node={} kind={} (step begin): {}",
-                    run_id, node.node_id, kind, e
-                ),
-            }
-            run_error = Some(WORKFLOW_UNSUPPORTED.to_string());
-            continue;
-        }
-        // Unreachable under the workflow_nodes kind CHECK; no step row can
-        // carry this kind (steps CHECK), so fail the run without one.
-        eprintln!(
-            "[workflow-engine] node-failed run={} node={} kind={}: {}",
-            run_id, node.node_id, kind, WORKFLOW_UNSUPPORTED
-        );
-        run_error = Some(WORKFLOW_UNSUPPORTED.to_string());
-    }
-    let (status, error) = match &run_error {
-        None => ("done", None),
-        Some(e) => ("failed", Some(e.as_str())),
-    };
-    let now = now_iso_ms().1;
-    let settled = conn
-        .execute(
-            "UPDATE workflow_runs SET status = ?1, error = ?2, ended_at = ?3, updated_at = ?3 \
-             WHERE run_id = ?4 AND status = 'running'",
-            rusqlite::params![status, error, now, run_id],
-        )
-        .map_err(|e| e.to_string());
-    match settled {
-        Ok(_) => eprintln!(
-            "[workflow-engine] run-end run={} workflow={} status={}{}",
-            run_id,
-            workflow_id,
-            status,
-            match error {
-                Some(e) => format!(" error={}", e),
-                None => String::new(),
-            }
-        ),
-        Err(e) => eprintln!(
-            "[workflow-engine] run-end FAILED run={} workflow={}: {}",
-            run_id, workflow_id, e
-        ),
-    }
+    let end = workflow_execute_nodes(
+        &ctx, &conn, &workflow_id, &run_id, &nodes, 0, &mut prior,
+    );
+    let settled = workflow_run_end_settle(&conn, &run_id, &end);
+    eprintln!(
+        "[workflow-engine] run-end run={} workflow={} end={:?} settled={}",
+        run_id, workflow_id, end, settled
+    );
 }
 
 /// Run-detail record ({run, steps[]}) read back from stored rows — the
@@ -7393,6 +8060,1314 @@ fn openbot_workflow_start(
     rec.insert("run".into(), O::Record(run_rec));
     rec.insert("steps".into(), O::Array(vec![]));
     Ok(O::Record(rec))
+}
+
+// ───────── Workflow step controls + task stop/compact (Phase 4) ─────────
+// Electron semantics mirrored (workflow-run-store + Workflows service):
+//   run-step: solo step (run_id NULL), requestId idempotency, approval
+//     refused alone, failed/stopped source refuses; returns the step.
+//   retry-step: failed/stopped step only; new attempt in the same run
+//     (run reopened), then the sequential walk continues after it;
+//     returns the new step. (Electron's new-run branch for changed
+//     graphs / walksAlike is NOT in v1: current workflow_nodes are used.)
+//   stop-step: open step -> cancelled (provider killed cooperatively);
+//     approval step settles stopped immediately (no thread is waiting).
+//   stop-run: run -> `stopping`, open steps cancelled, walk settles the
+//     run `stopped` (or stop finalizes directly when no step is live).
+//   decide: approval step only; approve = settle done(output=input) +
+//     resume walk after the node; reject = settle stopped + stop-run.
+// Step status vocabulary is the DB CHECK: running/approval/done/failed/
+// stopped/skipped (no `cancelled`); run: running/approval/stopping/
+// done/failed/stopped.
+
+fn openbot_valid_workflow_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 128
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+        })
+}
+
+fn openbot_valid_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 128
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+        })
+}
+
+/// Same write gates as openbot_workflow_start.
+fn workflow_engine_gate() -> Result<(), String> {
+    if openbot_process_running() && !turn_engine_force() {
+        return Err(
+            "openbot is running — workflow execution refused. Stop OpenBot, or set PHOTON_OPENBOT_TURN_ENGINE_FORCE=1."
+                .to_string(),
+        );
+    }
+    openbot_write_gate()
+}
+
+fn workflow_load_nodes(
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+) -> Result<Vec<WorkflowNodeRow>, String> {
+    use rusqlite::params;
+    let mut nodes: Vec<WorkflowNodeRow> = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json \
+             FROM workflow_nodes WHERE workflow_id = ?1 ORDER BY position ASC, node_id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![workflow_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, Option<f64>>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+                r.get::<_, Option<f64>>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json) =
+            row.map_err(|e| e.to_string())?;
+        nodes.push(WorkflowNodeRow {
+            node_id,
+            kind,
+            agent_id,
+            x,
+            y,
+            width,
+            height,
+            font,
+            locked,
+            fields: serde_json::from_str(&fields_json)
+                .unwrap_or(Value::Object(Default::default())),
+            schedule_json,
+        });
+    }
+    Ok(nodes)
+}
+
+fn workflow_load_node(
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+    node_id: &str,
+) -> Result<WorkflowNodeRow, String> {
+    use rusqlite::params;
+    conn.query_row(
+        "SELECT node_id, kind, agent_id, x, y, width, height, font, locked, fields_json, schedule_json \
+         FROM workflow_nodes WHERE workflow_id = ?1 AND node_id = ?2",
+        params![workflow_id, node_id],
+        |r| {
+            Ok(WorkflowNodeRow {
+                node_id: r.get(0)?,
+                kind: r.get(1)?,
+                agent_id: r.get(2)?,
+                x: r.get(3)?,
+                y: r.get(4)?,
+                width: r.get(5)?,
+                height: r.get(6)?,
+                font: r.get(7)?,
+                locked: r.get(8)?,
+                fields: serde_json::from_str(&r.get::<_, String>(9)?)
+                    .unwrap_or(Value::Object(Default::default())),
+                schedule_json: r.get(10)?,
+            })
+        },
+    )
+    .map_err(|_| format!("workflow node not found: {}", node_id))
+}
+
+/// Electron addStep semantics: dedup on (workflow_id, request_id)
+/// returns the existing step (replayed = true, caller must not
+/// re-execute); attempt = 1 solo / max+1 per (run, node) otherwise.
+fn workflow_step_begin2(
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+    run_id: Option<&str>,
+    node: &WorkflowNodeRow,
+    step_kind: &str,
+    agent_id: Option<&str>,
+    input: &str,
+    request_id: &str,
+) -> Result<(String, bool), String> {
+    use rusqlite::params;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT step_id FROM workflow_steps WHERE workflow_id = ?1 AND request_id = ?2",
+            params![workflow_id, request_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        return Ok((id, true));
+    }
+    let attempt: i64 = match run_id {
+        Some(r) => conn
+            .query_row(
+                "SELECT COALESCE(MAX(attempt), 0) + 1 FROM workflow_steps WHERE run_id = ?1 AND node_id = ?2",
+                params![r, node.node_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+        None => 1,
+    };
+    let step_id = uuid4_string()?;
+    let now = now_iso_ms().1;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let result = conn.execute(
+        "INSERT INTO workflow_steps (step_id, workflow_id, run_id, node_id, attempt, request_id, kind, agent_id, status, input, output, branch, error, started_at, ended_at, created_at, updated_at, settings_json, sources_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', ?9, NULL, NULL, NULL, ?10, NULL, ?10, ?10, NULL, NULL)",
+        params![
+            step_id,
+            workflow_id,
+            run_id,
+            node.node_id,
+            attempt,
+            request_id,
+            step_kind,
+            agent_id,
+            cap_chars(input, 32_000),
+            now
+        ],
+    );
+    match result {
+        Ok(_) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok((step_id, false))
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            // lost a uniqueness race: replay whoever won
+            let winner: Option<String> = conn
+                .query_row(
+                    "SELECT step_id FROM workflow_steps WHERE workflow_id = ?1 AND request_id = ?2",
+                    params![workflow_id, request_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            match winner {
+                Some(id) => Ok((id, true)),
+                None => Err(e.to_string()),
+            }
+        }
+    }
+}
+
+/// Single-step record in preload isWorkflowStep shape (same field
+/// mapping as workflow_run_detail_record; `waiting` omitted).
+fn workflow_step_record(
+    conn: &rusqlite::Connection,
+    step_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use alloyscript::Object as O;
+    let null_or = |v: Option<String>| match v {
+        Some(s) => O::Str(s),
+        None => O::Null,
+    };
+    type StepRow = (
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: StepRow = conn
+        .query_row(
+            "SELECT step_id, workflow_id, run_id, node_id, attempt, agent_id, status, output, branch, error, started_at, ended_at \
+             FROM workflow_steps WHERE step_id = ?1",
+            rusqlite::params![step_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("workflow step not found: {}", step_id))?;
+    let mut rec: BTreeMap<String, O> = BTreeMap::new();
+    rec.insert("id".into(), O::Str(row.0));
+    rec.insert("workflowId".into(), O::Str(row.1));
+    rec.insert("runId".into(), null_or(row.2));
+    rec.insert("nodeId".into(), O::Str(row.3));
+    rec.insert("attempt".into(), O::Int(row.4));
+    rec.insert("agentId".into(), null_or(row.5));
+    rec.insert("status".into(), O::Str(row.6));
+    rec.insert("output".into(), null_or(row.7));
+    rec.insert("branch".into(), null_or(row.8));
+    rec.insert("error".into(), null_or(row.9));
+    rec.insert("startedAt".into(), null_or(row.10));
+    rec.insert("endedAt".into(), null_or(row.11));
+    Ok(O::Record(rec))
+}
+
+/// Prior done outputs in position order, for nodes before `before`
+/// (or all nodes when None). With run_id = Some: latest attempt per
+/// node inside that run (resume/retry paths). With None: latest done
+/// step per node across the workflow (solo run-step inputs).
+/// Decorative note/shape nodes contribute their fields.text (they have
+/// no step rows), matching the full-run walk.
+fn workflow_prior_outputs2(
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+    run_id: Option<&str>,
+    nodes: &[WorkflowNodeRow],
+    before: Option<&str>,
+) -> Vec<(String, String)> {
+    use rusqlite::params;
+    let mut prior: Vec<(String, String)> = Vec::new();
+    for node in nodes {
+        if let Some(b) = before {
+            if node.node_id == b {
+                break;
+            }
+        }
+        if node.kind == "note" || node.kind == "shape" {
+            prior.push((
+                node.node_id.clone(),
+                workflow_field_text(&node.fields, "text"),
+            ));
+            continue;
+        }
+        let latest: Option<(String, Option<String>)> = match run_id {
+            Some(r) => conn
+                .query_row(
+                    "SELECT status, output FROM workflow_steps WHERE run_id = ?1 AND node_id = ?2 \
+                     ORDER BY attempt DESC, created_at DESC LIMIT 1",
+                    params![r, node.node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok(),
+            None => conn
+                .query_row(
+                    "SELECT status, output FROM workflow_steps WHERE workflow_id = ?1 AND node_id = ?2 AND status = 'done' \
+                     ORDER BY created_at DESC, attempt DESC LIMIT 1",
+                    params![workflow_id, node.node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok(),
+        };
+        if let Some((status, output)) = latest {
+            if status == "done" {
+                prior.push((node.node_id.clone(), output.unwrap_or_default()));
+            }
+        }
+    }
+    prior
+}
+
+/// Electron runStep source guard: a predecessor whose latest settled
+/// step is failed/stopped refuses the solo run.
+fn workflow_source_ended(
+    conn: &rusqlite::Connection,
+    workflow_id: &str,
+    node_id: &str,
+) -> Option<String> {
+    use rusqlite::params;
+    let mut preds: Vec<String> = Vec::new();
+    {
+        let mut stmt = match conn.prepare(
+            "SELECT from_node_id FROM workflow_edges WHERE workflow_id = ?1 AND to_node_id = ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        let rows = stmt.query_map(params![workflow_id, node_id], |r| {
+            r.get::<_, String>(0)
+        });
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                preds.push(row);
+            }
+        }
+    }
+    for pred in preds {
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM workflow_steps WHERE workflow_id = ?1 AND node_id = ?2 \
+                 ORDER BY created_at DESC, attempt DESC LIMIT 1",
+                params![workflow_id, pred],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(s) = status {
+            if s == "failed" || s == "stopped" {
+                return Some(pred);
+            }
+        }
+    }
+    None
+}
+
+fn openbot_workflow_execute_solo(
+    ctx: Arc<Ctx>,
+    workflow_id: String,
+    node: WorkflowNodeRow,
+    step_id: String,
+    prior: Vec<(String, String)>,
+) {
+    let db_path = openbot_db_path();
+    let conn = match open_openbot_conn(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "[workflow-engine] solo step={} open db failed: {}",
+                step_id, e
+            );
+            return;
+        }
+    };
+    let outcome = workflow_execute_node_step(
+        &ctx, &conn, &workflow_id, None, &node, &prior, &step_id,
+    );
+    eprintln!(
+        "[workflow-engine] solo-end step={} outcome={:?}",
+        step_id, outcome
+    );
+    ctx.workflow_step_cancels
+        .lock()
+        .unwrap()
+        .remove(&step_id);
+}
+
+/// Decide-approve resumption: continue the sequential walk after the
+/// approval node, seeding prior outputs from stored done steps.
+fn openbot_workflow_continue_thread(
+    ctx: Arc<Ctx>,
+    workflow_id: String,
+    run_id: String,
+    after_node_id: String,
+) {
+    let db_path = openbot_db_path();
+    let conn = match open_openbot_conn(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "[workflow-engine] continue run={} open db failed: {}",
+                run_id, e
+            );
+            return;
+        }
+    };
+    let nodes = match workflow_load_nodes(&conn, &workflow_id) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!(
+                "[workflow-engine] continue run={} load nodes failed: {}",
+                run_id, e
+            );
+            return;
+        }
+    };
+    let start = match nodes.iter().position(|n| n.node_id == after_node_id) {
+        Some(i) => i + 1,
+        None => {
+            eprintln!(
+                "[workflow-engine] continue run={} approval node {} gone",
+                run_id, after_node_id
+            );
+            return;
+        }
+    };
+    let mut prior =
+        workflow_prior_outputs2(&conn, &workflow_id, Some(&run_id), &nodes, None);
+    let end = workflow_execute_nodes(
+        &ctx, &conn, &workflow_id, &run_id, &nodes, start, &mut prior,
+    );
+    let settled = workflow_run_end_settle(&conn, &run_id, &end);
+    eprintln!(
+        "[workflow-engine] continue-end run={} end={:?} settled={}",
+        run_id, end, settled
+    );
+}
+
+fn openbot_workflow_retry_thread(
+    ctx: Arc<Ctx>,
+    workflow_id: String,
+    run_id: Option<String>,
+    node: WorkflowNodeRow,
+    step_id: String,
+    mut prior: Vec<(String, String)>,
+    nodes: Vec<WorkflowNodeRow>,
+) {
+    let db_path = openbot_db_path();
+    let conn = match open_openbot_conn(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "[workflow-engine] retry step={} open db failed: {}",
+                step_id, e
+            );
+            return;
+        }
+    };
+    let first = workflow_execute_node_step(
+        &ctx,
+        &conn,
+        &workflow_id,
+        run_id.as_deref(),
+        &node,
+        &prior,
+        &step_id,
+    );
+    ctx.workflow_step_cancels
+        .lock()
+        .unwrap()
+        .remove(&step_id);
+    let run = match run_id {
+        Some(r) => r,
+        None => {
+            eprintln!(
+                "[workflow-engine] solo-retry-end step={} outcome={:?}",
+                step_id, first
+            );
+            return;
+        }
+    };
+    let end = match first {
+        WorkflowNodeOutcome::Done(out) => {
+            prior.push((node.node_id.clone(), out));
+            let start = nodes
+                .iter()
+                .position(|n| n.node_id == node.node_id)
+                .map(|i| i + 1)
+                .unwrap_or(nodes.len());
+            workflow_execute_nodes(
+                &ctx, &conn, &workflow_id, &run, &nodes, start, &mut prior,
+            )
+        }
+        WorkflowNodeOutcome::Failed(e) => WorkflowRunEnd::Failed(e),
+        WorkflowNodeOutcome::Stopped => WorkflowRunEnd::Stopped,
+        WorkflowNodeOutcome::ApprovalPaused => WorkflowRunEnd::ApprovalPaused,
+    };
+    let settled = workflow_run_end_settle(&conn, &run, &end);
+    eprintln!(
+        "[workflow-engine] retry-end run={} step={} end={:?} settled={}",
+        run, step_id, end, settled
+    );
+}
+
+/// workflows:run-step — execute ONE node solo (run_id NULL). Returns
+/// the step record (running for agent kinds; completion is observed
+/// via workflows:runs soloSteps, as in Electron).
+fn openbot_workflow_step_run(
+    ctx: &Arc<Ctx>,
+    workflow_id: &str,
+    node_id: &str,
+    request_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    let wid = workflow_id.trim();
+    let nid = node_id.trim();
+    let rid = request_id.trim();
+    if !openbot_valid_workflow_id(wid) {
+        return Err("photon.openbot.workflow_step_run: invalid workflowId".to_string());
+    }
+    if !openbot_valid_request_id(nid) {
+        return Err("photon.openbot.workflow_step_run: invalid nodeId".to_string());
+    }
+    if !openbot_valid_request_id(rid) {
+        return Err("photon.openbot.workflow_step_run: invalid requestId".to_string());
+    }
+    workflow_engine_gate()?;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    openbot_check_pin(&conn)?;
+    if let Ok(existing) = conn.query_row(
+        "SELECT step_id FROM workflow_steps WHERE workflow_id = ?1 AND request_id = ?2",
+        params![wid, rid],
+        |r| r.get::<_, String>(0),
+    ) {
+        return workflow_step_record(&conn, &existing);
+    }
+    let node = workflow_load_node(&conn, wid, nid)?;
+    if node.kind == "note" || node.kind == "shape" {
+        return Err(format!(
+            "workflows:run-step cannot run a {} node",
+            node.kind
+        ));
+    }
+    if node.kind == "approval" {
+        return Err(
+            "workflows:run-step cannot run an approval node alone".to_string(),
+        );
+    }
+    if let Some(pred) = workflow_source_ended(&conn, wid, nid) {
+        return Err(format!(
+            "workflows:run-step source step did not complete: {}",
+            pred
+        ));
+    }
+    let nodes = workflow_load_nodes(&conn, wid)?;
+    let prior = workflow_prior_outputs2(&conn, wid, None, &nodes, Some(nid));
+    let step_kind = workflow_stored_step_kind(&node.kind);
+    let agent_id = workflow_node_agent_id(&node);
+    let input = if matches!(node.kind.as_str(), "trigger" | "prompt" | "text") {
+        workflow_field_text(&node.fields, "text")
+    } else {
+        build_workflow_agent_input(&node.fields, &prior)
+    };
+    let (step_id, replayed) = workflow_step_begin2(
+        &conn,
+        wid,
+        None,
+        &node,
+        step_kind,
+        agent_id.as_deref(),
+        &input,
+        rid,
+    )?;
+    if !replayed {
+        let ctx2 = Arc::clone(ctx);
+        let wf = wid.to_string();
+        let sid = step_id.clone();
+        std::thread::spawn(move || {
+            openbot_workflow_execute_solo(ctx2, wf, node, sid, prior)
+        });
+    }
+    workflow_step_record(&conn, &step_id)
+}
+
+/// workflows:retry-step — re-execute a failed/stopped step as a new
+/// attempt (requestId idempotency), reopening its run if closed, then
+/// continue the sequential walk after the node. Returns the new step.
+fn openbot_workflow_step_retry(
+    ctx: &Arc<Ctx>,
+    step_id: &str,
+    request_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    let sid = step_id.trim();
+    let rid = request_id.trim();
+    if !openbot_valid_request_id(sid) {
+        return Err("photon.openbot.workflow_step_retry: invalid stepId".to_string());
+    }
+    if !openbot_valid_request_id(rid) {
+        return Err("photon.openbot.workflow_step_retry: invalid requestId".to_string());
+    }
+    workflow_engine_gate()?;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    openbot_check_pin(&conn)?;
+    type FailedRow = (String, Option<String>, String, String, String, String);
+    let row: FailedRow = conn
+        .query_row(
+            "SELECT workflow_id, run_id, node_id, kind, status, input FROM workflow_steps WHERE step_id = ?1",
+            params![sid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("workflow step not found: {}", sid))?;
+    let (wf, run_id_opt, node_id, failed_kind, failed_status, failed_input) = row;
+    if failed_status != "failed" && failed_status != "stopped" {
+        return Err(format!(
+            "workflows:retry-step step is not retryable (status {})",
+            failed_status
+        ));
+    }
+    if let Ok(existing) = conn.query_row(
+        "SELECT step_id FROM workflow_steps WHERE workflow_id = ?1 AND request_id = ?2",
+        params![wf, rid],
+        |r| r.get::<_, String>(0),
+    ) {
+        return workflow_step_record(&conn, &existing);
+    }
+    let node = workflow_load_node(&conn, &wf, &node_id)?;
+    if let Some(run) = run_id_opt.as_deref() {
+        // Electron reopenRun: closed run -> running, error/ended cleared.
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'running', error = NULL, ended_at = NULL, updated_at = ?1 \
+             WHERE run_id = ?2 AND status IN ('done', 'failed', 'stopped')",
+            params![now_iso_ms().1, run],
+        )
+        .map_err(|e| e.to_string())?;
+        ctx.workflow_cancels.lock().unwrap().remove(run);
+    }
+    let nodes = workflow_load_nodes(&conn, &wf)?;
+    let prior = workflow_prior_outputs2(
+        &conn,
+        &wf,
+        run_id_opt.as_deref(),
+        &nodes,
+        Some(&node_id),
+    );
+    let agent_id = workflow_node_agent_id(&node);
+    let input = if node.kind == "agent" {
+        build_workflow_agent_input(&node.fields, &prior)
+    } else {
+        failed_input.clone()
+    };
+    let (new_step_id, replayed) = workflow_step_begin2(
+        &conn,
+        &wf,
+        run_id_opt.as_deref(),
+        &node,
+        &failed_kind,
+        agent_id.as_deref(),
+        &input,
+        rid,
+    )?;
+    if !replayed {
+        let ctx2 = Arc::clone(ctx);
+        let wf_t = wf.clone();
+        let sid_t = new_step_id.clone();
+        std::thread::spawn(move || {
+            openbot_workflow_retry_thread(
+                ctx2, wf_t, run_id_opt, node, sid_t, prior, nodes,
+            )
+        });
+    }
+    workflow_step_record(&conn, &new_step_id)
+}
+
+/// Shared stop-run body (host fn + decide-reject). Assumes gates/pin
+/// already checked by the caller. Sets `stopping`, cancels every open
+/// step (approval steps settle immediately — no thread waits on them),
+/// kills live pids, and finalizes `stopped` directly when no running
+/// step remains for an executor thread to finish.
+fn workflow_stop_run_inner(
+    ctx: &Ctx,
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM workflow_runs WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| format!("workflow run not found: {}", run_id))?;
+    if !matches!(status.as_str(), "running" | "approval" | "stopping") {
+        return Ok(());
+    }
+    ctx.workflow_cancels
+        .lock()
+        .unwrap()
+        .insert(run_id.to_string());
+    if status != "stopping" {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'stopping', updated_at = ?1 \
+             WHERE run_id = ?2 AND status IN ('running', 'approval')",
+            params![now_iso_ms().1, run_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let mut open_steps: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT step_id, status FROM workflow_steps WHERE run_id = ?1 AND status IN ('running', 'approval')",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            open_steps.push(row);
+        }
+    }
+    let mut any_running = false;
+    for (sid, st) in &open_steps {
+        ctx.workflow_step_cancels.lock().unwrap().insert(sid.clone());
+        if let Some(pid) = ctx
+            .workflow_step_pids
+            .lock()
+            .unwrap()
+            .get(sid)
+            .copied()
+        {
+            kill_process_group(pid);
+        }
+        if st == "approval" {
+            let _ = workflow_step_settle(conn, sid, "stopped", None, None);
+        } else {
+            any_running = true;
+        }
+    }
+    if !any_running {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'stopped', ended_at = ?1, updated_at = ?1 \
+             WHERE run_id = ?2 AND status = 'stopping'",
+            params![now_iso_ms().1, run_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// workflows:stop-run (decodeVoid).
+fn openbot_workflow_stop_run(ctx: &Arc<Ctx>, run_id: &str) -> Result<(), String> {
+    let rid = run_id.trim();
+    if !openbot_valid_request_id(rid) {
+        return Err("photon.openbot.workflow_stop_run: invalid runId".to_string());
+    }
+    workflow_engine_gate()?;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    openbot_check_pin(&conn)?;
+    workflow_stop_run_inner(ctx, &conn, rid)
+}
+
+/// workflows:stop-step (decodeVoid). A running step is cancelled
+/// cooperatively (its executor/collect loop settles it `stopped` and
+/// finishes the run); an approval step has no waiting thread, so it
+/// settles here and its run goes through stop-run finalization.
+fn openbot_workflow_stop_step(ctx: &Arc<Ctx>, step_id: &str) -> Result<(), String> {
+    use rusqlite::params;
+    let sid = step_id.trim();
+    if !openbot_valid_request_id(sid) {
+        return Err("photon.openbot.workflow_stop_step: invalid stepId".to_string());
+    }
+    workflow_engine_gate()?;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    openbot_check_pin(&conn)?;
+    let row: (String, Option<String>) = conn
+        .query_row(
+            "SELECT status, run_id FROM workflow_steps WHERE step_id = ?1",
+            params![sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| format!("workflow step not found: {}", sid))?;
+    let (status, run_id) = row;
+    if status != "running" && status != "approval" {
+        return Ok(());
+    }
+    ctx.workflow_step_cancels.lock().unwrap().insert(sid.to_string());
+    if let Some(pid) = ctx
+        .workflow_step_pids
+        .lock()
+        .unwrap()
+        .get(sid)
+        .copied()
+    {
+        kill_process_group(pid);
+    }
+    if status == "approval" {
+        workflow_step_settle(&conn, sid, "stopped", None, None)?;
+        if let Some(run) = run_id.as_deref() {
+            workflow_stop_run_inner(ctx, &conn, run)?;
+        }
+    }
+    Ok(())
+}
+
+/// workflows:decide (decodeVoid). Approval step only: approve settles
+/// done with output = step.input and resumes the walk after the node;
+/// reject settles stopped and stops the run (Electron stopRunNow).
+fn openbot_workflow_decide(
+    ctx: &Arc<Ctx>,
+    step_id: &str,
+    approved: bool,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let sid = step_id.trim();
+    if !openbot_valid_request_id(sid) {
+        return Err("photon.openbot.workflow_decide: invalid stepId".to_string());
+    }
+    workflow_engine_gate()?;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    openbot_check_pin(&conn)?;
+    type DecideRow = (String, Option<String>, String, String, String);
+    let row: DecideRow = conn
+        .query_row(
+            "SELECT status, run_id, workflow_id, node_id, input FROM workflow_steps WHERE step_id = ?1",
+            params![sid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .map_err(|_| format!("workflow step not found: {}", sid))?;
+    let (status, run_id, wf, node_id, input) = row;
+    if status != "approval" {
+        return Err(format!(
+            "workflows:decide step is not awaiting a decision (status {})",
+            status
+        ));
+    }
+    if approved {
+        workflow_step_settle(&conn, sid, "done", Some(&input), None)?;
+    } else {
+        workflow_step_settle(&conn, sid, "stopped", None, None)?;
+    }
+    let run = match run_id {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+    if approved {
+        let rows = conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running', error = NULL, ended_at = NULL, updated_at = ?1 \
+                 WHERE run_id = ?2 AND status = 'approval'",
+                params![now_iso_ms().1, run],
+            )
+            .map_err(|e| e.to_string())?;
+        if rows == 0 {
+            // concurrently stopped/finished: do not resurrect the run
+            eprintln!(
+                "[workflow-engine] decide-approve run={} step={} (run no longer approval; not resuming)",
+                run, sid
+            );
+            return Ok(());
+        }
+        ctx.workflow_cancels.lock().unwrap().remove(&run);
+        let ctx2 = Arc::clone(ctx);
+        std::thread::spawn(move || {
+            openbot_workflow_continue_thread(ctx2, wf, run, node_id)
+        });
+    } else {
+        workflow_stop_run_inner(ctx, &conn, &run)?;
+    }
+    Ok(())
+}
+
+/// Resolve a public task id (legacy_task_id, else thread_id) to its
+/// thread for an agent; also accepts a bare thread_id.
+fn openbot_resolve_task_thread(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    task_id: &str,
+) -> Option<String> {
+    use rusqlite::params;
+    let by_task: Option<String> = conn
+        .query_row(
+            "SELECT t.thread_id FROM projection_agent_threads t \
+             WHERE t.agent_id = ?1 AND (t.legacy_task_id = ?2 OR (t.legacy_task_id IS NULL AND t.thread_id = ?2)) LIMIT 1",
+            params![agent_id, task_id],
+            |r| r.get(0),
+        )
+        .ok();
+    by_task.or_else(|| {
+        conn.query_row(
+            "SELECT thread_id FROM projection_threads WHERE thread_id = ?1 AND agent_id = ?2",
+            params![task_id, agent_id],
+            |r| r.get(0),
+        )
+        .ok()
+    })
+}
+
+/// Shared turn interrupt: refuse while Electron owns the turn (our
+/// engine never claims turns then, so no Photon pid can exist);
+/// otherwise record the cancel (covers the pre-pid window — the turn
+/// loop polls and kills its own pid on the first tick) and kill the
+/// registered pid eagerly when present.
+fn openbot_interrupt_turn(ctx: &Ctx, turn_id: &str) -> Result<(), String> {
+    if openbot_process_running() && !turn_engine_force() {
+        return Err(
+            "cannot interrupt a live Electron turn from the Photon port (stopped-app model)"
+                .to_string(),
+        );
+    }
+    ctx.turn_cancels.lock().unwrap().insert(turn_id.to_string());
+    if let Some(pid) = ctx.turn_pids.lock().unwrap().get(turn_id).copied() {
+        kill_process_group(pid);
+    }
+    Ok(())
+}
+
+/// agent:tasks:stop (decodeVoid): idle task = truthful no-op; live
+/// Photon turn = interrupt above. Queued-work refusal stays in the
+/// main.as fragment (mailbox taskId lookup), unchanged.
+fn openbot_task_stop(
+    ctx: &Arc<Ctx>,
+    agent_id: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let aid = agent_id.trim();
+    let tid = task_id.trim();
+    if !openbot_valid_request_id(aid) || !openbot_valid_request_id(tid) {
+        return Err("photon.openbot.task_stop(agentId, taskId)".to_string());
+    }
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    let thread_id = openbot_resolve_task_thread(&conn, aid, tid)
+        .ok_or_else(|| "agent:tasks:stop task not found".to_string())?;
+    let active: Option<String> = conn
+        .query_row(
+            "SELECT active_turn_id FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    match active {
+        Some(t) if !t.trim().is_empty() => openbot_interrupt_turn(ctx, &t),
+        _ => Ok(()),
+    }
+}
+
+/// agent:interrupt (decodeVoid, bonus): unknown/completed turns are a
+/// tolerant no-op (Electron interrupt returns void when nothing is
+/// running); a live Photon turn is interrupted; a live Electron turn
+/// is the honest stopped-app error.
+fn openbot_turn_interrupt(
+    ctx: &Arc<Ctx>,
+    agent_id: &str,
+    turn_id: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let aid = agent_id.trim();
+    let tid = turn_id.trim();
+    if !openbot_valid_request_id(aid) || !openbot_valid_request_id(tid) {
+        return Err("photon.openbot.turn_interrupt(agentId, turnId)".to_string());
+    }
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    let owned: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_turns t \
+             JOIN projection_threads th ON th.thread_id = t.thread_id \
+             WHERE t.turn_id = ?1 AND th.agent_id = ?2",
+            params![tid, aid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if owned == 0 {
+        return Ok(());
+    }
+    openbot_interrupt_turn(ctx, tid)
+}
+
+/// Persist a compaction summary (Electron ThreadSummaries.saveThreadSummary
+/// shape): thread.summary-created event + receipt + activity via
+/// insert_thread_conversation_event, summary row with the event seq,
+/// thread LES advanced — all in one tx.
+fn openbot_compact_store(
+    thread_id: &str,
+    through_message_id: &str,
+    summary: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    let summary_id = uuid4_string()?;
+    let now = now_iso_ms().1;
+    let est: i64 = (summary.chars().count() / 4).max(1) as i64;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| e.to_string())?;
+    let body = (|| -> Result<(), String> {
+        let detail = json!({
+            "id": summary_id,
+            "threadId": thread_id,
+            "throughMessageId": through_message_id,
+            "text": summary,
+            "estimatedTokens": est,
+            "createdAt": now,
+        });
+        let message_count = thread_message_count_capped(&conn, thread_id)?;
+        let seq = insert_thread_conversation_event(
+            &conn,
+            thread_id,
+            "thread.summary-created",
+            detail,
+            None,
+            None,
+            message_count,
+            vec![],
+            vec![],
+            &now,
+        )?;
+        conn.execute(
+            "INSERT INTO projection_thread_summaries (summary_id, thread_id, through_message_id, summary_text, estimated_tokens, created_at, last_event_sequence) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![summary_id, thread_id, through_message_id, summary, est, now, seq],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE projection_threads SET last_event_sequence = ?1, updated_at = ?2 WHERE thread_id = ?3",
+            params![seq, now, thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match body {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn openbot_compact_thread(
+    ctx: Arc<Ctx>,
+    thread_id: String,
+    provider: String,
+    model: String,
+    workspace: std::path::PathBuf,
+    prompt: String,
+    through_message_id: String,
+) {
+    match collect_provider_output(&ctx, &provider, &model, &workspace, &prompt, 600) {
+        Ok(text) => {
+            let summary = cap_chars(text.trim(), 32_000);
+            if summary.trim().is_empty() {
+                eprintln!(
+                    "[compact] thread={} provider returned an empty summary",
+                    thread_id
+                );
+            } else if let Err(e) =
+                openbot_compact_store(&thread_id, &through_message_id, &summary)
+            {
+                eprintln!(
+                    "[compact] thread={} store summary failed: {}",
+                    thread_id, e
+                );
+            } else {
+                eprintln!(
+                    "[compact] thread={} summary stored ({} chars, through {})",
+                    thread_id,
+                    summary.chars().count(),
+                    through_message_id
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[compact] thread={} summarization failed: {}",
+                thread_id, e
+            );
+        }
+    }
+    ctx.compacting_threads.lock().unwrap().remove(&thread_id);
+}
+
+/// agent:tasks:compact-context (+ agent:compact-context when task_id
+/// is empty) (decodeVoid). Electron requires an active provider
+/// session and asks the provider to compact it; Photon turns have no
+/// provider session (each turn is a fresh prompt-included-history
+/// run), so the honest Photon equivalent is: refuse while busy
+/// (active turn / queued task work / already compacting), then run a
+/// provider summarization over the thread history in a background
+/// thread and store a thread summary. Future turn prompts substitute
+/// the summary for pre-cutoff history (load_turn_claim). Returns on
+/// accept, like Electron's async compaction request; completion is
+/// observable only through the next turn's prompt (documented gap).
+fn openbot_task_compact(
+    ctx: &Arc<Ctx>,
+    agent_id: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    use rusqlite::params;
+    let aid = agent_id.trim();
+    let tid = task_id.trim();
+    if !openbot_valid_request_id(aid) {
+        return Err("photon.openbot.task_compact: invalid agentId".to_string());
+    }
+    if !tid.is_empty() && !openbot_valid_request_id(tid) {
+        return Err("photon.openbot.task_compact: invalid taskId".to_string());
+    }
+    workflow_engine_gate()?;
+    let conn = open_openbot_conn(&openbot_db_path())?;
+    openbot_check_pin(&conn)?;
+    let thread_id: String = if tid.is_empty() {
+        let (agent_json, thread_col): (String, Option<String>) = conn
+            .query_row(
+                "SELECT agent_json, thread_id FROM projection_agents WHERE agent_id = ?1",
+                params![aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| format!("agent not found: {}", aid))?;
+        let agent_obj: Value =
+            serde_json::from_str(&agent_json).unwrap_or(Value::Null);
+        thread_col
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                agent_obj
+                    .get("threadId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| format!("openbot-thread-{}", aid))
+    } else {
+        openbot_resolve_task_thread(&conn, aid, tid)
+            .ok_or_else(|| "agent:tasks:compact-context task not found".to_string())?
+    };
+    let active: Option<String> = conn
+        .query_row(
+            "SELECT active_turn_id FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(|_| format!("thread not found: {}", thread_id))?;
+    if active.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return Err(
+            "agent:tasks:compact-context: wait for the active turn to finish before compacting"
+                .to_string(),
+        );
+    }
+    if !tid.is_empty() {
+        let queued: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_deliveries d \
+                 JOIN projection_mailbox_messages m ON m.message_id = d.message_id \
+                 WHERE d.recipient_agent_id = ?1 AND json_extract(m.message_json, '$.taskId') = ?2 \
+                 AND d.status IN ('queued', 'starting', 'running')",
+                params![aid, tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if queued > 0 {
+            return Err(
+                "agent:tasks:compact-context: wait for queued task work to finish before compacting"
+                    .to_string(),
+            );
+        }
+    }
+    if ctx
+        .compacting_threads
+        .lock()
+        .unwrap()
+        .contains(&thread_id)
+    {
+        return Err(
+            "agent:tasks:compact-context unavailable: compaction already in progress"
+                .to_string(),
+        );
+    }
+    // Transcript: newest 40 user/final_answer/commentary rows within
+    // ~60k chars (same cap family as load_turn_claim), oldest first.
+    let mut desc: Vec<(String, bool, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, author, message_json FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND status != 'streaming' \
+                 AND (author = 'user' OR (author = 'assistant' AND item_type IN ('final_answer','commentary'))) \
+                 ORDER BY ordinal DESC LIMIT 40",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            let (mid, author, mj) = row;
+            let text = serde_json::from_str::<Value>(&mj)
+                .ok()
+                .and_then(|v| {
+                    v.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            desc.push((mid, author == "user", text));
+        }
+    }
+    let mut kept: Vec<(String, bool, String)> = Vec::new();
+    let mut total = 0usize;
+    for item in desc {
+        let n = item.2.chars().count();
+        if !kept.is_empty() && total + n > 60_000 {
+            break;
+        }
+        total += n;
+        kept.push(item);
+    }
+    kept.reverse();
+    if kept.len() < 2 {
+        return Err(
+            "agent:tasks:compact-context unavailable: no conversation history to compact"
+                .to_string(),
+        );
+    }
+    let through_id = kept.last().unwrap().0.clone();
+    let transcript = kept
+        .iter()
+        .map(|(_, is_user, t)| {
+            format!(
+                "{}: {}",
+                if *is_user { "User" } else { "Assistant" },
+                t.trim()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (provider, model, name) = resolve_workflow_agent(&conn, aid)?;
+    let workspace = openbot_workspace_for_agent(&conn, aid)?;
+    let agents_md = std::fs::read_to_string(workspace.join("AGENTS.md"))
+        .map(|t| cap_chars(&t, 32000))
+        .unwrap_or_default();
+    let prompt = {
+        let mut parts: Vec<String> = Vec::new();
+        if !agents_md.trim().is_empty() {
+            parts.push(agents_md.trim_end().to_string());
+        }
+        parts.push(format!(
+            "You are {}. Summarize the conversation transcript below so it can replace the full history in future prompts. Preserve decisions, facts, names, identifiers, file paths, code details, and open tasks. Reply with the summary only, no preamble.",
+            name
+        ));
+        parts.push(transcript);
+        let assembled = parts.join("\n\n");
+        if assembled.len() <= 110_000 {
+            assembled
+        } else {
+            cap_chars(&assembled, 100_000)
+        }
+    };
+    ctx.compacting_threads
+        .lock()
+        .unwrap()
+        .insert(thread_id.clone());
+    let ctx2 = Arc::clone(ctx);
+    let tid_s = thread_id.clone();
+    std::thread::spawn(move || {
+        openbot_compact_thread(
+            ctx2, tid_s, provider, model, workspace, prompt, through_id,
+        )
+    });
+    Ok(())
 }
 
 fn browser_tab_record(tab: &BrowserTab) -> alloyscript::Object {
@@ -10854,6 +12829,290 @@ fn agent_apply_patch(
     Ok(())
 }
 
+const AGENT_HOST_LIMIT: usize = 500;
+const AGENT_AVATAR_STORED_BYTES_MAX: usize = 512 * 1024;
+const AGENT_COPY_MAX_ENTRIES: usize = 50_000;
+
+fn agent_avatars_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(openbot_config_dir())
+        .join("avatars")
+        .join("agents")
+}
+
+fn agent_duplications_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(openbot_config_dir()).join("agent-duplications")
+}
+
+fn agent_avatar_extension(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+fn agent_avatar_sniff_ok(mime: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > AGENT_AVATAR_STORED_BYTES_MAX {
+        return false;
+    }
+    match mime {
+        "image/png" => bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        "image/jpeg" => bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff],
+        "image/webp" => {
+            bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+        }
+        _ => false,
+    }
+}
+
+fn agent_url_component_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn agent_url_component_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn agent_is_uuid_shaped(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    for (i, b) in s.bytes().enumerate() {
+        let dash = matches!(i, 8 | 13 | 18 | 23);
+        if dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || (b'A'..=b'F').contains(&b)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn agent_avatar_url(agent_id: &str, version: &str, mime: &str) -> String {
+    format!(
+        "openbot-avatar://agent/{}?v={}&type={}",
+        agent_url_component_encode(agent_id),
+        agent_url_component_encode(version),
+        agent_url_component_encode(mime)
+    )
+}
+
+fn agent_parse_avatar_url(value: &str, expected_id: &str) -> Option<(String, String)> {
+    let rest = value.strip_prefix("openbot-avatar://agent/")?;
+    let (id_part, query) = rest.split_once('?')?;
+    let raw_id = id_part.split('/').next().unwrap_or("");
+    if agent_url_component_decode(raw_id)? != expected_id {
+        return None;
+    }
+    let mut version: Option<String> = None;
+    let mut mime: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "v" => version = Some(agent_url_component_decode(v)?),
+                "type" => mime = Some(agent_url_component_decode(v)?),
+                _ => {}
+            }
+        }
+    }
+    let version = version?;
+    let mime = mime?;
+    if !agent_is_uuid_shaped(&version) || agent_avatar_extension(&mime).is_none() {
+        return None;
+    }
+    Some((version, mime))
+}
+
+fn agent_avatar_path(agent_id: &str, version: &str, mime: &str) -> Option<std::path::PathBuf> {
+    let ext = agent_avatar_extension(mime)?;
+    Some(agent_avatars_root().join(agent_id).join(format!("{}.{}", version, ext)))
+}
+
+fn agent_resolve_avatar(agent_json: &Value) -> Option<(std::path::PathBuf, String, String)> {
+    let id = agent_json.get("id")?.as_str()?;
+    let url = agent_json.get("avatarUrl")?.as_str()?;
+    let (version, mime) = agent_parse_avatar_url(url, id)?;
+    let path = agent_avatar_path(id, &version, &mime)?;
+    Some((path, version, mime))
+}
+
+fn agent_mkdir_0700(path: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn agent_duplicate_name(source_name: &str, existing: &[String]) -> Result<String, String> {
+    // Electron duplicateAgentName: strip one trailing " copy"/" copy N"
+    // (case-insensitive), then "<base> copy", "<base> copy 2", ...
+    // first case-insensitively unused name, base truncated so the
+    // candidate fits 80 chars.
+    let trimmed = source_name.trim();
+    let bytes = trimmed.as_bytes();
+    let mut base: &str = trimmed;
+    let digits_start = {
+        let mut i = bytes.len();
+        while i > 0 && bytes[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        i
+    };
+    if digits_start < bytes.len()
+        && digits_start >= 6
+        && trimmed[digits_start - 6..digits_start].eq_ignore_ascii_case(" copy ")
+    {
+        base = trimmed[..digits_start - 6].trim_end();
+    } else if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(" copy") {
+        base = trimmed[..trimmed.len() - 5].trim_end();
+    }
+    if base.is_empty() {
+        base = trimmed;
+    }
+    for index in 1..=(AGENT_HOST_LIMIT + 1) {
+        let suffix = if index == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {}", index)
+        };
+        let keep = 80usize.saturating_sub(suffix.chars().count()).max(1);
+        let cand_base: String = base.chars().take(keep).collect();
+        let candidate = format!("{}{}", cand_base.trim_end(), suffix);
+        let taken = existing
+            .iter()
+            .any(|n| n.to_lowercase() == candidate.to_lowercase());
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    Err("agent_duplicate: could not find a copy name".to_string())
+}
+
+fn agent_sidebar_layout_value(roster_ids: &[String]) -> Value {
+    json!({
+        "revision": 0,
+        "sections": [],
+        "order": ["people", "unassigned"],
+        "agentAssignments": {},
+        "agentOrder": roster_ids
+    })
+}
+
+fn agent_copy_tree(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    src_root: &std::path::Path,
+    dst_root: &std::path::Path,
+    budget: &mut usize,
+) -> Result<(), String> {
+    *budget += 1;
+    if *budget > AGENT_COPY_MAX_ENTRIES {
+        return Err("agent_duplicate: workspace copy exceeds entry limit".to_string());
+    }
+    let md = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("agent_duplicate: stat {}: {}", src.display(), e))?;
+    let ftype = md.file_type();
+    if ftype.is_symlink() {
+        let target = std::fs::read_link(src)
+            .map_err(|e| format!("agent_duplicate: readlink {}: {}", src.display(), e))?;
+        if target.is_absolute() && target.starts_with(src_root) {
+            let rel = target
+                .strip_prefix(src_root)
+                .map_err(|e| format!("agent_duplicate: symlink rewrite: {}", e))?;
+            let rewritten = dst_root.join(rel);
+            std::os::unix::fs::symlink(&rewritten, dst)
+                .map_err(|e| format!("agent_duplicate: symlink {}: {}", dst.display(), e))?;
+        } else {
+            std::os::unix::fs::symlink(&target, dst)
+                .map_err(|e| format!("agent_duplicate: symlink {}: {}", dst.display(), e))?;
+        }
+        return Ok(());
+    }
+    if md.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|e| format!("agent_duplicate: mkdir {}: {}", dst.display(), e))?;
+        let rd = std::fs::read_dir(src)
+            .map_err(|e| format!("agent_duplicate: read {}: {}", src.display(), e))?;
+        for entry in rd {
+            let entry = entry
+                .map_err(|e| format!("agent_duplicate: read {}: {}", src.display(), e))?;
+            let name = entry.file_name();
+            agent_copy_tree(&entry.path(), &dst.join(&name), src_root, dst_root, budget)?;
+        }
+        return Ok(());
+    }
+    if md.is_file() {
+        std::fs::copy(src, dst)
+            .map_err(|e| format!("agent_duplicate: copy {}: {}", src.display(), e))?;
+        return Ok(());
+    }
+    Err(format!(
+        "agent_duplicate: unsupported file type at {}",
+        src.display()
+    ))
+}
+
+fn agent_load_roster(
+    conn: &rusqlite::Connection,
+    err_prefix: &str,
+) -> Result<(Vec<(String, String, i64)>, Vec<Value>), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT agent_id, agent_json, sort_order FROM projection_agents \
+             ORDER BY sort_order, agent_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+    let mut roster: Vec<Value> = Vec::new();
+    for (id, agent_json, _sort) in rows.iter() {
+        let v: Value = serde_json::from_str(agent_json)
+            .map_err(|e| format!("{}: stored agent {} json: {}", err_prefix, id, e))?;
+        roster.push(v);
+    }
+    Ok((rows, roster))
+}
+
+
 /// Shared roster commit for agent create/update (Electron dispatch):
 /// inserts the `agents` event carrying the full roster, rewrites only changed
 /// projection rows, projects threads, and prunes older roster events.
@@ -11032,44 +13291,27 @@ fn openbot_agent_create(
         }
         let cmd = format!("agents:agent.created:{}", operation_id);
         if let Some(result_json) = channel_receipt_result(conn, &cmd)? {
-            let v: Value =
-                serde_json::from_str(&result_json).map_err(|e| e.to_string())?;
+            let v: Value = serde_json::from_str(&result_json).map_err(|e| e.to_string())?;
             return Ok(json_value_to_object(&v));
         }
-        let mut stmt = conn
-            .prepare(
-                "SELECT agent_id, agent_json, sort_order FROM projection_agents \
-                 ORDER BY sort_order, agent_id",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(stmt);
-        let mut roster: Vec<Value> = Vec::new();
-        for (id, agent_json, _sort) in rows.iter() {
-            let v: Value = serde_json::from_str(agent_json)
-                .map_err(|e| format!("agent_create: stored agent {} json: {}", id, e))?;
+        let (rows, mut roster) = agent_load_roster(conn, "agent_create")?;
+        if rows.len() >= AGENT_HOST_LIMIT {
+            return Err("agent_create: agent limit reached".to_string());
+        }
+        for v in roster.iter() {
             if v.get("name").and_then(|n| n.as_str()).map(|n| n.trim()) == Some(name.as_str()) {
-                return Err(format!("agent_create: an agent named \"{}\" already exists.", name));
+                return Err(format!(
+                    "agent_create: an agent named \"{}\" already exists.",
+                    name
+                ));
             }
-            roster.push(v);
         }
         let agent_id = format!("agent-{}", uuid4_string()?);
         let (_, occurred) = channel_now();
         let thread_id = format!("openbot-thread-{}", agent_id);
         let workspace_path = format!("{}/Agents/{}", openbot_home_dir(), agent_id);
-        // Create defaults mirror the roster defaults used by agent:update
-        // (model/effort/access/notifications/computerUse); the renderer's
-        // validated fields are then applied through agent_apply_patch.
+        // #createRecord defaults, with Photon provider/model/effort
+        // (Electron defaults codex/gpt-6-luna/low cannot run here).
         let mut next_map = serde_json::Map::new();
         next_map.insert("id".to_string(), Value::String(agent_id.clone()));
         next_map.insert("name".to_string(), Value::String(name));
@@ -11083,16 +13325,48 @@ fn openbot_agent_create(
         );
         next_map.insert("reasoningEffort".to_string(), Value::String("medium".to_string()));
         next_map.insert("threadId".to_string(), Value::String(thread_id));
-        next_map.insert("workspacePath".to_string(), Value::String(workspace_path));
+        next_map.insert("workspacePath".to_string(), Value::String(workspace_path.clone()));
+        next_map.insert("preview".to_string(), Value::String("No messages yet".to_string()));
+        next_map.insert("updatedAt".to_string(), Value::String(occurred.clone()));
+        next_map.insert("avatarSeed".to_string(), Value::String(agent_id.clone()));
+        next_map.insert("avatarHue".to_string(), Value::Null);
+        next_map.insert("avatarUrl".to_string(), Value::Null);
         next_map.insert("access".to_string(), Value::String("full".to_string()));
         next_map.insert("computerUse".to_string(), Value::Bool(false));
         agent_apply_patch(&mut next_map, patch_obj)?;
+        // agent_apply_patch deletes some keys on null; the decode
+        // guard requires these three always present.
+        if !next_map.contains_key("avatarSeed") {
+            next_map.insert("avatarSeed".to_string(), Value::String(agent_id.clone()));
+        }
+        if !next_map.contains_key("avatarHue") {
+            next_map.insert("avatarHue".to_string(), Value::Null);
+        }
+        if !next_map.contains_key("avatarUrl") {
+            next_map.insert("avatarUrl".to_string(), Value::Null);
+        }
+        if !next_map.contains_key("preview") {
+            next_map.insert("preview".to_string(), Value::String("No messages yet".to_string()));
+        }
         next_map.insert("updatedAt".to_string(), Value::String(occurred.clone()));
         let created_agent = Value::Object(next_map.clone());
         let created_json = serde_json::to_string(&created_agent).map_err(|e| e.to_string())?;
-        roster.push(created_agent);
-        let seq = agent_roster_commit(conn, &cmd, "agent.created", &occurred, &rows, roster)?;
-        insert_channel_receipt(conn, &cmd, &occurred, seq, &created_json)?;
+        // Electron mkdir(workspace, 0700) before persist; rm on failure.
+        let ws_path = std::path::PathBuf::from(&workspace_path);
+        agent_mkdir_0700(&ws_path)?;
+        roster.insert(0, created_agent);
+        let committed = agent_roster_commit(conn, &cmd, "agent.created", &occurred, &rows, roster);
+        let seq = match committed {
+            Ok(seq) => seq,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&ws_path);
+                return Err(e);
+            }
+        };
+        if let Err(e) = insert_channel_receipt(conn, &cmd, &occurred, seq, &created_json) {
+            let _ = std::fs::remove_dir_all(&ws_path);
+            return Err(e);
+        }
         Ok(json_value_to_object(&Value::Object(next_map)))
     })
 }
@@ -11168,6 +13442,454 @@ fn openbot_agent_update(
         roster[idx] = updated_agent;
         let seq = agent_roster_commit(conn, &cmd, "agent.updated", &occurred, &rows, roster)?;
         insert_channel_receipt(conn, &cmd, &occurred, seq, &updated_json)?;
+        Ok(json_value_to_object(&Value::Object(next_map)))
+    })
+}
+
+fn openbot_agent_duplicate(
+    source_id: &str,
+    operation_id: &str,
+) -> Result<alloyscript::Object, String> {
+    use rusqlite::params;
+    if source_id.is_empty() || source_id.len() > 128 {
+        return Err("agent_duplicate: invalid sourceAgentId".to_string());
+    }
+    if operation_id.is_empty() || operation_id.len() > 256 {
+        return Err("agent_duplicate: invalid operationId".to_string());
+    }
+    channel_tx(|conn| {
+        let dup_cmd = format!("agent-duplication:{}", operation_id);
+        // Replay (Electron committedAgentDuplication): receipt
+        // result {sourceAgentId, result:{agent, layout}}; agent is
+        // re-read from current projection, layout from the receipt.
+        if let Some(result_json) = channel_receipt_result(conn, &dup_cmd)? {
+            let receipt: Value =
+                serde_json::from_str(&result_json).map_err(|e| e.to_string())?;
+            let receipt_source = receipt
+                .get("sourceAgentId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let result = receipt.get("result").cloned().unwrap_or(Value::Null);
+            let receipt_agent_id = result
+                .get("agent")
+                .and_then(|a| a.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if receipt_source != source_id || receipt_agent_id.is_empty() {
+                return Err("agent_duplicate: duplication receipt is invalid".to_string());
+            }
+            let current_json: String = conn
+                .query_row(
+                    "SELECT agent_json FROM projection_agents WHERE agent_id = ?1 LIMIT 1",
+                    params![receipt_agent_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| "agent_duplicate: duplicated agent is gone".to_string())?;
+            let current: Value =
+                serde_json::from_str(&current_json).map_err(|e| e.to_string())?;
+            let layout = result.get("layout").cloned().unwrap_or(Value::Null);
+            return Ok(json_value_to_object(&json!({"agent": current, "layout": layout})));
+        }
+        let (rows, roster) = agent_load_roster(conn, "agent_duplicate")?;
+        if rows.len() >= AGENT_HOST_LIMIT {
+            return Err("agent_duplicate: agent limit reached".to_string());
+        }
+        let source_idx = rows
+            .iter()
+            .position(|(id, _, _)| id == source_id)
+            .ok_or_else(|| format!("agent_duplicate: unknown agent: {}", source_id))?;
+        // DuplicationGate.assertAgentIdle (cheap Photon version): no
+        // running turn on any of the source agent's threads.
+        let running: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_turns t \
+                 JOIN projection_threads th ON th.thread_id = t.thread_id \
+                 WHERE th.agent_id = ?1 AND t.status = 'running'",
+                params![source_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if running > 0 {
+            return Err("agent_duplicate: agent is busy; wait for it to finish".to_string());
+        }
+        let source = roster[source_idx]
+            .as_object()
+            .ok_or_else(|| "agent_duplicate: stored agent must be an object".to_string())?
+            .clone();
+        let source_name = source
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let existing_names: Vec<String> = roster
+            .iter()
+            .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+            .collect();
+        let new_name = agent_duplicate_name(&source_name, &existing_names)?;
+        let new_id = format!("agent-{}", uuid4_string()?);
+        let (_, occurred) = channel_now();
+        let source_ws_raw = source
+            .get("workspacePath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let home_canon = std::fs::canonicalize(openbot_home_dir())
+            .map_err(|e| format!("agent_duplicate: openbot home: {}", e))?;
+        let source_ws = std::fs::canonicalize(&source_ws_raw)
+            .map_err(|e| format!("agent_duplicate: workspace {}: {}", source_ws_raw, e))?;
+        if !source_ws.starts_with(&home_canon) {
+            return Err("agent_duplicate: source workspace outside OpenBot home".to_string());
+        }
+        let new_ws = home_canon.join("Agents").join(&new_id);
+        let staged_ws = home_canon
+            .join("Agents")
+            .join(format!("{}.openbot-stage", new_id));
+        // #createRecord defaults + copied fields (store list).
+        let mut next_map = serde_json::Map::new();
+        next_map.insert("id".to_string(), Value::String(new_id.clone()));
+        next_map.insert("name".to_string(), Value::String(new_name));
+        next_map.insert(
+            "title".to_string(),
+            source.get("title").cloned().unwrap_or(Value::String(String::new())),
+        );
+        next_map.insert(
+            "description".to_string(),
+            source
+                .get("description")
+                .cloned()
+                .unwrap_or(Value::String(String::new())),
+        );
+        next_map.insert(
+            "notifications".to_string(),
+            source.get("notifications").cloned().unwrap_or(Value::Bool(true)),
+        );
+        next_map.insert(
+            "provider".to_string(),
+            source.get("provider").cloned().unwrap_or(Value::String("opencode".to_string())),
+        );
+        next_map.insert(
+            "model".to_string(),
+            source
+                .get("model")
+                .cloned()
+                .unwrap_or(Value::String("opencode/muse-ember-1.1-free".to_string())),
+        );
+        next_map.insert(
+            "reasoningEffort".to_string(),
+            source
+                .get("reasoningEffort")
+                .cloned()
+                .unwrap_or(Value::String("medium".to_string())),
+        );
+        if let Some(v) = source.get("sessionSettingOverrides") {
+            next_map.insert("sessionSettingOverrides".to_string(), v.clone());
+        }
+        next_map.insert(
+            "access".to_string(),
+            source.get("access").cloned().unwrap_or(Value::String("full".to_string())),
+        );
+        if let Some(v) = source.get("additionalFolders") {
+            next_map.insert("additionalFolders".to_string(), v.clone());
+        }
+        if let Some(folders) = source.get("excludedFolders").and_then(|v| v.as_array()) {
+            let mut remapped: Vec<Value> = Vec::new();
+            for f in folders {
+                let fs = f.as_str().unwrap_or("");
+                if !fs.is_empty() && std::path::Path::new(fs).starts_with(&source_ws) {
+                    if let Ok(rel) = std::path::Path::new(fs).strip_prefix(&source_ws) {
+                        remapped.push(Value::String(new_ws.join(rel).to_string_lossy().into_owned()));
+                        continue;
+                    }
+                }
+                remapped.push(f.clone());
+            }
+            next_map.insert("excludedFolders".to_string(), Value::Array(remapped));
+        }
+        next_map.insert(
+            "computerUse".to_string(),
+            source.get("computerUse").cloned().unwrap_or(Value::Bool(false)),
+        );
+        if source.get("memory") == Some(&Value::Bool(false)) {
+            next_map.insert("memory".to_string(), Value::Bool(false));
+        }
+        for field in ["busyMessageMode", "taskLimit", "backupModels", "chatColor", "liveVoice", "spokenVoice"] {
+            if let Some(v) = source.get(field) {
+                next_map.insert(field.to_string(), v.clone());
+            }
+        }
+        if let Some(v) = source.get("browserProfileId") {
+            next_map.insert("browserProfileId".to_string(), v.clone());
+            next_map.insert("ownBrowserSession".to_string(), Value::Bool(true));
+        }
+        // Avatar seed/hue/color are copied verbatim (evidence), the
+        // avatar FILE is copied with the same version below.
+        next_map.insert(
+            "avatarSeed".to_string(),
+            source
+                .get("avatarSeed")
+                .cloned()
+                .unwrap_or(Value::String(new_id.clone())),
+        );
+        next_map.insert(
+            "avatarHue".to_string(),
+            source.get("avatarHue").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(v) = source.get("avatarColor") {
+            next_map.insert("avatarColor".to_string(), v.clone());
+        }
+        let source_avatar = agent_resolve_avatar(&Value::Object(source.clone()));
+        // Photon provisioning (deviation, see report): Electron store
+        // leaves threadId=null and ensureThreadId persists lazily.
+        next_map.insert(
+            "threadId".to_string(),
+            Value::String(format!("openbot-thread-{}", new_id)),
+        );
+        next_map.insert(
+            "workspacePath".to_string(),
+            Value::String(new_ws.to_string_lossy().into_owned()),
+        );
+        next_map.insert("preview".to_string(), Value::String("No messages yet".to_string()));
+        next_map.insert("updatedAt".to_string(), Value::String(occurred.clone()));
+        if let Some((_, version, mime)) = &source_avatar {
+            next_map.insert(
+                "avatarUrl".to_string(),
+                Value::String(agent_avatar_url(&new_id, version, mime)),
+            );
+        } else {
+            next_map.insert("avatarUrl".to_string(), Value::Null);
+        }
+        // Staging + marker, mirroring Electron (cleanup on failure).
+        let dup_root = agent_duplications_root();
+        agent_mkdir_0700(&dup_root)?;
+        let marker_path = dup_root.join(format!("{}.json", new_id));
+        let avatar_root = agent_avatars_root();
+        let staged_avatar_dir = avatar_root.join(format!("{}.openbot-stage", new_id));
+        let final_avatar_dir = avatar_root.join(&new_id);
+        let cleanup = |staged_ws: &std::path::Path,
+                       new_ws: &std::path::Path,
+                       staged_avatar: &std::path::Path,
+                       final_avatar: &std::path::Path,
+                       marker: &std::path::Path| {
+            let _ = std::fs::remove_dir_all(staged_ws);
+            let _ = std::fs::remove_dir_all(new_ws);
+            let _ = std::fs::remove_dir_all(staged_avatar);
+            let _ = std::fs::remove_dir_all(final_avatar);
+            let _ = std::fs::remove_file(marker);
+        };
+        let staged = (|conn: &rusqlite::Connection| -> Result<i64, String> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true).mode(0o600);
+                use std::io::Write;
+                let mut f = opts
+                    .open(&marker_path)
+                    .map_err(|e| format!("agent_duplicate: marker: {}", e))?;
+                f.write_all(
+                    format!(
+                        "{{\"operationId\":{},\"sourceAgentId\":{}}}\n",
+                        Value::String(operation_id.to_string()),
+                        Value::String(source_id.to_string())
+                    )
+                    .as_bytes(),
+                )
+                .map_err(|e| format!("agent_duplicate: marker: {}", e))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(
+                    &marker_path,
+                    format!(
+                        "{{\"operationId\":{},\"sourceAgentId\":{}}}\n",
+                        Value::String(operation_id.to_string()),
+                        Value::String(source_id.to_string())
+                    ),
+                )
+                .map_err(|e| format!("agent_duplicate: marker: {}", e))?;
+            }
+            let mut budget: usize = 0;
+            agent_copy_tree(&source_ws, &staged_ws, &source_ws, &staged_ws, &mut budget)?;
+            if let Some((src_file, version, mime)) = &source_avatar {
+                agent_mkdir_0700(&staged_avatar_dir)?;
+                let ext = agent_avatar_extension(mime).unwrap_or("png");
+                let dst_file = staged_avatar_dir.join(format!("{}.{}", version, ext));
+                std::fs::copy(src_file, &dst_file)
+                    .map_err(|e| format!("agent_duplicate: avatar copy: {}", e))?;
+            }
+            std::fs::rename(&staged_ws, &new_ws)
+                .map_err(|e| format!("agent_duplicate: rename workspace: {}", e))?;
+            if source_avatar.is_some() {
+                std::fs::rename(&staged_avatar_dir, &final_avatar_dir)
+                    .map_err(|e| format!("agent_duplicate: rename avatar: {}", e))?;
+            }
+            let copied_agent = Value::Object(next_map.clone());
+            let copied_json = serde_json::to_string(&copied_agent).map_err(|e| e.to_string())?;
+            let roster_ids: Vec<String> = {
+                let mut ids: Vec<String> = vec![new_id.clone()];
+                for (id, _, _) in rows.iter() {
+                    ids.push(id.clone());
+                }
+                ids
+            };
+            let layout = agent_sidebar_layout_value(&roster_ids);
+            let mut new_roster: Vec<Value> = vec![copied_agent.clone()];
+            new_roster.extend(roster.iter().cloned());
+            let roster_cmd = format!("agents:agent.duplicated:{}", operation_id);
+            let seq = agent_roster_commit(
+                conn,
+                &roster_cmd,
+                "agent.duplicated",
+                &occurred,
+                &rows,
+                new_roster,
+            )?;
+            insert_channel_receipt(conn, &roster_cmd, &occurred, seq, &copied_json)?;
+            // Electron commitAgentDuplication event + receipt.
+            let dup_event_id = uuid4_string()?;
+            conn.execute(
+                "INSERT INTO orchestration_events \
+                 (event_id, command_id, aggregate_type, aggregate_id, event_type, occurred_at, payload_json) \
+                 VALUES (?1, ?2, 'agent-duplications', ?3, 'agent-duplication.committed', ?4, ?5)",
+                params![
+                    dup_event_id,
+                    dup_cmd,
+                    new_id,
+                    occurred,
+                    json!({"sourceAgentId": source_id, "duplicateAgentId": new_id}).to_string()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let dup_seq = conn.last_insert_rowid();
+            let receipt_result = json!({
+                "sourceAgentId": source_id,
+                "result": {"agent": copied_agent, "layout": layout}
+            })
+            .to_string();
+            insert_channel_receipt(conn, &dup_cmd, &occurred, dup_seq, &receipt_result)?;
+            Ok(seq)
+        })(conn);
+        if let Err(e) = staged {
+            cleanup(&staged_ws, &new_ws, &staged_avatar_dir, &final_avatar_dir, &marker_path);
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&marker_path);
+        let current = Value::Object(next_map);
+        let roster_ids: Vec<String> = {
+            let mut ids: Vec<String> = vec![current
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()];
+            for (id, _, _) in rows.iter() {
+                ids.push(id.clone());
+            }
+            ids
+        };
+        Ok(json_value_to_object(
+            &json!({"agent": current, "layout": agent_sidebar_layout_value(&roster_ids)}),
+        ))
+    })
+}
+
+fn openbot_agent_set_avatar(
+    agent_id: &str,
+    mime_type: &str,
+    base64: &str,
+    operation_id: &str,
+) -> Result<alloyscript::Object, String> {
+    if agent_id.is_empty() || agent_id.len() > 128 {
+        return Err("agent_set_avatar: invalid agentId".to_string());
+    }
+    if operation_id.is_empty() || operation_id.len() > 256 {
+        return Err("agent_set_avatar: invalid operationId".to_string());
+    }
+    let removing = mime_type.is_empty() && base64.is_empty();
+    if !removing {
+        if agent_avatar_extension(mime_type).is_none() {
+            return Err("agent_set_avatar: invalid avatar image".to_string());
+        }
+        if base64.is_empty() || base64.len() > AGENT_AVATAR_STORED_BYTES_MAX / 3 * 4 + 8 {
+            return Err("agent_set_avatar: invalid avatar image".to_string());
+        }
+    }
+    channel_tx(|conn| {
+        let event_type = if removing {
+            "agent.avatar-removed"
+        } else {
+            "agent.avatar-updated"
+        };
+        let cmd = format!("agents:{}:{}", event_type, operation_id);
+        if let Some(result_json) = channel_receipt_result(conn, &cmd)? {
+            let v: Value = serde_json::from_str(&result_json).map_err(|e| e.to_string())?;
+            return Ok(json_value_to_object(&v));
+        }
+        let (rows, mut roster) = agent_load_roster(conn, "agent_set_avatar")?;
+        let idx = rows
+            .iter()
+            .position(|(id, _, _)| id == agent_id)
+            .ok_or_else(|| format!("agent_set_avatar: unknown agent: {}", agent_id))?;
+        let mut next_map = roster[idx]
+            .as_object()
+            .ok_or_else(|| "agent_set_avatar: stored agent must be an object".to_string())?
+            .clone();
+        let previous_avatar = agent_resolve_avatar(&Value::Object(next_map.clone()));
+        let (_, occurred) = channel_now();
+        let mut written_file: Option<std::path::PathBuf> = None;
+        if removing {
+            next_map.insert("avatarUrl".to_string(), Value::Null);
+        } else {
+            let bytes = base64_decode_bytes(base64)
+                .ok_or_else(|| "agent_set_avatar: invalid avatar image".to_string())?;
+            if !agent_avatar_sniff_ok(mime_type, &bytes) {
+                return Err("agent_set_avatar: invalid avatar image".to_string());
+            }
+            let version = uuid4_string()?;
+            let ext = agent_avatar_extension(mime_type).unwrap_or("png");
+            let dir = agent_avatars_root().join(agent_id);
+            agent_mkdir_0700(&dir)?;
+            let target = dir.join(format!("{}.{}", version, ext));
+            let tmp = dir.join(format!(".photon-tmp-{}-{}", std::process::id(), version));
+            if let Err(e) = std::fs::write(&tmp, &bytes) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("agent_set_avatar: write avatar: {}", e));
+            }
+            if let Err(e) = std::fs::rename(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("agent_set_avatar: write avatar: {}", e));
+            }
+            written_file = Some(target);
+            next_map.insert(
+                "avatarUrl".to_string(),
+                Value::String(agent_avatar_url(agent_id, &version, mime_type)),
+            );
+        }
+        next_map.insert("updatedAt".to_string(), Value::String(occurred.clone()));
+        let updated_agent = Value::Object(next_map.clone());
+        let updated_json = serde_json::to_string(&updated_agent).map_err(|e| e.to_string())?;
+        roster[idx] = updated_agent;
+        let committed = agent_roster_commit(conn, &cmd, event_type, &occurred, &rows, roster);
+        let seq = match committed {
+            Ok(seq) => seq,
+            Err(e) => {
+                if let Some(f) = &written_file {
+                    let _ = std::fs::remove_file(f);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = insert_channel_receipt(conn, &cmd, &occurred, seq, &updated_json) {
+            if let Some(f) = &written_file {
+                let _ = std::fs::remove_file(f);
+            }
+            return Err(e);
+        }
+        if let Some((prev_path, _, _)) = &previous_avatar {
+            if written_file.as_ref() != Some(prev_path) {
+                let _ = std::fs::remove_file(prev_path);
+            }
+        }
         Ok(json_value_to_object(&Value::Object(next_map)))
     })
 }
@@ -12056,6 +14778,150 @@ fn openbot_send_to_task(
         }
     }
 }
+
+
+/// Phase 4 (S7 spec): local GitHub CLI status/repos + storage statvfs.
+/// Read-only subprocesses (gh api/repo list, argv-only via timeout);
+/// NEVER gh auth login/logout (would mint/mDestroy machine-wide gh
+/// credentials beyond this connector's scope).
+fn photon_gh_run(args: &[&str], secs: u64) -> Result<String, String> {
+    let out = std::process::Command::new("timeout")
+        .arg(secs.to_string())
+        .arg("gh")
+        .args(args)
+        .output()
+        .map_err(|e| format!("gh spawn failed: {}", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "gh {} failed: {}",
+            args.first().copied().unwrap_or("?"),
+            err.lines().next().unwrap_or("non-zero exit")
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn github_status_object() -> alloyscript::Object {
+    use alloyscript::Object as O;
+    use std::collections::BTreeMap;
+    let disconnected = |available: bool| {
+        let mut r = BTreeMap::new();
+        r.insert("available".into(), O::Bool(available));
+        r.insert("state".into(), O::Str("disconnected".into()));
+        for k in ["login", "avatarUrl", "userCode", "verificationUri", "error"] {
+            r.insert(k.into(), O::Null);
+        }
+        O::Record(r)
+    };
+    let text = match photon_gh_run(
+        &["api", "user", "-q", "{login:.login,avatarUrl:.avatar_url}"],
+        15,
+    ) {
+        Ok(t) => t,
+        Err(_) => return disconnected(false),
+    };
+    let v: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return disconnected(false),
+    };
+    let login = v.get("login").and_then(|x| x.as_str()).unwrap_or("");
+    if login.is_empty() || login.len() > 128 {
+        return disconnected(true);
+    }
+    let mut r = BTreeMap::new();
+    r.insert("available".into(), O::Bool(true));
+    r.insert("state".into(), O::Str("connected".into()));
+    r.insert("login".into(), O::Str(login.to_string()));
+    r.insert(
+        "avatarUrl".into(),
+        match v.get("avatarUrl").and_then(|x| x.as_str()) {
+            Some(u) if !u.is_empty() && u.len() <= 2048 => O::Str(u.to_string()),
+            _ => O::Null,
+        },
+    );
+    for k in ["userCode", "verificationUri", "error"] {
+        r.insert(k.into(), O::Null);
+    }
+    O::Record(r)
+}
+
+fn github_repositories_object() -> alloyscript::Object {
+    use alloyscript::Object as O;
+    use std::collections::BTreeMap;
+    let empty = || {
+        let mut r = BTreeMap::new();
+        r.insert("repositories".into(), O::Array(vec![]));
+        r.insert("total".into(), O::Int(0));
+        O::Record(r)
+    };
+    let text = match photon_gh_run(
+        &["repo", "list", "--json", "nameWithOwner,isPrivate", "--limit", "100"],
+        20,
+    ) {
+        Ok(t) => t,
+        Err(_) => return empty(),
+    };
+    let arr: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return empty(),
+    };
+    let items = match arr.as_array() {
+        Some(a) => a,
+        None => return empty(),
+    };
+    let mut repos: Vec<alloyscript::Object> = Vec::new();
+    for it in items.iter().take(100) {
+        let full = it.get("nameWithOwner").and_then(|x| x.as_str()).unwrap_or("");
+        let priv_ = it.get("isPrivate").and_then(|x| x.as_bool());
+        if full.is_empty() || full.len() > 512 || priv_.is_none() {
+            continue;
+        }
+        let mut r = BTreeMap::new();
+        r.insert("fullName".into(), O::Str(full.to_string()));
+        r.insert("private".into(), O::Bool(priv_.unwrap()));
+        repos.push(O::Record(r));
+    }
+    let total = repos.len() as i64;
+    let mut rec = BTreeMap::new();
+    rec.insert("repositories".into(), O::Array(repos));
+    rec.insert("total".into(), O::Int(total));
+    O::Record(rec)
+}
+
+fn storage_disk_object() -> Result<alloyscript::Object, String> {
+    use alloyscript::Object as O;
+    use std::collections::BTreeMap;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = openbot_config_dir();
+        let cpath = std::ffi::CString::new(std::path::Path::new(&dir).as_os_str().as_bytes())
+            .map_err(|_| "storage_disk: bad config path".to_string())?;
+        extern "C" {
+            fn statvfs(path: *const std::os::raw::c_char, buf: *mut u64) -> std::os::raw::c_int;
+        }
+        // glibc struct statvfs begins: f_bsize, f_frsize, f_blocks,
+        // f_bfree, f_bavail (unsigned long each); oversized buffer,
+        // only leading fields read. Cross-checked vs df -B1 in labs.
+        let mut buf = [0u64; 16];
+        let rc = unsafe { statvfs(cpath.as_ptr(), buf.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!("storage_disk: statvfs failed ({})", rc));
+        }
+        let frsize = buf[1] as u128;
+        let total = (buf[2] as u128) * frsize;
+        let free = (buf[4] as u128) * frsize;
+        let cap = i64::MAX as u128;
+        let mut r = BTreeMap::new();
+        r.insert("freeBytes".into(), O::Int(free.min(cap) as i64));
+        r.insert("totalBytes".into(), O::Int(total.min(cap) as i64));
+        return Ok(O::Record(r));
+    }
+    #[cfg(not(unix))]
+    Err("storage_disk: unix only".to_string())
+}
+
 
 fn path_under_openbot_home(path: &str) -> bool {
     if path.split('/').any(|seg| seg == "..") {
