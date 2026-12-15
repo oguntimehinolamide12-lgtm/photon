@@ -539,12 +539,15 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         active: true
     }]
 } else if (channel == "agent:get-status") {
+    let cu_probe = {};
+    try { cu_probe = photon.computer.probe(); } catch (e) { cu_probe = {}; }
+    let cu_cap = if (get(cu_probe, "display") == true && get(cu_probe, "xdotool") == true && get(cu_probe, "screenshot") == true) { "ready" } else { "unavailable" };
     {
         phase: "ready",
         cliVersion: null,
         message: null,
         auth: {kind: "photon"},
-        capabilities: {chat: "ready", browser: "ready", computerUse: "unavailable"},
+        capabilities: {chat: "ready", browser: "ready", computerUse: cu_cap},
         providers: [],
         fullAccess: true
     }
@@ -986,7 +989,14 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "credits:get-state") {
     {available: false, currency: "eur", balance: 0, servers: [], currencies: []}
 } else if (channel == "github-connector:status") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    let gh_st = {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null};
+    let gh_ok = false;
+    try {
+        let gh_r = photon.github_status();
+        if (type(gh_r) == "RECORD" && (get(gh_r, "state") == "connected" || get(gh_r, "state") == "disconnected" || get(gh_r, "state") == "pending" || get(gh_r, "state") == "expired") && type(get(gh_r, "available")) == "BOOLEAN") { gh_st = gh_r; gh_ok = true; }
+    } catch (e) { gh_ok = false; }
+    gh_st
+// @@ github-connector:connect  REPLACE disconnected stub shape (idempotent re-check, see status note)
 } else if (channel == "onepassword-connector:status") {
     {state: "disconnected", setup: {cli: "missing", cliVersion: null, canInstall: false, appIntegration: null}, accounts: [], vaultNames: [], loginCount: null, error: null}
 } else if (channel == "bitwarden-connector:status") {
@@ -1000,9 +1010,64 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "auth:list-extension-sign-in-requests") {
     {requests: [], snoozedUntil: null}
 } else if (channel == "storage:get-disk") {
-    null
+    let sd_out = null;
+    let sd_ok = false;
+    try {
+        let sd_r = photon.storage_disk();
+        if (type(sd_r) == "RECORD") {
+            let sd_free = get(sd_r, "freeBytes");
+            let sd_total = get(sd_r, "totalBytes");
+            if ((type(sd_free) == "INTEGER" || type(sd_free) == "FLOAT") && (type(sd_total) == "INTEGER" || type(sd_total) == "FLOAT") && sd_free >= 0 && sd_total >= 0) { sd_out = {freeBytes: sd_free, totalBytes: sd_total}; sd_ok = true; }
+        }
+    } catch (e) { sd_ok = false; }
+    sd_out
+// @@ storage:get-usage  REPLACE null stub
+// Shape: decodeOptionalStorageUsage — {scope,agentId,conversationId
+// [,channelId],scannedAt,freeBytes,breakdown[],agents[],conversations[],
+// files[],truncated}; null overall valid. Input echoes the renderer's
+// {scope,agentId?,conversationId?,channelId?} (files-port/storage-usage).
+// freeBytes is the REAL statvfs value over photon.storage_disk(); the
+// category/agent/conversation/file lists are NOT scanned in this port and
+// are reported empty with truncated:true (the decoder's incomplete flag)
+// rather than as measured zeroes. Returns null (prior stub) when the
+// scope/ids are invalid or the disk host fn is unavailable.
 } else if (channel == "storage:get-usage") {
-    null
+    let su_raw = args[0] ?? {};
+    let su_p = arg_payload(su_raw);
+    let su_scope = if (type(su_p) == "RECORD") { get(su_p, "scope") ?? "" } else { "" };
+    let su_agent = if (type(su_p) == "RECORD") { get(su_p, "agentId") ?? null } else { null };
+    let su_conv = if (type(su_p) == "RECORD") { get(su_p, "conversationId") ?? null } else { null };
+    let su_chan = if (type(su_p) == "RECORD") { get(su_p, "channelId") ?? null } else { null };
+    let su_ok = su_scope in ["host", "agent", "conversation", "channel"] && (su_agent == null || (is_string(su_agent) && len(su_agent) <= 128)) && (su_conv == null || (is_string(su_conv) && len(su_conv) <= 128)) && (su_chan == null || (is_string(su_chan) && len(su_chan) <= 128));
+    let su_out = null;
+    if (su_ok) {
+        let su_free = null;
+        let su_disk_ok = false;
+        try {
+            let su_r = photon.storage_disk();
+            if (type(su_r) == "RECORD") {
+                let su_f = get(su_r, "freeBytes");
+                if ((type(su_f) == "INTEGER" || type(su_f) == "FLOAT") && su_f >= 0) { su_free = su_f; su_disk_ok = true; }
+            }
+        } catch (e) { su_disk_ok = false; }
+        if (su_disk_ok) {
+            let su_now_rows = photon.sqlite.query(DB, "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS now_iso");
+            let su_now = if (len(su_now_rows) > 0) { su_now_rows[0].now_iso ?? "" } else { "" };
+            su_out = {scope: su_scope, agentId: su_agent, conversationId: su_conv, scannedAt: su_now, freeBytes: su_free, breakdown: [], agents: [], conversations: [], files: [], truncated: true};
+            if (is_string(su_chan)) { su_out["channelId"] = su_chan; }
+        }
+    }
+    su_out
+// @@ crm:overview  REPLACE all-empty stub
+// Shape: isCrmOverview — {statuses:[{id,label|null,tone}],tags:[{id,
+// label}],privateFields:[],agentIds:[],proposals:[],sources:[]} with
+// tone in CRM_TONES, label<=80 trimmed, tag label<=40 trimmed (isStatus/
+// isTag/isLabel). REAL reads over the OpenBot DB via photon.sqlite.query
+// (no daemon change needed): crm_statuses verified 3 seeded rows
+// (lead/customer/former) on 2026-12-15 while the stub returned [].
+// proposals/sources stay []: crm_proposals/crm_sources verified 0 rows;
+// their change-object/source mappers are deferred (unexercised paths),
+// so re-audit before trusting non-empty tables there.
 } else if (channel == "browser:set-visible") {
     null
 } else if (channel == "browser:picture-in-picture-close") {
@@ -1391,7 +1456,39 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "skills:list-installed") {
     []
 } else if (channel == "crm:overview") {
-    {statuses: [], tags: [], privateFields: [], agentIds: [], proposals: [], sources: []}
+    let co_statuses = [];
+    let co_srows = photon.sqlite.query(DB, "SELECT status_id, label, tone FROM crm_statuses ORDER BY position ASC, status_id ASC LIMIT 50");
+    for (co_row in co_srows) {
+        let co_id = co_row.status_id ?? "";
+        let co_label = co_row.label ?? null;
+        let co_tone = co_row.tone ?? "";
+        if (is_string(co_id) && len(co_id) > 0 && len(co_id) <= 128 && (co_label == null || (is_string(co_label) && len(co_label) <= 80 && len(trim(co_label)) > 0 && trim(co_label) == co_label)) && co_tone in ["info-light", "secondary", "outline", "warning-light", "success-light", "primary-light"]) {
+            co_statuses = push(co_statuses, {id: co_id, label: co_label, tone: co_tone});
+        }
+    }
+    let co_tags = [];
+    let co_trows = photon.sqlite.query(DB, "SELECT tag_id, label FROM crm_tags ORDER BY tag_id ASC LIMIT 500");
+    for (co_trow in co_trows) {
+        let co_tid = co_trow.tag_id ?? "";
+        let co_tlabel = co_trow.label ?? "";
+        if (is_string(co_tid) && len(co_tid) > 0 && len(co_tid) <= 128 && is_string(co_tlabel) && len(co_tlabel) <= 40 && len(trim(co_tlabel)) > 0 && trim(co_tlabel) == co_tlabel) {
+            co_tags = push(co_tags, {id: co_tid, label: co_tlabel});
+        }
+    }
+    let co_pfields = [];
+    let co_pf_ok = ["name", "contactName", "contactEmail", "phone", "billingEmail", "domain", "taxId", "address", "stripeCustomerId", "notes", "amounts", "dates", "status", "tags", "plans", "method", "owner"];
+    let co_pfrows = photon.sqlite.query(DB, "SELECT field FROM crm_private_fields ORDER BY field ASC LIMIT 17");
+    for (co_pfrow in co_pfrows) {
+        let co_field = co_pfrow.field ?? "";
+        if (co_field in co_pf_ok && !(co_field in co_pfields)) { co_pfields = push(co_pfields, co_field); }
+    }
+    let co_agents = [];
+    let co_arows = photon.sqlite.query(DB, "SELECT agent_id FROM crm_agent_access ORDER BY agent_id ASC LIMIT 500");
+    for (co_arow in co_arows) {
+        let co_aid = co_arow.agent_id ?? "";
+        if (is_string(co_aid) && len(co_aid) > 0 && len(co_aid) <= 128 && !(co_aid in co_agents)) { co_agents = push(co_agents, co_aid); }
+    }
+    {statuses: co_statuses, tags: co_tags, privateFields: co_pfields, agentIds: co_agents, proposals: [], sources: []}
 } else if (channel == "crm:customers") {
     {customers: [], next: null}
 } else if (channel == "email:overview") {
@@ -1405,7 +1502,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "messaging:start-whatsapp-link") {
     {status: "idle", qr: null, code: null, workspaceId: null, error: null}
 } else if (channel == "storage:change-dashboard") {
-    {revision: 0, cards: []}
+    {error: "storage:change-dashboard not available in the Photon port (local mode)"}
 } else if (channel == "remote-desktop:check-setup") {
     {
         platform: "linux",
@@ -1422,24 +1519,26 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         message: "Remote desktop is not available in the Photon port"
     }
 } else if (channel == "app:set-provider-on" || channel == "app:set-provider-api-key" || channel == "app:set-provider-account-pool" || channel == "app:set-live-voice-account") {
-    {
-        phase: "ready",
-        cliVersion: null,
-        message: null,
-        auth: {kind: "photon"},
-        capabilities: {chat: "ready", browser: "ready", computerUse: "unavailable"},
-        providers: [],
-        fullAccess: true
-    }
+    {error: "app:set-provider-on not available in the Photon port (local mode)"}
 } else if (channel == "agent:interrupt") {
+    // Payload {agentId, turnId?} (parseInterrupt). decodeVoid. Daemon host
+    // kills the Photon turn provider pid; the turn loop then settles the
+    // turn/delivery/assistant as `interrupted`. No active turn = truthful
+    // no-op. A live Electron-owned turn stays the honest error (host gate).
     let raw = args[0] ?? {};
     let p = arg_payload(raw);
-    let aid = sanitize_id(get(p, "agentId") ?? "");
-    let trows2 = photon.sqlite.query(DB, "SELECT active_turn_id FROM projection_threads WHERE agent_id = '" + aid + "' ORDER BY (thread_id = 'openbot-thread-' || '" + aid + "') DESC LIMIT 1");
-    if (len(trows2) > 0 && (trows2[0].active_turn_id ?? null) != null) {
-        {error: "cannot interrupt a live Electron turn from the Photon port (stopped-app model)"}
-    } else {
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let turn_raw = get(prec, "turnId");
+    let turn_s = if (type(turn_raw) == "STRING") { sanitize_id(turn_raw) } else { "" };
+    let trows2 = if (turn_s == "" && aid != "") { photon.sqlite.query(DB, "SELECT active_turn_id FROM projection_threads WHERE agent_id = '" + aid + "' ORDER BY (thread_id = 'openbot-thread-' || '" + aid + "') DESC LIMIT 1") } else { [] };
+    let turn_id = if (turn_s != "") { turn_s } else if (len(trows2) > 0) { sanitize_id(trows2[0].active_turn_id ?? "") } else { "" };
+    if (aid == "" || turn_id == "") {
         null
+    } else {
+        let failed = false;
+        try { photon.openbot.turn_interrupt(aid, turn_id); } catch (e) { failed = true; }
+        if (failed) { {error: "agent:interrupt cannot interrupt a live Electron turn from the Photon port (stopped-app model)"} } else { null }
     }
 } else if (channel == "app:list-installed-fonts") {
     []
@@ -1604,39 +1703,39 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "custom-agents:usage") {
     []
 } else if (channel == "provider-admin:start-host-sign-in") {
-    null
+    {error: "provider-admin:start-host-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:accounts") {
     []
 } else if (channel == "provider-admin:start-account-sign-in") {
-    null
+    {error: "provider-admin:start-account-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:cancel-account-sign-in") {
-    null
+    {error: "provider-admin:cancel-account-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:connect-account-key") {
-    null
+    {error: "provider-admin:connect-account-key not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:submit-account-code-login") {
-    null
+    {error: "provider-admin:submit-account-code-login not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:cancel-account-code-login") {
-    null
+    {error: "provider-admin:cancel-account-code-login not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:rename-account") {
-    null
+    {error: "provider-admin:rename-account not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:remove-account") {
-    null
+    {error: "provider-admin:remove-account not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:set-account-pool") {
-    null
+    {error: "provider-admin:set-account-pool not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:set-live-voice-account") {
-    null
+    {error: "provider-admin:set-live-voice-account not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:usage-resets") {
     []
 } else if (channel == "provider-admin:sign-out") {
-    null
+    {error: "provider-admin:sign-out not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:start-relay-sign-in") {
-    null
+    {error: "provider-admin:start-relay-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:start-account-relay-sign-in") {
-    null
+    {error: "provider-admin:start-account-relay-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:open-relay-sign-in") {
-    null
+    {error: "provider-admin:open-relay-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:paste-relay-sign-in") {
-    null
+    {error: "provider-admin:paste-relay-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "provider-admin:list-custom-providers") {
     []
 } else if (channel == "provider-admin:provider-use") {
@@ -1644,81 +1743,81 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "provider-admin:set-provider-use") {
     []
 } else if (channel == "messaging:connect-slack-workspace") {
-    null
+    {error: "messaging:connect-slack-workspace not available in the Photon port (local mode)"}
 } else if (channel == "messaging:disconnect-slack-workspace") {
-    null
+    {error: "messaging:disconnect-slack-workspace not available in the Photon port (local mode)"}
 } else if (channel == "messaging:reconnect-slack-workspace") {
-    null
+    {error: "messaging:reconnect-slack-workspace not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-slack-enabled") {
-    null
+    {error: "messaging:set-slack-enabled not available in the Photon port (local mode)"}
 } else if (channel == "messaging:connect-discord-guild") {
-    null
+    {error: "messaging:connect-discord-guild not available in the Photon port (local mode)"}
 } else if (channel == "messaging:disconnect-discord-guild") {
-    null
+    {error: "messaging:disconnect-discord-guild not available in the Photon port (local mode)"}
 } else if (channel == "messaging:reconnect-discord-guild") {
-    null
+    {error: "messaging:reconnect-discord-guild not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-discord-enabled") {
-    null
+    {error: "messaging:set-discord-enabled not available in the Photon port (local mode)"}
 } else if (channel == "messaging:connect-telegram-chat") {
-    null
+    {error: "messaging:connect-telegram-chat not available in the Photon port (local mode)"}
 } else if (channel == "messaging:disconnect-telegram-chat") {
-    null
+    {error: "messaging:disconnect-telegram-chat not available in the Photon port (local mode)"}
 } else if (channel == "messaging:reconnect-telegram-chat") {
-    null
+    {error: "messaging:reconnect-telegram-chat not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-telegram-enabled") {
-    null
+    {error: "messaging:set-telegram-enabled not available in the Photon port (local mode)"}
 } else if (channel == "messaging:cancel-whatsapp-link") {
-    null
+    {error: "messaging:cancel-whatsapp-link not available in the Photon port (local mode)"}
 } else if (channel == "messaging:disconnect-whatsapp-number") {
-    null
+    {error: "messaging:disconnect-whatsapp-number not available in the Photon port (local mode)"}
 } else if (channel == "messaging:reconnect-whatsapp-number") {
-    null
+    {error: "messaging:reconnect-whatsapp-number not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-whatsapp-enabled") {
-    null
+    {error: "messaging:set-whatsapp-enabled not available in the Photon port (local mode)"}
 } else if (channel == "messaging:add-whatsapp-sender") {
-    null
+    {error: "messaging:add-whatsapp-sender not available in the Photon port (local mode)"}
 } else if (channel == "messaging:remove-whatsapp-sender") {
-    null
+    {error: "messaging:remove-whatsapp-sender not available in the Photon port (local mode)"}
 } else if (channel == "messaging:answer-whatsapp-request") {
-    null
+    {error: "messaging:answer-whatsapp-request not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-whatsapp-own-number") {
-    null
+    {error: "messaging:set-whatsapp-own-number not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-whatsapp-working-message") {
-    null
+    {error: "messaging:set-whatsapp-working-message not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-whatsapp-status-reactions") {
-    null
+    {error: "messaging:set-whatsapp-status-reactions not available in the Photon port (local mode)"}
 } else if (channel == "messaging:set-whatsapp-sender-read-only") {
-    null
+    {error: "messaging:set-whatsapp-sender-read-only not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-connect") {
-    null
+    {error: "messaging:host-connect not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-disconnect") {
-    null
+    {error: "messaging:host-disconnect not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-reconnect") {
-    null
+    {error: "messaging:host-reconnect not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-set-enabled") {
-    null
+    {error: "messaging:host-set-enabled not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-cancel-whatsapp-link") {
-    null
+    {error: "messaging:host-cancel-whatsapp-link not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-disconnect-whatsapp-number") {
-    null
+    {error: "messaging:host-disconnect-whatsapp-number not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-reconnect-whatsapp-number") {
-    null
+    {error: "messaging:host-reconnect-whatsapp-number not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-set-whatsapp-enabled") {
-    null
+    {error: "messaging:host-set-whatsapp-enabled not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-add-whatsapp-sender") {
-    null
+    {error: "messaging:host-add-whatsapp-sender not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-remove-whatsapp-sender") {
-    null
+    {error: "messaging:host-remove-whatsapp-sender not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-answer-whatsapp-request") {
-    null
+    {error: "messaging:host-answer-whatsapp-request not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-set-whatsapp-own-number") {
-    null
+    {error: "messaging:host-set-whatsapp-own-number not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-set-whatsapp-working-message") {
-    null
+    {error: "messaging:host-set-whatsapp-working-message not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-set-whatsapp-status-reactions") {
-    null
+    {error: "messaging:host-set-whatsapp-status-reactions not available in the Photon port (local mode)"}
 } else if (channel == "messaging:host-set-whatsapp-sender-read-only") {
-    null
+    {error: "messaging:host-set-whatsapp-sender-read-only not available in the Photon port (local mode)"}
 } else if (channel == "host-admin:rotate-host-key") {
     null
 } else if (channel == "host-admin:restart-host") {
@@ -1760,31 +1859,31 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "github-connector:host-open-install") {
     null
 } else if (channel == "password-managers:open-sign-in") {
-    null
+    {error: "password-managers:open-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "password-managers:host-list") {
     []
 } else if (channel == "password-managers:host-open-sign-in") {
-    null
+    {error: "password-managers:host-open-sign-in not available in the Photon port (local mode)"}
 } else if (channel == "near-wallet:open-signing") {
-    null
+    {error: "near-wallet:open-signing not available in the Photon port (local mode)"}
 } else if (channel == "vault:copy") {
-    null
+    {error: "vault:copy not available in the Photon port (local mode)"}
 } else if (channel == "vault:import-csv") {
-    null
+    {error: "vault:import-csv not available in the Photon port (local mode)"}
 } else if (channel == "vault:host-copy") {
-    null
+    {error: "vault:host-copy not available in the Photon port (local mode)"}
 } else if (channel == "vault:host-import-csv") {
-    null
+    {error: "vault:host-import-csv not available in the Photon port (local mode)"}
 } else if (channel == "onepassword-connector:open-app") {
-    null
+    {error: "onepassword-connector:open-app not available in the Photon port (local mode)"}
 } else if (channel == "hosted-sites:delete") {
     null
 } else if (channel == "billing:open-portal") {
-    null
+    {error: "billing:open-portal not available in the Photon port (local mode)"}
 } else if (channel == "credits:open-checkout") {
-    null
+    {error: "credits:open-checkout not available in the Photon port (local mode)"}
 } else if (channel == "license:open-checkout") {
-    null
+    {error: "license:open-checkout not available in the Photon port (local mode)"}
 } else if (channel == "hosted-servers:delete") {
     null
 } else if (channel == "hosted-servers:lifecycle") {
@@ -1860,7 +1959,19 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "agent:delete-history") {
     null
 } else if (channel == "agent:compact-context") {
-    null
+    // Payload agentId STRING or {agentId}. decodeVoid. Daemon host with
+    // task_id="" (main thread): reserve + background provider
+    // summarization; see agent:tasks:compact-context. (Was a fake null.)
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let aid = if (type(p) == "STRING") { sanitize_id(p) } else { sanitize_id(get(p, "agentId") ?? "") };
+    if (aid == "") {
+        {error: "agent:compact-context requires agentId"}
+    } else {
+        let failed = false;
+        try { photon.openbot.task_compact(aid); } catch (e) { failed = true; }
+        if (failed) { {error: "agent:compact-context failed: " + aid} } else { null }
+    }
 } else if (channel == "agent:respond-to-prompt") {
     null
 } else if (channel == "agent:respond-to-approval") {
@@ -1997,11 +2108,45 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 // } else if (channel == "workflows:decide") {
 //     null
 } else if (channel == "workflows:stop-step") {
-    {error: "workflows:stop-step not available in the Photon port (local mode: execution engine out of scope)"}
+    // Payload: stepId STRING (bare) or {stepId}. Guard: decodeVoid.
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let sid = "";
+    if (type(p) == "STRING") { sid = sanitize_id(p); } else if (type(p) == "RECORD") { sid = sanitize_id(get(p, "stepId") ?? ""); }
+    if (len(sid) == 0) {
+        {error: "workflows:stop-step requires stepId"}
+    } else {
+        let failed = false;
+        try { photon.openbot.workflow_stop_step(sid); } catch (e) { failed = true; }
+        if (failed) { {error: "workflows:stop-step failed: " + sid} } else { null }
+    }
 } else if (channel == "workflows:stop-run") {
-    {error: "workflows:stop-run not available in the Photon port (local mode: execution engine out of scope)"}
+    // Payload: runId STRING (bare) or {runId}. Guard: decodeVoid.
+    let raw = args[0] ?? null;
+    let p = arg_payload(raw);
+    let rid = "";
+    if (type(p) == "STRING") { rid = sanitize_id(p); } else if (type(p) == "RECORD") { rid = sanitize_id(get(p, "runId") ?? ""); }
+    if (len(rid) == 0) {
+        {error: "workflows:stop-run requires runId"}
+    } else {
+        let failed = false;
+        try { photon.openbot.workflow_stop_run(rid); } catch (e) { failed = true; }
+        if (failed) { {error: "workflows:stop-run failed: " + rid} } else { null }
+    }
 } else if (channel == "workflows:decide") {
-    {error: "workflows:decide not available in the Photon port (local mode: execution engine out of scope)"}
+    // Payload: {stepId, approved}. Guard: decodeVoid.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let sid = sanitize_id(get(prec, "stepId") ?? "");
+    let appr_raw = get(prec, "approved");
+    if (len(sid) == 0 || type(appr_raw) != "BOOLEAN") {
+        {error: "workflows:decide requires stepId and boolean approved"}
+    } else {
+        let failed = false;
+        try { photon.openbot.workflow_decide(sid, appr_raw); } catch (e) { failed = true; }
+        if (failed) { {error: "workflows:decide failed: " + sid} } else { null }
+    }
 // NOTE: workflows:set-spot stub (null) intentionally left unchanged.
 
 // REPLACE (main.as ~1737-1776 block). New implementations first...
@@ -2070,19 +2215,19 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "storage:get-machine-metrics") {
     null
 } else if (channel == "storage:delete-file") {
-    null
+    {error: "storage:delete-file not available in the Photon port (local mode)"}
 } else if (channel == "storage:clear") {
-    null
+    {error: "storage:clear not available in the Photon port (local mode)"}
 } else if (channel == "storage:open-file") {
-    null
+    {error: "storage:open-file not available in the Photon port (local mode)"}
 } else if (channel == "storage:open-location") {
-    null
+    {error: "storage:open-location not available in the Photon port (local mode)"}
 } else if (channel == "storage:get-library-folders") {
     null
 } else if (channel == "storage:get-removable-runtimes") {
-    []
+    {error: "storage:get-removable-runtimes not available in the Photon port (local mode)"}
 } else if (channel == "storage:remove-removable-runtimes") {
-    []
+    {error: "storage:remove-removable-runtimes not available in the Photon port (local mode)"}
 } else if (channel == "agent-import:choose") {
     null
 } else if (channel == "agent-import:apply") {
@@ -2541,14 +2686,19 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     {error: "agent:save-skill-suggestion not available in the Photon port (local mode)"}
 } else if (channel == "agent:create") {
     // REAL via photon.openbot.agent_create (Electron IPC agent:create ->
-    // parseCreateAgent -> AgentStore.createAgent -> replaceAgents dispatch:
-    // command agents:agent.created:<uuid>, aggregate agents/agents, payload
-    // {agents:[full roster]}, projection writeChangedAgents + roster prune).
-    // Payload = agent fields (renderer agents-context createAgent); unknown
-    // fields are dropped here like agent:update. name is required and must be
-    // unique (trimmed, case-sensitive). The daemon host fn re-validates strictly
-    // and generates the agentId. Returns decodeAgent shape read back from
-    // projection_agents. initialMessage is a chat concern and is not stored.
+    // parseCreateAgent -> AgentService.createAgent -> AgentStore
+    // .createAgent -> replaceAgents dispatch: command
+    // agents:agent.created:<uuid>, aggregate agents/agents, event
+    // agent.created, payload {agents:[full roster]}, projection
+    // writeChangedAgents + roster prune; workspace mkdir 0700).
+    // Payload = agent fields (renderer agents-context createAgent);
+    // unknown fields are dropped here like agent:update. name is
+    // required and must be unique (trimmed, case-sensitive). The
+    // daemon host fn re-validates strictly, generates the agentId,
+    // applies #createRecord defaults (preview/avatarSeed/avatarHue/
+    // avatarUrl) and unshifts the new agent. Returns decodeAgent
+    // shape read back from projection_agents. initialMessage is
+    // type-checked then dropped (Photon v1 does not send it).
     let raw = args[0] ?? {};
     let p = arg_payload(raw);
     let ac_err = "";
@@ -2560,6 +2710,9 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         ac_err = "agent:create requires name";
     }
     if (ac_err == "" && has(p, "role")) { ac_err = "agent:create invalid role"; }
+    if (ac_err == "" && has(p, "initialMessage") && type(get(p, "initialMessage")) != "STRING") {
+        ac_err = "agent:create invalid initialMessage";
+    }
     if (ac_err == "" && trim(get(p, "name")) == "") { ac_err = "agent:create requires name"; }
     if (ac_err == "") {
         for (ac_sf in ["name", "title", "description", "provider", "model", "reasoningEffort", "access", "avatarSeed"]) {
@@ -2605,8 +2758,14 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     }
     let ac_rec = null;
     if (ac_err == "") {
-        seed_random(now_ms());
-        let ac_op = sanitize_id("agentcreate-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        let ac_op_in = if (type(get(p, "operationId")) == "STRING") { sanitize_id(get(p, "operationId")) } else { "" };
+        let ac_op = "";
+        if (ac_op_in != "") {
+            ac_op = ac_op_in;
+        } else {
+            seed_random(now_ms());
+            ac_op = sanitize_id("agentcreate-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        }
         let ac_made = null;
         try { ac_made = photon.openbot.agent_create(json_stringify(ac_patch), ac_op); } catch (e) { ac_err = "agent:create write failed in the Photon port"; }
         if (ac_err == "" && type(ac_made) != "RECORD") { ac_err = "agent:create write failed in the Photon port"; }
@@ -2621,8 +2780,47 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     } else {
         ac_rec
     }
+
+// ── [2] agent:duplicate ──────────────────────────────────────────────
 } else if (channel == "agent:duplicate") {
-    {error: "agent:duplicate not available in the Photon port (local mode)"}
+    // REAL via photon.openbot.agent_duplicate (Electron IPC
+    // agent:duplicate -> parseAgentId -> duplicateAgentIntoLayout ->
+    // AgentStore.duplicateAgent: "<name> copy" naming, full recursive
+    // workspace copy to a staged dir then rename, avatar file copied
+    // with the same version, roster persist "agent.duplicated"
+    // (replaceAgents), then commitAgentDuplication receipt
+    // "agent-duplication:<operationId>"). Payload is the bare agentId
+    // string (scopedRequest wraps it as {serverId, payload}).
+    // Returns decodeDuplicateAgentResultFromMain shape {agent, layout}
+    // directly from the daemon (layout synthesized Photon-side: the
+    // sidebar-layout store is not ported; get-sidebar-layout already
+    // returns the same empty-sections snapshot). Memories/routines
+    // copying (DuplicationGate) is NOT in Photon v1.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let du_err = "";
+    let du_aid = if (type(p) == "STRING") { sanitize_id(p) } else if (type(p) == "RECORD") { sanitize_id(get(p, "agentId") ?? "") } else { "" };
+    if (du_aid == "") { du_err = "agent:duplicate requires agentId"; }
+    if (du_err == "") {
+        let du_arows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents WHERE agent_id = " + sql_str(du_aid) + " LIMIT 1");
+        if (len(du_arows) == 0) { du_err = "agent:duplicate unknown agent: " + du_aid; }
+    }
+    let du_result = null;
+    if (du_err == "") {
+        seed_random(now_ms());
+        let du_op = sanitize_id("agentdup-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        let du_made = null;
+        try { du_made = photon.openbot.agent_duplicate(du_aid, du_op); } catch (e) { du_err = "agent:duplicate failed in the Photon port"; }
+        if (du_err == "" && type(du_made) != "RECORD") { du_err = "agent:duplicate failed in the Photon port"; }
+        if (du_err == "") { du_result = du_made; }
+    }
+    if (du_err != "") {
+        {error: du_err}
+    } else {
+        du_result
+    }
+
+// ── [3] agent:set-avatar ─────────────────────────────────────────────
 } else if (channel == "agent:update") {
     // REAL via photon.openbot.agent_update (Electron IPC agent:update ->
     // parseUpdateAgent -> AgentStore.updateAgent -> replaceAgents dispatch:
@@ -2701,7 +2899,83 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         au_rec
     }
 } else if (channel == "agent:set-avatar") {
-    {error: "agent:set-avatar not available in the Photon port (local mode)"}
+    // REAL via photon.openbot.agent_set_avatar (Electron IPC
+    // agent:set-avatar -> parseSetAgentAvatar {agentId, image} ->
+    // AgentStore.setAvatar: image null removes the avatar (persist
+    // "agent.avatar-removed"); otherwise mime/magic/size validated
+    // (png/jpeg/webp, <=512KiB stored), file written to
+    // avatars/agents/<agentId>/<uuid>.<ext>, avatarUrl set to
+    // openbot-avatar://agent/<agentId>?v=<uuid>&type=<mime>, persist
+    // "agent.avatar-updated", previous file deleted. Renderer input
+    // is {mimeType, bytes: Uint8Array} (already downscaled to <=512KiB
+    // webp/png by normalizeAvatarFile); the bridge serializes bytes
+    // as {__u8b64: "<base64>"}. A raw base64 string and a
+    // data:<mime>;base64,... URL are also tolerated. Returns
+    // decodeAgent shape read back from projection_agents.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let sa_err = "";
+    let sa_aid = "";
+    let sa_mime = "";
+    let sa_b64 = "";
+    if (type(p) != "RECORD") {
+        sa_err = "agent:set-avatar requires agentId";
+    }
+    if (sa_err == "" && type(get(p, "agentId")) == "STRING") {
+        sa_aid = sanitize_id(get(p, "agentId"));
+    }
+    if (sa_err == "" && sa_aid == "") { sa_err = "agent:set-avatar requires agentId"; }
+    if (sa_err == "" && !has(p, "image")) { sa_err = "agent:set-avatar invalid avatar image"; }
+    let sa_img = if (type(p) == "RECORD") { get(p, "image") } else { null };
+    if (sa_err == "" && sa_img != null) {
+        if (type(sa_img) != "RECORD") {
+            sa_err = "agent:set-avatar invalid avatar image";
+        }
+        let sa_bytes = if (type(sa_img) == "RECORD") { get(sa_img, "bytes") } else { null };
+        if (sa_err == "" && type(sa_bytes) == "RECORD") {
+            sa_b64 = get(sa_bytes, "__u8b64") ?? "";
+            if (type(get(sa_img, "mimeType")) == "STRING") { sa_mime = get(sa_img, "mimeType"); }
+        } else if (sa_err == "" && type(sa_bytes) == "STRING" && starts_with(sa_bytes, "data:")) {
+            let sa_comma = index_of(sa_bytes, ",") ?? -1;
+            if (sa_comma > 5) {
+                let sa_head = slice(sa_bytes, 5, sa_comma - 5);
+                let sa_parts = split(sa_head, ";");
+                if (len(sa_parts) > 0) { sa_mime = sa_parts[0]; }
+                sa_b64 = slice(sa_bytes, sa_comma + 1, len(sa_bytes));
+            }
+        } else if (sa_err == "" && type(sa_bytes) == "STRING") {
+            sa_b64 = sa_bytes;
+            if (type(get(sa_img, "mimeType")) == "STRING") { sa_mime = get(sa_img, "mimeType"); }
+        }
+        if (sa_err == "" && !(sa_mime in ["image/png", "image/jpeg", "image/webp"])) {
+            sa_err = "agent:set-avatar invalid avatar image";
+        }
+        if (sa_err == "" && (type(sa_b64) != "STRING" || len(sa_b64) == 0 || len(sa_b64) > 720000)) {
+            sa_err = "agent:set-avatar invalid avatar image";
+        }
+    }
+    let sa_rec = null;
+    if (sa_err == "") {
+        let sa_arows = photon.sqlite.query(DB, "SELECT agent_id FROM projection_agents WHERE agent_id = " + sql_str(sa_aid) + " LIMIT 1");
+        if (len(sa_arows) == 0) { sa_err = "agent:set-avatar unknown agent: " + sa_aid; }
+    }
+    if (sa_err == "") {
+        seed_random(now_ms());
+        let sa_op = sanitize_id("agentsetavatar-" + str(now_ms()) + "-" + str(random_int(100000, 999999)));
+        let sa_made = null;
+        try { sa_made = photon.openbot.agent_set_avatar(sa_aid, sa_mime, sa_b64, sa_op); } catch (e) { sa_err = "agent:set-avatar write failed in the Photon port"; }
+        if (sa_err == "" && type(sa_made) != "RECORD") { sa_err = "agent:set-avatar write failed in the Photon port"; }
+        if (sa_err == "") {
+            let sa_rr = photon.sqlite.query(DB, "SELECT agent_json FROM projection_agents WHERE agent_id = " + sql_str(sa_aid) + " LIMIT 1");
+            if (len(sa_rr) > 0) { sa_rec = json_parse(sa_rr[0].agent_json ?? "{}"); }
+            if (type(sa_rec) != "RECORD") { sa_err = "agent:set-avatar write failed in the Photon port"; }
+        }
+    }
+    if (sa_err != "") {
+        {error: sa_err}
+    } else {
+        sa_rec
+    }
 } else if (channel == "agent:read-conversation") {
     {error: "agent:read-conversation not available in the Photon port (local mode)"}
 } else if (channel == "agent:withdraw-feedback") {
@@ -3200,9 +3474,38 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         if (failed) { {error: "workflows:start-run failed: " + wid} } else { result }
     }
 } else if (channel == "workflows:run-step") {
-    {error: "workflows:run-step not available in the Photon port (local mode)"}
+    // Payload: {workflowId, nodeId, requestId}. Guard: decodeWorkflowStep.
+    // Solo step (run_id NULL) via daemon host; agent kinds return the
+    // running step and settle async (observed via workflows:runs).
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let wid = sanitize_id(get(prec, "workflowId") ?? "");
+    let nid = sanitize_id(get(prec, "nodeId") ?? "");
+    let rid = sanitize_id(get(prec, "requestId") ?? "");
+    if (len(wid) == 0 || len(nid) == 0 || len(rid) == 0) {
+        {error: "workflows:run-step requires workflowId, nodeId and requestId"}
+    } else {
+        let result = null;
+        let failed = false;
+        try { result = photon.openbot.workflow_step_run(wid, nid, rid); } catch (e) { failed = true; }
+        if (failed) { {error: "workflows:run-step failed: " + nid} } else { result }
+    }
 } else if (channel == "workflows:retry-step") {
-    {error: "workflows:retry-step not available in the Photon port (local mode)"}
+    // Payload: {stepId, requestId}. Guard: decodeWorkflowStep.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let sid = sanitize_id(get(prec, "stepId") ?? "");
+    let rid = sanitize_id(get(prec, "requestId") ?? "");
+    if (len(sid) == 0 || len(rid) == 0) {
+        {error: "workflows:retry-step requires stepId and requestId"}
+    } else {
+        let result = null;
+        let failed = false;
+        try { result = photon.openbot.workflow_step_retry(sid, rid); } catch (e) { failed = true; }
+        if (failed) { {error: "workflows:retry-step failed: " + sid} } else { result }
+    }
 } else if (channel == "workflows:runs") {
     // Payload: {workflowId, limit} (renderer sends cumulative limit
     // 20/40/60...; no cursor parameter exists). Guard: isWorkflowRunPage.
@@ -3489,11 +3792,11 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "voice:get-speech-model-status") {
     {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
 } else if (channel == "voice:download-speech-model") {
-    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+    {error: "voice:download-speech-model not available in the Photon port (local mode)"}
 } else if (channel == "voice:cancel-speech-model-download") {
-    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+    {error: "voice:cancel-speech-model-download not available in the Photon port (local mode)"}
 } else if (channel == "voice:remove-speech-model") {
-    {modelId: "supertonic-3", phase: "missing", progress: null, message: null}
+    {error: "voice:remove-speech-model not available in the Photon port (local mode)"}
 } else if (channel == "dynamic-island:get-presentation") {
     {serverId: "local", mode: "idle"}
 } else if (channel == "agent-dock:list-displays") {
@@ -3522,19 +3825,59 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "messaging:host-get-whatsapp-link-state") {
     {status: "idle", qr: null, code: null, workspaceId: null, error: null}
 } else if (channel == "github-connector:connect") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    let gh_st = {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null};
+    let gh_ok = false;
+    try {
+        let gh_r = photon.github_status();
+        if (type(gh_r) == "RECORD" && (get(gh_r, "state") == "connected" || get(gh_r, "state") == "disconnected" || get(gh_r, "state") == "pending" || get(gh_r, "state") == "expired") && type(get(gh_r, "available")) == "BOOLEAN") { gh_st = gh_r; gh_ok = true; }
+    } catch (e) { gh_ok = false; }
+    gh_st
+// @@ github-connector:cancel  REPLACE disconnected stub shape (no pending Photon flow to cancel)
 } else if (channel == "github-connector:cancel") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    let gh_st = {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null};
+    let gh_ok = false;
+    try {
+        let gh_r = photon.github_status();
+        if (type(gh_r) == "RECORD" && (get(gh_r, "state") == "connected" || get(gh_r, "state") == "disconnected" || get(gh_r, "state") == "pending" || get(gh_r, "state") == "expired") && type(get(gh_r, "available")) == "BOOLEAN") { gh_st = gh_r; gh_ok = true; }
+    } catch (e) { gh_ok = false; }
+    gh_st
+// @@ github-connector:host-status  REPLACE disconnected stub shape (local host == this machine)
 } else if (channel == "github-connector:disconnect") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    {error: "github-connector:disconnect not available in the Photon port (local mode)"}
 } else if (channel == "github-connector:host-status") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    let gh_st = {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null};
+    let gh_ok = false;
+    try {
+        let gh_r = photon.github_status();
+        if (type(gh_r) == "RECORD" && (get(gh_r, "state") == "connected" || get(gh_r, "state") == "disconnected" || get(gh_r, "state") == "pending" || get(gh_r, "state") == "expired") && type(get(gh_r, "available")) == "BOOLEAN") { gh_st = gh_r; gh_ok = true; }
+    } catch (e) { gh_ok = false; }
+    gh_st
+// @@ github-connector:host-connect  REPLACE disconnected stub shape (idempotent re-check)
 } else if (channel == "github-connector:host-connect") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    let gh_st = {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null};
+    let gh_ok = false;
+    try {
+        let gh_r = photon.github_status();
+        if (type(gh_r) == "RECORD" && (get(gh_r, "state") == "connected" || get(gh_r, "state") == "disconnected" || get(gh_r, "state") == "pending" || get(gh_r, "state") == "expired") && type(get(gh_r, "available")) == "BOOLEAN") { gh_st = gh_r; gh_ok = true; }
+    } catch (e) { gh_ok = false; }
+    gh_st
+// @@ github-connector:host-cancel  REPLACE disconnected stub shape (no pending Photon flow to cancel)
 } else if (channel == "github-connector:host-cancel") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    let gh_st = {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null};
+    let gh_ok = false;
+    try {
+        let gh_r = photon.github_status();
+        if (type(gh_r) == "RECORD" && (get(gh_r, "state") == "connected" || get(gh_r, "state") == "disconnected" || get(gh_r, "state") == "pending" || get(gh_r, "state") == "expired") && type(get(gh_r, "available")) == "BOOLEAN") { gh_st = gh_r; gh_ok = true; }
+    } catch (e) { gh_ok = false; }
+    gh_st
+// @@ github-connector:repositories  REPLACE {repositories: [], total: 0} stub
+// Shape: parseGitHubConnectorRepositories — {repositories:[{fullName,
+// private}], total}. REAL source: daemon photon.github_repositories()
+// wrapping `gh repo list --json nameWithOwner,isPrivate` for the active
+// gh account (verified locally 2026-12-15: succeeds, 1 repo returned at
+// --limit 100; daemon validates every item before returning it).
 } else if (channel == "github-connector:host-disconnect") {
-    {available: false, state: "disconnected", login: null, avatarUrl: null, userCode: null, verificationUri: null, error: null}
+    {error: "github-connector:host-disconnect not available in the Photon port (local mode)"}
 } else if (channel == "bitwarden-connector:disconnect") {
     {connected: false, connecting: false, serverUrl: null, error: null}
 } else if (channel == "bitwarden-connector:host-status") {
@@ -3570,9 +3913,28 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
 } else if (channel == "voice:get-speech-settings") {
     {readReplies: false, modelId: "supertonic-3", voice: "F1", elevenLabsVoice: "alice", xaiVoice: "eve", speed: 1, codexLive: false, codexLiveVoice: null, turnPauseMs: 1500}
 } else if (channel == "github-connector:repositories") {
-    {repositories: [], total: 0}
+    let gh_repos = {repositories: [], total: 0};
+    let gh_rok = false;
+    try {
+        let gh_rr = photon.github_repositories();
+        if (type(gh_rr) == "RECORD" && is_array(get(gh_rr, "repositories")) && type(get(gh_rr, "total")) == "INTEGER") { gh_repos = gh_rr; gh_rok = true; }
+    } catch (e) { gh_rok = false; }
+    gh_repos
+// @@ github-connector:host-repositories  REPLACE {repositories: [], total: 0} stub
 } else if (channel == "github-connector:host-repositories") {
-    {repositories: [], total: 0}
+    let gh_repos = {repositories: [], total: 0};
+    let gh_rok = false;
+    try {
+        let gh_rr = photon.github_repositories();
+        if (type(gh_rr) == "RECORD" && is_array(get(gh_rr, "repositories")) && type(get(gh_rr, "total")) == "INTEGER") { gh_repos = gh_rr; gh_rok = true; }
+    } catch (e) { gh_rok = false; }
+    gh_repos
+// @@ storage:get-disk  REPLACE null stub
+// Shape: decodeOptionalStorageDisk — {freeBytes,totalBytes[,userBytes]}
+// each byteCount or null; null overall is also valid. REAL source: daemon
+// photon.storage_disk() = statvfs(configDir) (f_blocks*f_frsize total,
+// f_bavail*f_frsize free; both verified against df/statvfs on this
+// machine 2026-12-15). Falls back to null when the host fn is absent.
 } else if (channel == "link-account:status") {
     {state: "disconnected", email: null, error: null}
 } else if (channel == "link-account:connect") {
@@ -3639,9 +4001,7 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     let pp = get(setup, "preferredProvider") ?? null;
     {preferredProvider: if (pp in provs) { pp } else { null }, preferredModel: get(setup, "preferredModel") ?? null}
 } else if (channel == "messaging:host-add-whatsapp-orchestrator") {
-    let raw = args[0] ?? {};
-    let p = arg_payload(raw);
-    {agentId: sanitize_id(get(p, "agentId") ?? ""), sectionId: null}
+    {error: "messaging:host-add-whatsapp-orchestrator not available in the Photon port (local mode)"}
 } else if (channel == "hosted-sites:choose-directory") {
     // Dialog-only leftover: no native directory dialog in the Photon port.
     // decodeNullablePath accepts null, which is exactly the dialog-cancel
@@ -7159,13 +7519,14 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         let st = if (trow.archived_at != null) { "closed" } else if ((trow.active_turn_id ?? "") != "") { "running" } else if (len(qmsgs) > 0) { "queued" } else { "idle" };
         {id: use_tid, agentId: aid, threadId: use_tid, origin: trow.origin, title: tk_fit(trow.title), state: st, outcome: trow.outcome ?? null, hold: null, activeTurnId: if ((trow.active_turn_id ?? "") == "" || trow.archived_at != null) { null } else { trow.active_turn_id }, progress: null, error: if (trow.outcome == "failed") { trow.error ?? null } else { null }, queuedMessages: qmsgs, createdAt: trow.created_at, updatedAt: trow.updated_at, closedAt: trow.archived_at ?? null, branch: branch_obj, routineId: trow.routine_id ?? null}
     }
-// @@ agent:tasks:stop  REPLACE honest stub (main.as:6309-6310)
+// @@ agent:tasks:stop  REPLACE honest stub (Phase 4)
 // Electron: cancel queued task messages + interrupt the active turn in the
-//   provider process (no direct store write; outcome is set on turn-end).
-// Photon stopped-app subset: a live turn cannot be interrupted (same posture
-//   as agent:interrupt @main.as:1240) and queued work cannot be cancelled
-//   (no mailbox-cancel host). Stopping an idle task with no queued/held work
-//   is a truthful no-op (decodeVoid). Payload: {agentId, taskId}.
+//   provider process (outcome set on turn-end). Photon: queued task work
+//   stays an honest error below (no mailbox-cancel host); a live Photon
+//   turn is interrupted by the daemon host (turn_pids kill + turn loop
+//   settles turn/delivery/assistant as `interrupted`); a live Electron
+//   turn stays the honest stopped-app error (host gate); idle = truthful
+//   no-op (decodeVoid). Payload: {agentId, taskId}.
 } else if (channel == "agent:tasks:stop") {
     let raw = args[0] ?? {};
     let p = arg_payload(raw);
@@ -7176,10 +7537,12 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
     if (aid == "" || tid == "") { tk_err = "agent:tasks:stop requires agentId and taskId"; }
     let throws = if (tk_err == "") { photon.sqlite.query(DB, "SELECT th.active_turn_id AS aturn, t.thread_id AS thread_id FROM projection_agent_threads t JOIN projection_threads th ON th.thread_id = t.thread_id WHERE t.agent_id = " + sql_str(aid) + " AND (t.legacy_task_id = " + sql_str(tid) + " OR (t.legacy_task_id IS NULL AND t.thread_id = " + sql_str(tid) + ")) LIMIT 1") } else { [] };
     if (tk_err == "" && len(throws) == 0) { tk_err = "agent:tasks:stop task not found"; }
-    if (tk_err == "" && (throws[0].aturn ?? null) != null && throws[0].aturn != "") { tk_err = "agent:tasks:stop cannot interrupt a live Electron turn from the Photon port (stopped-app model)"; }
     if (tk_err == "") {
         let brows = photon.sqlite.query(DB, "SELECT d.delivery_id AS delivery_id FROM projection_deliveries d JOIN projection_mailbox_messages m ON m.message_id = d.message_id WHERE d.recipient_agent_id = " + sql_str(aid) + " AND (json_extract(m.message_json, '$.taskId') = " + sql_str(tid) + " OR json_extract(m.message_json, '$.senderTaskId') = " + sql_str(tid) + ") AND d.status IN ('queued', 'starting', 'running') LIMIT 1");
         if (len(brows) > 0) { tk_err = "agent:tasks:stop with queued task messages not available in the Photon port (stopped-app model)"; }
+    }
+    if (tk_err == "") {
+        try { photon.openbot.task_stop(aid, tid); } catch (e) { tk_err = "agent:tasks:stop cannot interrupt a live Electron turn from the Photon port (stopped-app model)"; }
     }
     if (tk_err != "") { {error: tk_err} } else { null }
 // @@ agent:tasks:close  REPLACE honest stub (main.as:6311-6312)
@@ -7339,7 +7702,23 @@ let out = if (PATHS.schemaVersion != PINNED_SCHEMA) {
         {taskId: tid, unreadCount: 0, firstUnreadMessageId: null, throughMessageId: through}
     }
 } else if (channel == "agent:tasks:compact-context") {
-    {error: "agent:tasks:compact-context not available in the Photon port (local mode)"}
+    // Payload {agentId, taskId}; decodeVoid. Daemon host refuses while a
+    // turn is active / task work is queued / compaction is already
+    // running, then summarizes thread history in a background thread and
+    // stores a projection_thread_summaries row; future turn prompts
+    // substitute the summary for pre-cutoff history.
+    let raw = args[0] ?? {};
+    let p = arg_payload(raw);
+    let prec = if (type(p) == "RECORD") { p } else { {} };
+    let aid = sanitize_id(get(prec, "agentId") ?? "");
+    let tid = sanitize_id(get(prec, "taskId") ?? "");
+    if (aid == "" || tid == "") {
+        {error: "agent:tasks:compact-context requires agentId and taskId"}
+    } else {
+        let failed = false;
+        try { photon.openbot.task_compact(aid, tid); } catch (e) { failed = true; }
+        if (failed) { {error: "agent:tasks:compact-context failed: " + tid} } else { null }
+    }
 } else if (channel == "agent:channels:read") {
     // REAL page: ChannelStore.pageWithoutExtent (191766) — latest 100 shown
     // messages (deleted excluded), olderCursor, throughSequence = latest
