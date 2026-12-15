@@ -360,7 +360,9 @@ INIT_SCRIPT = r"""
     // over stylesheets; inline !important wins over both).
     try {
       const sec = el.closest('.browser-full-view');
-      if (sec) {
+      const alreadyForced = sec && sec.dataset && sec.dataset.photonForced === '1' && Math.abs(sec.getBoundingClientRect().width - 680) <= 1;
+      if (sec && !alreadyForced) {
+        if (sec.dataset) sec.dataset.photonForced = '1';
         sec.style.setProperty('display', 'block', 'important');
         sec.style.setProperty('position', 'fixed', 'important');
         sec.style.setProperty('right', '0', 'important');
