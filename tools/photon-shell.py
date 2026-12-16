@@ -34,6 +34,33 @@ from urllib.parse import urlparse
 os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
 os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
+# Crash observability: a silent death (segfault in WebKit/GTK C code, or
+# an external signal) must leave a trace in the log instead of just
+# vanishing. faulthandler prints the Python+C stack on fatal signals.
+import faulthandler
+import datetime
+faulthandler.enable()
+
+
+def _on_fatal_signal(signum, _frame):
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = str(signum)
+    print(f"[photon-shell] FATAL signal {name} ({signum}) "
+          f"at {datetime.datetime.now():%H:%M:%S}", flush=True)
+    sys.stdout.flush()
+    os._exit(128 + signum)
+
+
+import signal
+for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP,
+             signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL):
+    try:
+        signal.signal(_sig, _on_fatal_signal)
+    except (OSError, ValueError):
+        pass
+
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gtk, WebKit2, GLib, Gdk
