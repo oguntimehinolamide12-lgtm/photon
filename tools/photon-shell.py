@@ -116,13 +116,34 @@ def _record_main_alloc(alloc=None):
 
 def ensure_browser_visible(rect):
     x, y, w, h = rect
-    if w < 10 or h < 10:
-        hide_browser()
-        return
-    win_x, win_y = win.get_position()
     # main_view fills the window (no decorations offset in practice);
     # add the webview's own allocation offset for correctness.
     alloc = main_view.get_allocation()
+    # Clamp to the main view: a bad rect (e.g. a zoom-scaled one) must
+    # never size the native overlay larger than the window or push it
+    # off-screen, where WebKit would rasterize a huge invisible page.
+    x = max(0.0, min(float(x), max(0.0, alloc.width - 10)))
+    y = max(0.0, min(float(y), max(0.0, alloc.height - 10)))
+    w = max(0.0, min(float(w), alloc.width - x))
+    h = max(0.0, min(float(h), alloc.height - y))
+    if w < 10 or h < 10:
+        hide_browser()
+        return
+    # Pixel-budget backstop, mirroring Electron BrowserHost's
+    # viewFrameBox caps (2048px per side, ~2.2MP total). The window
+    # clamp above already bounds the overlay on normal windows, but
+    # a maximized/large window must never let WebKit rasterize an
+    # unbounded surface under software rendering — that is what blew
+    # up RAM and killed the WebProcess ("browser crashes the app").
+    w = min(w, 2048.0)
+    h = min(h, 2048.0)
+    max_pixels = 2_211_840
+    if w * h > max_pixels:
+        scale = (max_pixels / (w * h)) ** 0.5
+        w *= scale
+        h *= scale
+    rect = [x, y, w, h]
+    win_x, win_y = win.get_position()
     abs_x, abs_y = main_view.translate_coordinates(win, 0, 0)
     left = win_x + abs_x + int(x)
     top = win_y + abs_y + int(y)
@@ -268,8 +289,14 @@ def on_script_message(_manager, message):
             if isinstance(b, dict):
                 rect = _valid_rect([b.get("x"), b.get("y"), b.get("width"), b.get("height")])
             if rect is not None:
+                # WebKitGTK's zoom level IS the scale factor (1.0 = 100%);
+                # Electron bounds are in CSS pixels, so multiply by it
+                # directly. (10 ** level here made the overlay 10x too
+                # large at the default zoom.)
                 try:
-                    factor = 10 ** main_view.get_zoom_level()
+                    factor = main_view.get_zoom_level()
+                    if not (0.1 <= factor <= 5.0):
+                        factor = 1.0
                 except Exception:
                     factor = 1.0
                 ensure_browser_visible([rect[0] * factor, rect[1] * factor, rect[2] * factor, rect[3] * factor])
@@ -388,7 +415,7 @@ INIT_SCRIPT = r"""
       post({kind: 'rect', rect: rect, url: url || ''});
     }
   };
-  setInterval(() => {
+  const tick = () => {
     const sec = document.querySelector('.browser-full-view');
     // Expanded flow: renderer removed [hidden] itself (verified live
     // in the Shell). Force layout box + track the SURFACE rect.
@@ -442,7 +469,39 @@ INIT_SCRIPT = r"""
       }
     }
     if (lastRectKey !== 'hidden') { lastRectKey = 'hidden'; post({kind: 'hide'}); }
-  }, 400);
+  };
+  // Event-driven sync (mirrors Electron's ResizeObserver + rAF pattern
+  // in conversation-scope.ts): the 400ms interval stays as a backstop,
+  // but layout changes now repaint the overlay within one frame.
+  let observed = null;
+  let observer = null;
+  let framePending = false;
+  const scheduleTick = () => {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(() => { framePending = false; tick(); });
+  };
+  const ensureObserver = () => {
+    const sec = document.querySelector('.browser-full-view');
+    const el = sec && !sec.hasAttribute('hidden')
+      ? (sec.querySelector('.browser-full-browser') || sec)
+      : document.querySelector('.browser-preview-card');
+    if (el === observed) return;
+    observed = el;
+    try { if (observer) observer.disconnect(); } catch (e) {}
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    try {
+      observer = new ResizeObserver(scheduleTick);
+      observer.observe(el);
+    } catch (e) { observer = null; }
+  };
+  const bootObserver = () => { ensureObserver(); setInterval(ensureObserver, 1000); };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootObserver);
+  } else {
+    bootObserver();
+  }
+  setInterval(tick, 400);
 })();
 """
 try:
@@ -537,6 +596,47 @@ def _on_main_load_failed(_view, _event, uri, error):
 
 
 main_view.connect("load-failed", _on_main_load_failed)
+
+
+# --- WebProcess crash resilience ---------------------------------------
+# A crashed/killed WebProcess must never take the app down or leave a
+# dead white panel. WebKit kills the web process on OOM/crash; we log,
+# then reload the affected view once after a short delay. Only one
+# reload per crash generation to avoid reload loops on poison pages.
+_crash_gen = {"main": 0, "browser": 0}
+
+
+def _on_web_process_crash(_context, view):
+    which = "browser" if view is browser_view else "main"
+    _crash_gen[which] += 1
+    gen = _crash_gen[which]
+    print(f"[photon-shell] {which} web process crashed; scheduling reload (gen {gen})", flush=True)
+
+    def _reload():
+        if _crash_gen[which] != gen:
+            return False  # a newer crash superseded this reload
+        try:
+            if which == "browser":
+                url = browser_state.get("url") or "about:blank"
+                browser_view.load_uri(url)
+            else:
+                main_view.load_uri(APP_URL)
+        except Exception as e:
+            print(f"[photon-shell] {which} crash reload failed: {e}", flush=True)
+        return False
+
+    GLib.timeout_add(750, _reload)
+    return False
+
+
+for _view, _which in ((main_view, "main"), (browser_view, "browser")):
+    try:
+        _ctx = _view.get_context()
+        if _ctx is not None:
+            _ctx.connect("web-process-crash", _on_web_process_crash)
+    except Exception as e:
+        print(f"[photon-shell] {_which} crash hook unavailable: {e}", flush=True)
+
 GLib.timeout_add(2000, _daemon_poll_tick)
 
 win.show_all()
