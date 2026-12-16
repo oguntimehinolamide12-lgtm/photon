@@ -42,15 +42,20 @@ as a Photon app. The backend is the daemon's `remote` module
 
 | Mode | Gesture |
 | --- | --- |
-| Trackpad (default) | The whole screen is the pad: drag = relative move, tap = click, double-tap = double click, long-press = right click, two fingers = scroll |
-| Direct | Tap = click at that spot, tap-then-tap = double click, drag = button-1 drag, pinch = zoom (CSS transform on the canvas, Reset zoom button) |
-| Keys | Sticky Ctrl/Alt/Shift/Super latch onto the next key bar press (Tab, Esc, Enter, Backspace) |
-| Typing | Keyboard button opens the composer; the phone IME types into the PC, Send types the text and presses Return |
+| Trackpad (default) | The whole screen is the pad: drag = relative move, tap = click, double-tap = double click, long-press = right click, two fingers = scroll, pinch = zoom |
+| Direct | Tap = click at that spot, tap-then-tap = double click, drag = button-1 drag |
+| Both modes | Pinch = zoom around the fingers (up to 3.2×; the chip shows the magnification, Reset zoom returns to fit). While zoomed: one finger drags the picture (pan), a tap clicks the point you tapped. In trackpad mode one finger drags the pointer again once fully zoomed out |
+| Own cursor | The phone draws its own cursor over the live picture at the PC's real pointer position (reported ~10×/s, so it also follows the PC's own mouse), wherever the view is zoomed or panned. A copper ring pulses on each click |
+| Full screen | The expand button makes the stream fill the whole phone (and asks the browser for real full screen). In portrait the top bar, key bar and composer float over the stream; in landscape the buttons sit in a side rail and the key bar at the bottom. Tap the button again or press Esc to leave |
+| Stop | The copper square in the top bar stops piloting: it releases everything held on the PC (buttons, keys, modifiers), closes the stream and parks on **Paused**. The PC's mouse and keyboard work normally again; **Resume piloting** reconnects |
+| Keys | Ctrl/Alt/Shift/Super are sticky and latch onto the next key bar press (Tab, Esc, Enter, Backspace), which is always sent to the PC as a real key press |
+| Typing | The keyboard button opens the composer; the phone IME types into the PC, Send/Enter types the text and presses Return. With text pending, Backspace edits it (locally); with the composer empty, Backspace and Enter go to the PC |
+| Letting go | Stop, Disconnect, leaving the page and a dropped connection all release held buttons and keys. The daemon also releases held input when a phone's connection goes silent (15 s) or the device is revoked |
 
 ## Preview mode
 
 `?screen=<key>` opens the original design preview (canvas-drawn demo desktop,
-mock readings, labelled **Demo**): `pair|install|connect|trackpad|direct|keyboard|landscape|pc|diagnostics|settings|reconnect|offline-pc|offline-daemon`.
+mock readings, labelled **Demo**): `pair|install|connect|trackpad|direct|keyboard|landscape|pc|diagnostics|settings|reconnect|immersive|paused|offline-pc|offline-daemon`.
 On a real phone the preview dock is hidden; preview links are only for
 design/screenshot work.
 

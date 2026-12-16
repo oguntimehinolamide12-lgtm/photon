@@ -23,7 +23,7 @@ pub mod qr;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpStream;
@@ -77,6 +77,10 @@ pub struct RemoteState {
     pairing: Mutex<Pairing>,
     devices: Mutex<HashMap<String, Device>>,
     input: Mutex<Option<InputProc>>,
+    /// Last known desktop pointer position in display pixels (+ when it was
+    /// last confirmed). Kept current as input is injected and reconciled with
+    /// X when stale, so the phone can draw its own cursor.
+    pointer: Mutex<Option<(i32, i32, Instant)>>,
     net: Mutex<Option<NetSample>>,
     procs: Mutex<Option<ProcSample>>,
     cpu: Mutex<Option<(u64, u64)>>,
@@ -185,6 +189,7 @@ pub fn init(dir: PathBuf) -> Arc<RemoteState> {
         pairing: Mutex::new(Pairing { code: code.clone(), expires_at: now_secs() + PAIR_TTL_SECS, fails: 0, locked_until: 0 }),
         devices: Mutex::new(devices),
         input: Mutex::new(None),
+        pointer: Mutex::new(None),
         net: Mutex::new(Some(NetSample { at: Instant::now(), rx, tx })),
         procs: Mutex::new(Some(ProcSample { ticks: seed_proc_ticks() })),
         cpu: Mutex::new(Some(cpu0)),
@@ -1306,6 +1311,107 @@ fn input_send(st: &RemoteState, line: &str) -> Result<(), String> {
     Err("xdotool input pipe closed".to_string())
 }
 
+/// Read the real X pointer (display pixels) with `xdotool getmouselocation`.
+fn pointer_read_x() -> Option<(i32, i32)> {
+    let out = Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut x, mut y) = (None, None);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("X=") {
+            x = v.trim().parse::<i32>().ok();
+        } else if let Some(v) = line.strip_prefix("Y=") {
+            y = v.trim().parse::<i32>().ok();
+        }
+    }
+    Some((x?, y?))
+}
+
+fn clamp_pointer(st: &RemoteState, x: i32, y: i32) -> (i32, i32) {
+    let (w, h) = display_size(st);
+    (
+        x.max(0).min(w.saturating_sub(1) as i32),
+        y.max(0).min(h.saturating_sub(1) as i32),
+    )
+}
+
+fn pointer_set(st: &RemoteState, x: i32, y: i32) {
+    let mut g = st.pointer.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((x, y, Instant::now()));
+}
+
+/// Where the desktop pointer is now, in display pixels. Injecting `abs`/`rel`
+/// keeps the cache current without asking X; when the cache is older than
+/// `max_age` it is reconciled with X, because the PC's own mouse or keyboard
+/// can move the pointer at any time.
+fn pointer_now(st: &RemoteState, max_age: Duration) -> (i32, i32) {
+    {
+        let g = st.pointer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((x, y, at)) = *g {
+            if at.elapsed() < max_age {
+                return (x, y);
+            }
+        }
+    }
+    if let Some((x, y)) = pointer_read_x() {
+        let (x, y) = clamp_pointer(st, x, y);
+        pointer_set(st, x, y);
+        return (x, y);
+    }
+    let g = st.pointer.lock().unwrap_or_else(|e| e.into_inner());
+    g.map(|(x, y, _)| (x, y)).unwrap_or((0, 0))
+}
+
+/// Buttons and keys a client is still holding down (sent `down`/`keydown`
+/// without the matching `up`/`keyup` yet).
+#[derive(Default)]
+struct Held {
+    buttons: BTreeSet<i64>,
+    keys: BTreeSet<String>,
+}
+
+/// Let go of every mouse button and key this client still holds down. Runs
+/// when its socket closes (tab closed, network dropped, network blip, device
+/// revoked) and on an explicit `{ "a": "release" }` or "Stop piloting", so the
+/// PC is never left with a stuck button or a held Ctrl after the phone leaves.
+fn release_held(st: &RemoteState, handle: &ClientHandle) {
+    let held = {
+        let mut h = handle.held.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *h)
+    };
+    if held.buttons.is_empty() && held.keys.is_empty() {
+        return;
+    }
+    for b in &held.buttons {
+        let _ = input_send(st, &format!("mouseup {}", b));
+    }
+    for k in &held.keys {
+        let _ = input_send(st, &format!("keyup {}", k));
+    }
+    eprintln!(
+        "remote: released {} held button(s) and {} key(s) for client {}",
+        held.buttons.len(),
+        held.keys.len(),
+        handle.id
+    );
+}
+
+/// Release held input for every connected client (used by the HTTP input API).
+fn release_all(st: &RemoteState) {
+    let clients: Vec<Arc<ClientHandle>> = st.clients_v.lock().map(|c| c.clone()).unwrap_or_default();
+    for h in clients {
+        release_held(st, &h);
+    }
+}
+
 /// Map a client key name to an xdotool keysym. Only known keys pass.
 fn xdo_key(raw: &str) -> Option<String> {
     let k = raw.trim();
@@ -1356,7 +1462,13 @@ pub fn apply_input(st: &RemoteState, ev: &Value) -> Result<(), String> {
             if dx == 0 && dy == 0 {
                 return Ok(());
             }
-            input_send(st, &format!("mousemove_relative -- {} {}", dx, dy))
+            // Read the start position before the move is queued so the cache
+            // can't count the same motion twice.
+            let (cx, cy) = pointer_now(st, Duration::from_secs(2));
+            input_send(st, &format!("mousemove_relative -- {} {}", dx, dy))?;
+            let (nx, ny) = clamp_pointer(st, cx + dx as i32, cy + dy as i32);
+            pointer_set(st, nx, ny);
+            Ok(())
         }
         "abs" => {
             let nx = clamp_num(fnum(ev, "x").unwrap_or(0.0), 0.0, 1.0);
@@ -1364,7 +1476,14 @@ pub fn apply_input(st: &RemoteState, ev: &Value) -> Result<(), String> {
             let (w, h) = display_size(st);
             let px = (nx * (w.saturating_sub(1)) as f64).round() as u32;
             let py = (ny * (h.saturating_sub(1)) as f64).round() as u32;
-            input_send(st, &format!("mousemove {} {}", px, py))
+            input_send(st, &format!("mousemove {} {}", px, py))?;
+            pointer_set(st, px as i32, py as i32);
+            Ok(())
+        }
+        // "Stop piloting": let go of anything a client is holding down.
+        "release" => {
+            release_all(st);
+            Ok(())
         }
         "click" | "dbl" | "right" | "middle" => {
             let btn = match action {
@@ -1454,15 +1573,32 @@ pub fn apply_input(st: &RemoteState, ev: &Value) -> Result<(), String> {
             if text.is_empty() && tail.is_none() {
                 return Ok(());
             }
+            // `xdotool` runs ONE command per invocation (`type ... key ...`
+            // would type the word "key" as text), so type and the trailing key
+            // are two separate calls, run back to back in one worker thread.
+            // Workers are serialised so two sends can never interleave their
+            // typing and their Return keys.
             std::thread::spawn(move || {
-                let mut c = Command::new("xdotool");
+                static TEXT_QUEUE: Mutex<()> = Mutex::new(());
+                let _turn = TEXT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 if !text.is_empty() {
-                    c.args(["type", "--delay", "6", "--"]).arg(&text);
+                    let _ = Command::new("xdotool")
+                        .args(["type", "--delay", "6", "--"])
+                        .arg(&text)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                 }
                 if let Some(combo) = tail {
-                    c.args(["key", "--delay", "12"]).arg(&combo);
+                    let _ = Command::new("xdotool")
+                        .args(["key", "--delay", "12"])
+                        .arg(&combo)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                 }
-                let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
             });
             Ok(())
         }
@@ -1509,6 +1645,10 @@ struct ClientHandle {
     closed: std::sync::atomic::AtomicBool,
     /// SHA-256 of the device cookie this socket authenticated with (None = master token).
     device: Option<String>,
+    /// Presses this client started and has not ended yet.
+    held: Mutex<Held>,
+    /// Set by the reader on `{type:"pointer"}`; the writer sends one reply.
+    pointer_want: std::sync::atomic::AtomicBool,
 }
 
 impl ClientHandle {
@@ -1580,7 +1720,9 @@ fn pipeline_args(cfg: &CaptureCfg, dw: u32, dh: u32, display: &str) -> (Vec<Stri
         "ximagesrc".into(),
         format!("display-name={}", display),
         format!("use-damage={}", cfg.capture != "poll"),
-        "show-pointer=true".into(),
+        // The X cursor is not burned into the stream: the phone draws its own
+        // cursor at the pointer position the daemon reports.
+        "show-pointer=false".into(),
         "startx=0".into(),
         "starty=0".into(),
         format!("endx={}", dw.saturating_sub(1)),
@@ -1998,8 +2140,17 @@ fn on_ws_text(st: &Arc<RemoteState>, handle: &Arc<ClientHandle>, text: &str) {
                 let _ = handle.out.try_send(Outbound::Text(json!({"type": "error", "scope": "config", "message": e}).to_string()));
             }
         },
-        Some("input") => {
-            let _ = apply_input(st, &v);
+        // Input from the phone's live socket: tracked per client so whatever
+        // is still held gets released when this client stops or disconnects.
+        Some("input") => ws_input(st, handle, &v),
+        Some("pointer") => {
+            // ~10 Hz while the phone shows the live view. Answered by the
+            // writer thread itself (see ClientHandle::pointer_want) so a full
+            // video queue can never drop a cursor update. `pointer_now` only
+            // asks X when nothing was injected recently, so a phone-driven
+            // pointer costs no extra processes, while the PC's own mouse
+            // still shows up within one poll.
+            handle.pointer_want.store(true, Ordering::Release);
         }
         Some("ping") => {
             let ts = v.get("t").cloned().unwrap_or(Value::Null);
@@ -2007,8 +2158,48 @@ fn on_ws_text(st: &Arc<RemoteState>, handle: &Arc<ClientHandle>, text: &str) {
         }
         _ => {
             if v.get("a").is_some() {
-                let _ = apply_input(st, &v);
+                ws_input(st, handle, &v);
             }
+        }
+    }
+}
+
+/// One input event from a live socket. Applies it, remembers held buttons and
+/// keys for the release-on-disconnect, and reports rejected events back to
+/// the phone so a key that can't be injected is never silently dropped.
+fn ws_input(st: &RemoteState, handle: &ClientHandle, v: &Value) {
+    let action = v.get("a").and_then(|a| a.as_str()).unwrap_or("");
+    if action == "release" {
+        release_held(st, handle);
+        return;
+    }
+    match apply_input(st, v) {
+        Ok(()) => {
+            let mut h = handle.held.lock().unwrap_or_else(|e| e.into_inner());
+            match action {
+                "down" => {
+                    h.buttons.insert(v.get("b").and_then(|b| b.as_i64()).unwrap_or(1).clamp(1, 5));
+                }
+                "up" => {
+                    h.buttons.remove(&v.get("b").and_then(|b| b.as_i64()).unwrap_or(1).clamp(1, 5));
+                }
+                "keydown" => {
+                    if let Some(k) = v.get("k").and_then(|k| k.as_str()).and_then(xdo_key) {
+                        h.keys.insert(k);
+                    }
+                }
+                "keyup" => {
+                    if let Some(k) = v.get("k").and_then(|k| k.as_str()).and_then(xdo_key) {
+                        h.keys.remove(&k);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(e) => {
+            let _ = handle.out.try_send(
+                Outbound::Text(json!({"type": "error", "scope": "input", "message": e}).to_string()),
+            );
         }
     }
 }
@@ -2037,7 +2228,10 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
         return;
     }
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(40)));
+    // The phone pings every ~1.5 s while the view is on screen. A socket that
+    // has been silent for 15 s is gone (Wi-Fi drop, screen off, app killed):
+    // closing it frees a client slot and releases any held buttons/keys.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let Ok(read_half) = stream.try_clone() else { return };
 
@@ -2051,6 +2245,8 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
         await_idr: std::sync::atomic::AtomicBool::new(true),
         closed: std::sync::atomic::AtomicBool::new(false),
         device: device_from_headers(headers, &st),
+        held: Mutex::new(Held::default()),
+        pointer_want: std::sync::atomic::AtomicBool::new(false),
     });
     if let Ok(mut clients) = st.clients_v.lock() {
         clients.push(handle.clone());
@@ -2109,6 +2305,9 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
             }
         }
         r_handle.closed.store(true, Ordering::Relaxed);
+        // Release right away from the reader: the writer may be parked in
+        // recv_timeout with no frames left to send.
+        release_held(&r_st, &r_handle);
     });
 
     // Writer: server → client frames + keepalive pings.
@@ -2117,7 +2316,22 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
         if handle.is_closed() {
             break;
         }
-        match rx.recv_timeout(Duration::from_secs(4)) {
+        // Pointer replies are coalesced through an atomic flag instead of the
+        // outbound queue: the queue can be full of video frames, and a cursor
+        // update must never be dropped or wait behind them.
+        if handle.pointer_want.swap(false, Ordering::AcqRel) {
+            let (x, y) = pointer_now(&st, Duration::from_millis(120));
+            let (w, h) = display_size(&st);
+            let msg = json!({"type": "pointer", "x": x, "y": y, "w": w, "h": h}).to_string();
+            if ws_write_frame(&mut stream, 0x1, msg.as_bytes()).is_err() {
+                break;
+            }
+            last_ping = Instant::now();
+            continue;
+        }
+        // Short poll so a pointer request arriving while the stream is idle
+        // is answered right away (a blocked recv would hold it for seconds).
+        match rx.recv_timeout(Duration::from_millis(60)) {
             Ok(Outbound::Frame(f)) => {
                 if ws_write_frame(&mut stream, 0x2, &f).is_err() {
                     break;
@@ -2146,6 +2360,9 @@ fn handle_ws(mut stream: TcpStream, _query: &str, headers: &HashMap<String, Stri
         }
     }
     handle.closed.store(true, Ordering::Relaxed);
+    // Idempotent backstop: whatever the reader couldn't release (e.g. the
+    // writer failed first) is let go here.
+    release_held(&st, &handle);
     if let Ok(mut clients) = st.clients_v.lock() {
         clients.retain(|h| h.id != id);
     }
@@ -2200,6 +2417,44 @@ fn uid() -> u32 {
         .unwrap_or(1000)
 }
 
+/// True if a companion window already holds the per-port flock (the same
+/// lock scripts/remote-companion.py holds for its lifetime). Probing both
+/// candidate dirs mirrors the script's XDG_RUNTIME_DIR → ~/.cache fallback.
+fn companion_already_open(port: u16) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let name = format!("photon-remote-companion-{}.lock", port);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+            if !rt.is_empty() {
+                dirs.push(PathBuf::from(rt));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                dirs.push(PathBuf::from(home).join(".cache/photon-remote"));
+            }
+        }
+        for d in dirs {
+            let path = d.join(&name);
+            if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 {
+                    return true;
+                }
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = port;
+        false
+    }
+}
+
 /// Detached GTK/WebKit companion window pointing at http://127.0.0.1:<port>/apps/companion/.
 pub fn open_companion(dir: &PathBuf) -> bool {
     let Some(script) = find_companion_script() else {
@@ -2210,6 +2465,12 @@ pub fn open_companion(dir: &PathBuf) -> bool {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
         .unwrap_or(port_hint() as u64);
+    // Single-instance: a companion for this daemon already holds its lock.
+    // Report success (a window is open) without spawning another one; the
+    // script's own flock is the backstop if two spawns race past this.
+    if companion_already_open(port as u16) {
+        return true;
+    }
     let url = format!("http://127.0.0.1:{}/apps/companion/", port);
     let mut cmd = Command::new("setsid");
     cmd.arg("python3")

@@ -160,6 +160,10 @@ h1 { margin: 0; font-size: 33px; line-height: 1.05; letter-spacing: -0.035em; fo
 .icon-btn .i { width: 19px; height: 19px; }
 .icon-btn-quiet { background: transparent; border-color: transparent; color: var(--muted); }
 .icon-btn-quiet:hover { background: var(--surface-3); color: var(--text); }
+/* Stop piloting: the one control that always frees the PC. Copper, not red. */
+.icon-btn-stop { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+.icon-btn-stop:hover { background: rgba(229, 155, 111, 0.24); color: #f4b892; }
+.icon-btn-stop .i { width: 17px; height: 17px; fill: currentColor; stroke: none; }
 
 .center-col {
   flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -258,9 +262,12 @@ h1 { margin: 0; font-size: 33px; line-height: 1.05; letter-spacing: -0.035em; fo
 .sdot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px rgba(229, 155, 111, 0.2); flex: 0 0 auto; }
 .status-meta { font-size: 12px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .status-bw { white-space: nowrap; }
+button.status-pill { appearance: none; color: var(--text); font-family: var(--font); cursor: pointer; text-align: left; transition: background 0.15s, border-color 0.15s, transform 0.12s; }
+button.status-pill:hover { background: var(--surface-2); }
+button.status-pill:active { transform: scale(0.96); }
 .status-pill.warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
-.status-pill.warn .sdot { background: var(--warn); box-shadow: 0 0 0 3px rgba(255, 184, 107, 0.16); }
 .status-pill.warn .status-meta { color: rgba(255, 184, 107, 0.8); }
+.status-pill.warn .sdot { background: var(--warn); box-shadow: 0 0 0 3px rgba(255, 184, 107, 0.16); }
 .topbar-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .topbar-actions .icon-btn { width: 42px; height: 42px; }
 .mode-btn {
@@ -275,8 +282,31 @@ h1 { margin: 0; font-size: 33px; line-height: 1.05; letter-spacing: -0.035em; fo
 .stage {
   position: relative; flex: 0 0 auto; aspect-ratio: 16 / 9; width: 100%;
   border-radius: 16px; overflow: hidden; background: #050608; border: 1px solid var(--line);
+  touch-action: none;
 }
-#feed { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: contain; }
+#feed { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: contain; transform-origin: 0 0; will-change: transform; }
+
+/* The phone draws its own cursor at the desktop pointer position reported by
+   the daemon (the stream carries no X cursor). Sits inside the stage, so it
+   follows the picture when the view is zoomed or panned. */
+.ui-cursor {
+  position: absolute; left: 0; top: 0; z-index: 2; width: 24px; height: 33px;
+  pointer-events: none; opacity: 0; will-change: transform;
+  transition: opacity 0.12s linear;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.6));
+}
+.ui-cursor.on { opacity: 1; }
+.ui-cursor.off { opacity: 0; }
+.ui-cursor svg { display: block; }
+.ui-cursor .tap-ring {
+  position: absolute; left: 0; top: 0; width: 34px; height: 34px; margin: -17px 0 0 -17px;
+  border-radius: 50%; border: 2px solid var(--accent); opacity: 0;
+}
+.ui-cursor.tap .tap-ring { animation: tapring 0.34s ease-out; }
+@keyframes tapring {
+  0% { transform: scale(0.28); opacity: 0.95; }
+  100% { transform: scale(1.5); opacity: 0; }
+}
 .app[data-mode="direct"] .stage { flex: 1 1 auto; aspect-ratio: auto; min-height: 0; }
 .stage-chip {
   position: absolute; z-index: 2; pointer-events: none; white-space: nowrap;
@@ -291,11 +321,12 @@ h1 { margin: 0; font-size: 33px; line-height: 1.05; letter-spacing: -0.035em; fo
   position: absolute; z-index: 3; top: 36px; right: 8px; height: 30px; padding: 0 10px;
   border-radius: 8px; border: 1px solid var(--line-2); background: rgba(9, 10, 18, 0.72); color: var(--text);
   font: 600 11px var(--font); backdrop-filter: blur(8px); cursor: pointer;
+  pointer-events: auto; /* the stage ignores touches in trackpad mode */
 }
 
 /* Whole-screen trackpad surface (trackpad mode) */
 .pad-layer {
-  position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  position: absolute; inset: 0; z-index: 0; pointer-events: none; touch-action: none;
   background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
   background-size: 20px 20px; background-position: 6px 6px;
   transition: background-color 0.25s;
@@ -390,6 +421,8 @@ h1 { margin: 0; font-size: 33px; line-height: 1.05; letter-spacing: -0.035em; fo
 .offline-col h1 { font-size: 28px; letter-spacing: -0.028em; }
 .offline-col .lede { max-width: 300px; }
 .offline-col .actions-col { margin-top: 28px; max-width: 300px; }
+.state-icon-ok { color: var(--accent-2); border-color: rgba(143, 184, 176, 0.34); background: rgba(143, 184, 176, 0.1); }
+.paused-col .footnote { font-variant-numeric: tabular-nums; }
 
 /* ───────────── Sheets ───────────── */
 .scrim {
@@ -533,7 +566,7 @@ body.embed .preview-dock { display: none; }
 }
 .phone.force-landscape .topbar > * { pointer-events: auto; }
 .phone.force-landscape .topbar-actions { flex-direction: column; align-items: flex-end; gap: 6px; }
-.phone.force-landscape .status-pill { background: rgba(9, 10, 18, 0.72); backdrop-filter: blur(12px); }
+.phone.force-landscape .status-pill { flex: 0 0 auto; background: rgba(9, 10, 18, 0.72); backdrop-filter: blur(12px); }
 .phone.force-landscape .status-meta { display: none; }
 .phone.force-landscape .topbar-actions .icon-btn,
 .phone.force-landscape .topbar-actions .mode-btn { background: rgba(9, 10, 18, 0.72); backdrop-filter: blur(12px); }
@@ -560,6 +593,49 @@ body.embed .preview-dock { display: none; }
   transform: translate(-50%, 104%);
 }
 .phone.force-landscape .sheet.open { transform: translate(-50%, 0); }
+
+/* ───────────── Immersive live view (the stream fills the phone) ─────────────
+   Declared after the landscape rules so it also overrides their 8px stage
+   inset. Portrait gets the topbar / keybar / composer floating as translucent
+   overlays; landscape already lays its chrome over the stage. */
+.phone.immersive .device-status { display: none; }
+.phone:fullscreen { width: 100vw !important; height: 100dvh !important; border-radius: 0 !important; border: 0 !important; box-shadow: none !important; }
+.phone.immersive .live-layout { padding: 0; gap: 0; }
+.phone.immersive .stage {
+  position: absolute; inset: 0; z-index: 1; width: auto; height: auto; aspect-ratio: auto; flex: none;
+  border-radius: 0; border: 0; background: #000;
+}
+.phone.immersive .demo-chip,
+.phone.immersive .meta-chip,
+.phone.immersive .hint-chip { display: none; }
+.phone.immersive .pad-hint { top: 50%; }
+.phone.immersive .status-pill,
+.phone.immersive .topbar-actions .icon-btn,
+.phone.immersive .topbar-actions .mode-btn {
+  background: rgba(9, 10, 18, 0.66); border-color: rgba(255, 255, 255, 0.1); backdrop-filter: blur(12px);
+}
+.phone.immersive .topbar-actions .icon-btn-stop { background: rgba(58, 27, 13, 0.76); border-color: var(--accent-line); }
+.phone.immersive:not(.force-landscape) .topbar {
+  position: absolute; left: 10px; right: 10px; top: calc(env(safe-area-inset-top) + 8px); z-index: 6;
+  pointer-events: none; padding: 0; align-items: center;
+}
+.phone.immersive:not(.force-landscape) .topbar > * { pointer-events: auto; }
+.phone.immersive:not(.force-landscape) .keybar {
+  position: absolute; left: 10px; right: 10px; bottom: calc(env(safe-area-inset-bottom) + 10px); z-index: 6;
+  margin: 0; pointer-events: none;
+}
+.phone.immersive:not(.force-landscape) .keybar .key {
+  pointer-events: auto; background: rgba(14, 16, 19, 0.74); border-color: rgba(255, 255, 255, 0.1); backdrop-filter: blur(12px);
+}
+.phone.immersive .keybar .key.mod.latched { background: var(--accent); }
+.phone.immersive:not(.force-landscape) .composer {
+  position: absolute; left: 10px; right: 10px; bottom: calc(env(safe-area-inset-bottom) + 114px); z-index: 7;
+  pointer-events: auto;
+}
+.phone.immersive .composer-input { background: rgba(14, 16, 19, 0.88); backdrop-filter: blur(12px); }
+.phone.immersive:not(.force-landscape) .zoom-chip { top: calc(env(safe-area-inset-top) + 58px); right: 10px; }
+.phone.immersive:not(.force-landscape) .zoom-reset { top: calc(env(safe-area-inset-top) + 90px); right: 10px; }
+.phone.immersive .reconnect-scrim { border-radius: 0; }
 
 /* ───────────── Responsive ───────────── */
 @media (max-width: 1279px) {
@@ -598,6 +674,12 @@ body.embed .preview-dock { display: none; }
 
 @media (max-width: 372px) {
   .status-bw { display: none; }
+}
+/* Narrow phones: the mode button keeps its icon and drops the label so the
+   top bar (mode, full screen, stop, settings) still fits beside the pill. */
+@media (max-width: 384px) {
+  .mode-btn span { display: none; }
+  .mode-btn { padding: 0 11px; }
 }
 
 /* ───────────── Monitor tabs + PC panel ───────────── */

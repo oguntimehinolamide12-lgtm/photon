@@ -516,6 +516,7 @@ name = "photon-daemon"
 version = "0.1.0"
 dependencies = [
  "alloyscript",
+ "libc",
  "photon-agent",
  "photon-core",
  "photon-store",

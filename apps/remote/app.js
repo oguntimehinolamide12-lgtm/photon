@@ -77,14 +77,23 @@
     "pc": { screen: "live", mode: "trackpad", sheet: "monitor", tab: "pc" },
     "diagnostics": { screen: "live", mode: "trackpad", sheet: "monitor", tab: "stream" },
     "reconnect": { screen: "live", mode: "trackpad", reconnect: true },
+    "immersive": { screen: "live", mode: "direct", immersive: true },
+    "paused": { screen: "paused" },
     "offline-pc": { screen: "offline", offlineReason: "pc" },
     "offline-daemon": { screen: "offline", offlineReason: "daemon" }
   };
 
   /* ───────────────────────── state ───────────────────────── */
+  // View model for the live stage (shared by both modes):
+  //   zoom    1…3.2 magnification from the fit scale
+  //   vcx/vcy desktop point (stream px) shown at the centre of the stage;
+  //           null = centre, or the desktop centre while zoomed/un-panned
+  //   immersive  full-screen live view (the stream fills the whole phone)
+  //   paused     "Stop piloting" was pressed: stream closed, PC released
   const state = {
     screen: "pair", sheet: null, tab: "pc", mode: "trackpad", kbd: false,
-    landscape: false, zoomed: false, zoom: 1, reconnect: false,
+    landscape: false, zoomed: false, zoom: 1, vcx: null, vcy: null,
+    immersive: false, paused: false, reconnect: false,
     offlineReason: "pc", mods: new Set(), caps: FALLBACK_CAPS,
     settings: { ...DEFAULTS }
   };
@@ -96,8 +105,11 @@
     ws: null, open: false, want: false, shown: false, retries: 0, retryTimer: 0, pingTimer: 0, lastPing: 0,
     dec: null, decCodec: "", awaitKey: true, decFails: 0, errMsg: "",
     frames: 0, bytes: 0, ts: 0, decoded: 0, dropped: 0, rtt: 0, fpsRaw: 0, mbpsRaw: 0, win: [],
-    rel: { dx: 0, dy: 0, raf: 0 }, scr: { dx: 0, dy: 0, timer: 0 },
-    reconnecting: false, wake: null, lastToastAt: 0, cfg: null
+    rel: { dx: 0, dy: 0, raf: 0, timer: 0 }, scr: { dx: 0, dy: 0, timer: 0 },
+    reconnecting: false, wake: null, lastToastAt: 0, cfg: null,
+    // Desktop pointer as last reported by the daemon, as fractions of the
+    // desktop (fx, fy) so it maps onto whatever stream size is decoded.
+    pointer: null, pointerTimer: 0, pointerDirty: false
   };
   const hostLabel = () => (live.me && (live.me.tailnet || live.me.host)) || "kyouka-v2.tail3f0e29.ts.net";
   const pcShort = () => (live.me && live.me.host) || "kyouka-v2";
@@ -123,6 +135,7 @@
   const liveLayout = $("#live-layout");
   const padLayer = $("#pad-layer");
   const stage = $("#stage");
+  const uiCursor = $("#ui-cursor");
   const composer = $("#composer");
   const composerInput = $("#composer-input");
 
@@ -570,10 +583,12 @@
     if (state.screen === "install") return "install";
     if (state.screen === "connect") return "connect";
     if (state.screen === "offline") return "offline-" + state.offlineReason;
+    if (state.screen === "paused") return "paused";
     if (state.screen === "live") {
       if (state.reconnect) return "reconnect";
       if (state.sheet === "settings") return "settings";
       if (state.sheet === "monitor") return state.tab === "stream" ? "diagnostics" : "pc";
+      if (state.immersive) return "immersive";
       if (state.landscape) return "landscape";
       if (state.kbd) return "keyboard";
       if (state.mode === "direct") return "direct";
@@ -601,12 +616,27 @@
     }
   }
 
+  // Zoom controls: pinch zooms in both modes; the chip shows how much larger
+  // the picture is than the whole desktop (in full screen the cover fit alone
+  // already magnifies it, so that factor is included).
   function updateZoomUI() {
-    const show = state.mode === "direct" && state.zoom > 1.06;
+    const z = state.zoom;
+    const live = state.screen === "live";
+    const show = live && z > 1.06;
     const chip = $("#zoom-chip"), reset = $("#zoom-reset");
-    if (chip) { chip.hidden = !show; chip.textContent = state.zoom.toFixed(1) + "×"; }
+    if (chip) {
+      chip.hidden = !show;
+      if (show) chip.textContent = (z * (state.immersive ? coverGain() : 1)).toFixed(1) + "×";
+    }
     if (reset) reset.hidden = !show;
     state.zoomed = show;
+  }
+
+  // How much the full-screen "cover" view magnifies the picture over "contain".
+  function coverGain() {
+    const r = stageRect();
+    if (!r.width || !r.height) return 1;
+    return Math.max(r.width / sim.w, r.height / sim.h) / Math.min(r.width / sim.w, r.height / sim.h);
   }
 
   function liveStatus() {
@@ -630,7 +660,16 @@
     const stageMeta = $("#stage-meta");
     if (stageMeta) stageMeta.textContent = `${m.resLabel} · ${m.mjpeg ? "MJPEG" : m.encOpt.name}`;
     const hint = $("#hint-chip");
-    if (hint) hint.textContent = state.mode === "direct" ? "Tap to click · pinch to zoom" : "Drag to move · tap to click";
+    if (hint) hint.textContent = state.zoomed
+      ? "Drag to pan · pinch to zoom"
+      : state.mode === "direct" ? "Tap to click · pinch to zoom" : "Drag to move · pinch to zoom";
+    const full = $("#full-btn"), fullIcon = $("#full-btn use");
+    if (full) {
+      full.setAttribute("aria-label", state.immersive ? "Exit full-screen live view" : "Full-screen live view");
+      full.setAttribute("title", state.immersive ? "Exit full screen" : "Full screen");
+      full.setAttribute("aria-pressed", state.immersive ? "true" : "false");
+    }
+    if (fullIcon) fullIcon.setAttribute("href", state.immersive ? "#i-minimize" : "#i-expand");
     const input = composerInput;
     if (input) input.placeholder = state.kbd ? "Type on your PC…" : "";
     liveStatus();
@@ -641,6 +680,7 @@
     app.dataset.mode = state.mode;
     app.classList.toggle("kbd-open", live && state.kbd && !state.sheet);
     phone.classList.toggle("force-landscape", live && (state.landscape || phoneIsRealLandscape()));
+    phone.classList.toggle("immersive", live && state.immersive);
     composer.hidden = !(live && state.kbd && !state.landscape);
     const scrimEl = $("#reconnect-scrim");
     if (scrimEl) scrimEl.hidden = !(live && state.reconnect);
@@ -703,6 +743,53 @@
     }
   }
 
+  function applyPausedCopy() {
+    const foot = $("#paused-foot");
+    if (foot) foot.textContent = `${pcShort()} · nothing held · stream off`;
+  }
+
+  // Full-screen live view: the stream fills the whole phone (and asks the
+  // browser for real full screen on the phone, where that needs a gesture).
+  function setImmersive(on, fromFullscreen) {
+    on = !!on;
+    if (state.immersive !== on) {
+      state.immersive = on;
+      resetView(); // each framing starts from its own fit: cover full screen, contain windowed
+      echoApp(); // re-fits the picture and the zoom chip
+    }
+    if (on) {
+      if (!fromFullscreen && !document.fullscreenElement && phone.requestFullscreen) {
+        // Best effort: needs a user gesture, and desktop browsers may refuse.
+        try {
+          const pr = phone.requestFullscreen({ navigationUI: "hide" });
+          if (pr && pr.catch) pr.catch(() => {});
+        } catch (e) {}
+      }
+    } else if (!fromFullscreen && document.fullscreenElement) {
+      try {
+        const pr = document.exitFullscreen();
+        if (pr && pr.catch) pr.catch(() => {});
+      } catch (e) {}
+    }
+  }
+
+  // "Stop piloting": let go of the PC completely — release any held button or
+  // key, close the stream and park on the Paused screen until Resume.
+  function stopPiloting() {
+    if (state.screen !== "live") return;
+    haptic(14);
+    closeStream(); // sends {a:"release"}, cancels gestures, closes the socket
+    live.shown = false; live.reconnecting = false; live.retries = 0; live.errMsg = "";
+    state.reconnect = false; state.kbd = false;
+    try { composerInput.blur(); } catch (e) {}
+    if (state.sheet) state.sheet = null;
+    state.zoom = 1; state.zoomed = false; state.vcx = null; state.vcy = null; sim.zoomT = 1;
+    state.paused = true;
+    applyPausedCopy();
+    showScreen("paused");
+    echoApp();
+  }
+
   function applyPreview(key, opts = {}) {
     const p = PREVIEW[key];
     if (!p) return;
@@ -711,14 +798,17 @@
     state.kbd = !!p.kbd;
     state.landscape = !!p.landscape;
     state.reconnect = !!p.reconnect;
+    state.immersive = !!p.immersive;
+    state.paused = p.screen === "paused";
     state.zoomed = false;
-    state.zoom = 1;
+    state.zoom = 1; state.vcx = null; state.vcy = null;
     state.offlineReason = p.offlineReason || "pc";
     state.mods.clear();
     sim.zoomT = 1;
     state.sheet = null; // closed without focus juggling
     showScreen(p.screen);
     if (p.screen === "offline") applyOfflineCopy();
+    if (p.screen === "paused") applyPausedCopy();
     if (p.sheet) {
       state.sheet = p.sheet;
       if (p.sheet === "settings") renderSettings();
@@ -740,6 +830,7 @@
   function startConnect(auto) {
     clearTimeout(connectTimer);
     state.reconnect = false;
+    state.paused = false;
     state.sheet = null;
     state.kbd = false;
     state.landscape = false;
@@ -829,7 +920,8 @@
     }
     scrim.addEventListener("click", () => closeSheet());
     $("#settings-btn").addEventListener("click", () => openSheet(state.sheet === "settings" ? null : "settings"));
-    $("#monitor-btn").addEventListener("click", () => openSheet(state.sheet === "monitor" ? null : "monitor"));
+    // The stream-health pill opens the PC readings sheet (stream + this PC).
+    $("#status-pill").addEventListener("click", () => openSheet(state.sheet === "monitor" ? null : "monitor"));
     if (state.sheet) state.sheet = null;
 
     $("#settings-body").addEventListener("click", onSettingPick);
@@ -850,12 +942,26 @@
     // live controls
     $("#mode-btn").addEventListener("click", () => {
       state.mode = state.mode === "direct" ? "trackpad" : "direct";
-      state.zoomed = false;
-      state.zoom = 1;
+      cancelLocalInput(); // a drag started in the old mode must not carry over
       haptic(8);
       markInput();
       echoApp();
     });
+    // Full-screen live view: the stream fills the whole phone (and asks the
+    // browser for real full screen on the phone, where that needs a gesture).
+    $("#full-btn").addEventListener("click", () => { haptic(8); setImmersive(!state.immersive); });
+    document.addEventListener("fullscreenchange", () => {
+      if (!document.fullscreenElement && state.immersive) setImmersive(false, true);
+    });
+    // Stop piloting: release the PC's mouse and keyboard, close the stream.
+    $("#stop-btn").addEventListener("click", () => stopPiloting());
+    $("#paused-resume").addEventListener("click", () => startConnect(true));
+    $("#paused-pair").addEventListener("click", () => { unpair("Device removed from " + pcShort()); });
+    // Closing / leaving the page: let go of anything held. (The daemon also
+    // releases held input when a socket drops, this makes it immediate.)
+    const letGo = () => { try { sendInput({ a: "release" }); } catch (e) {} };
+    window.addEventListener("pagehide", letGo);
+    window.addEventListener("beforeunload", letGo);
     $("#retry-btn").addEventListener("click", () => {
       if (live.real) {
         // stay on the live screen with the scrim until frames flow again
@@ -1211,21 +1317,9 @@
     const W = feed.width, H = feed.height;
     ctx.save();
     ctx.clearRect(0, 0, W, H);
-    // Zoom: scale around the zoom center when zoomed in direct mode.
-    const targetZoom = state.screen === "live" && state.mode === "direct" ? state.zoom : 1;
-    if (Math.abs(sim.zoomT - targetZoom) > 0.002) {
-      sim.zoomT += (targetZoom - sim.zoomT) * 0.22;
-      sim.dirty = true;
-    } else {
-      sim.zoomT = targetZoom;
-    }
-    if (sim.zoomT > 1.001) {
-      // zoom about the focal point, same model as the CSS transform in real mode
-      const zx = sim.zoomCx * W, zy = sim.zoomCy * H;
-      ctx.translate(zx, zy);
-      ctx.scale(sim.zoomT, sim.zoomT);
-      ctx.translate(-zx, -zy);
-    }
+    // The desktop is always painted unzoomed: zoom, pan and full-screen
+    // framing are one CSS transform on #feed (see applyViewCss), in preview
+    // mode just as in real mode.
     drawDesktop(ctx, W, H, now);
     // drag marquee in direct mode
     if (sim.drag && sim.drag.moved && state.mode === "direct" && !sim.drag.zooming && sim.drag.pointers === 1) {
@@ -1243,44 +1337,129 @@
     ctx.restore();
   }
 
-  // Real mode: the decoded frames paint #feed directly; the loop only eases
-  // the direct-mode pinch zoom, applied as a CSS transform on the canvas.
-  function applyZoomCss() {
-    if (!live.real) return;
-    const z = sim.zoomT;
-    if (z > 1.001) {
-      // origin in element-box pixels so the focal point matches toDesk even
-      // when the stage is taller than the letterboxed video (direct mode)
-      const r = stage.getBoundingClientRect();
-      const sc = Math.min(r.width / sim.w, r.height / sim.h);
-      const dw = sim.w * sc, dh = sim.h * sc;
-      const ox = ((r.width - dw) / 2 + sim.zoomCx * dw).toFixed(1);
-      const oy = ((r.height - dh) / 2 + sim.zoomCy * dh).toFixed(1);
-      const org = `${ox}px ${oy}px`;
-      if (feed.style.transformOrigin !== org) feed.style.transformOrigin = org;
-      feed.style.transform = `scale(${z.toFixed(4)})`;
-    } else if (feed.style.transform) {
-      feed.style.transform = "";
+  /* ───────────────────────── view model (zoom · pan · full screen) ─────────────────────────
+     One geometry for both modes and both ways of drawing (preview canvas and
+     real H.264). The desktop is painted by #feed at "contain" fit; a CSS
+     transform on the canvas then places it as
+         screen = stageCentre + S * (desk - centre),   S = fit * cover? * zoom
+     where `centre` is the desktop point (stream px) shown at the centre of
+     the stage. With transform-origin 0 0 and k = S / fit:
+         transform = translate(centreStage - k * unzoomedPos(centre)) scale(k)
+     Pointer mapping, the cursor overlay and pan clamping all derive from
+     viewNow(), so the picture, the cursor and touch positions cannot drift. */
+  function viewNow(zOverride) {
+    const r = stage.getBoundingClientRect();
+    const W = sim.w, H = sim.h;
+    const z = zOverride != null ? zOverride : (state.screen === "live" ? state.zoom : 1);
+    const cover = state.immersive && r.width > 0 && r.height > 0;
+    const fit = Math.min(r.width / W, r.height / H) || 0; // unzoomed painted fit
+    const s0 = cover ? Math.max(r.width / W, r.height / H) : fit;
+    const S = s0 * z;
+    const hx = S > 0 ? r.width / (2 * S) : W, hy = S > 0 ? r.height / (2 * S) : H;
+    let cx = state.vcx == null ? W / 2 : state.vcx;
+    let cy = state.vcy == null ? H / 2 : state.vcy;
+    if (2 * hx >= W) cx = W / 2; else cx = clamp(cx, hx, W - hx);
+    if (2 * hy >= H) cy = H / 2; else cy = clamp(cy, hy, H - hy);
+    return { r, W, H, S, s0, fit, z, cx, cy, hx, hy, cover };
+  }
+
+  // Commit a zoom / pan: clamped to the current geometry so the view can
+  // never leave the desktop, then reflected in the UI (chip, reset button).
+  function setView(z, cx, cy) {
+    z = clamp(z, 1, 3.2);
+    const v = viewNow();
+    const S = v.s0 * z;
+    const hx = S > 0 ? v.r.width / (2 * S) : v.W, hy = S > 0 ? v.r.height / (2 * S) : v.H;
+    // Below ~1.06 the pinch is "let go": back to 1×. The centre is kept
+    // whenever the picture overflows the stage along that axis — which is
+    // always true in full-screen cover view, even at 1× — and cleared when
+    // the whole desktop already fits (so 1× is always centred).
+    state.zoom = z < 1.06 ? 1 : z;
+    state.vcx = 2 * hx >= v.W - 0.5 ? null : clamp(cx == null ? v.cx : cx, hx, v.W - hx);
+    state.vcy = 2 * hy >= v.H - 0.5 ? null : clamp(cy == null ? v.cy : cy, hy, v.H - hy);
+    const wasZoomed = state.zoomed;
+    updateZoomUI();
+    markDirty();
+    if (state.zoomed !== wasZoomed) updateLiveChrome(); // hint chip text follows
+  }
+
+  // Back to the framing's own fit: 1× and centred (contain fit windowed,
+  // cover fit in full screen).
+  function resetView() {
+    state.zoom = 1; state.vcx = null; state.vcy = null;
+    const wasZoomed = state.zoomed;
+    updateZoomUI();
+    markDirty();
+    if (state.zoomed !== wasZoomed) updateLiveChrome();
+  }
+
+  function applyViewCss() {
+    const v = viewNow(sim.zoomT);
+    const r = v.r;
+    if (!r.width || !r.height || !v.fit) return;
+    const k = v.S / v.fit; // zoom × (full screen cover / contain)
+    if (Math.abs(k - 1) < 0.0005) {
+      if (feed.style.transform) feed.style.transform = "";
+      return;
     }
+    // unzoomed stage-box position of the desktop point shown at the centre
+    const ox = (r.width - v.W * v.fit) / 2 + v.fit * v.cx;
+    const oy = (r.height - v.H * v.fit) / 2 + v.fit * v.cy;
+    const tx = r.width / 2 - k * ox, ty = r.height / 2 - k * oy;
+    const tf = `translate(${tx.toFixed(2)}px, ${ty.toFixed(2)}px) scale(${k.toFixed(4)})`;
+    if (feed.style.transform !== tf) feed.style.transform = tf;
+  }
+
+  let cursorRingTimer = 0;
+  function pulseCursor() {
+    if (!uiCursor) return;
+    uiCursor.classList.remove("tap");
+    void uiCursor.offsetWidth; // restart the CSS animation
+    uiCursor.classList.add("tap");
+    clearTimeout(cursorRingTimer);
+    cursorRingTimer = setTimeout(() => uiCursor.classList.remove("tap"), 360);
+  }
+
+  // The phone's own cursor, drawn at the desktop pointer position the daemon
+  // reports (fx, fy = fractions of the desktop), mapped through the view.
+  function updateCursorOverlay() {
+    if (!uiCursor) return;
+    const p = live.pointer;
+    const on = live.real && state.screen === "live" && !!p && !state.sheet && !state.reconnect;
+    if (uiCursor._on !== on) { uiCursor._on = on; uiCursor.classList.toggle("on", on); }
+    if (!on) return;
+    const v = viewNow(sim.zoomT);
+    const sx = v.r.width / 2 + v.S * (p.fx * (v.W - 1) - v.cx);
+    const sy = v.r.height / 2 + v.S * (p.fy * (v.H - 1) - v.cy);
+    const off = sx < -2 || sy < -2 || sx > v.r.width + 2 || sy > v.r.height + 2;
+    if (uiCursor._off !== off) { uiCursor._off = off; uiCursor.classList.toggle("off", off); }
+    const tf = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
+    if (uiCursor._tf !== tf) { uiCursor._tf = tf; uiCursor.style.transform = tf; }
   }
 
   let lastFrameTs = 0;
   function loop(now) {
     requestAnimationFrame(loop);
+    const targetZoom = state.screen === "live" ? state.zoom : 1;
+    // Ease toward the committed zoom, then snap (0.6% left) so a reset lands
+    // on exactly 1× — and clears the canvas transform — without a long tail.
+    // Time-based easing (~55 ms) so the zoom feels the same at 60, 90 or
+    // 120 Hz and still lands promptly when frames are slow; snaps the last 0.6%
+    // so a reset reaches exactly 1× and clears the canvas transform.
+    const dt = Math.min(120, Math.max(0, now - (loop._ts || now)));
+    loop._ts = now;
+    if (Math.abs(sim.zoomT - targetZoom) > 0.006) sim.zoomT += (targetZoom - sim.zoomT) * (1 - Math.exp(-dt / 55));
+    else sim.zoomT = targetZoom;
+    applyViewCss();
+    updateCursorOverlay();
     if (state.screen !== "live" || state.reconnect) { lastFrameTs = now; return; }
-    if (live.real) {
-      const targetZoom = state.mode === "direct" ? state.zoom : 1;
-      if (Math.abs(sim.zoomT - targetZoom) > 0.002) sim.zoomT += (targetZoom - sim.zoomT) * 0.22;
-      else sim.zoomT = targetZoom;
-      applyZoomCss();
-      return;
-    }
-    // Animate cursor easing / tap pulse / clock / zoom; in "on change" mode
-    // the feed only paints while something is actually moving.
+    if (live.real) return;
+    // Preview mode: animate cursor easing / tap pulse / clock; in "on change"
+    // mode the feed only paints while something is actually moving.
     let active = sim.dirty;
     sim.dirty = false;
     if (sim.tap > 0) { sim.tap = Math.max(0, sim.tap - 0.045); active = true; }
-    if (sim.zoomT !== (state.mode === "direct" ? state.zoom : 1)) active = true;
+    if (sim.zoomT !== targetZoom) active = true;
     const c = sim.cursor;
     if (Math.abs(c.x - sim.cx) > 0.4 || Math.abs(c.y - sim.cy) > 0.4) {
       c.x += (sim.cx - c.x) * 0.42; c.y += (sim.cy - c.y) * 0.42; active = true;
@@ -1298,23 +1477,19 @@
 
   /* ───────────────────────── pointer → desktop mapping ───────────────────────── */
   function stageRect() { return stage.getBoundingClientRect(); }
-  // Map a client point on the stage to desktop coords, accounting for
-  // letterboxing (object-fit: contain) and the current zoom.
+  // Client point → desktop coords (stream px) through the current view
+  // (letterbox or full-screen cover, zoom, pan). Raw = may be off-desktop.
+  function toDeskRaw(clientX, clientY) {
+    const v = viewNow();
+    const S = v.S || 1;
+    return {
+      x: v.cx + (clientX - v.r.left - v.r.width / 2) / S,
+      y: v.cy + (clientY - v.r.top - v.r.height / 2) / S
+    };
+  }
   function toDesk(clientX, clientY) {
-    const r = stageRect();
-    const scale = Math.min(r.width / sim.w, r.height / sim.h);
-    const dw = sim.w * scale, dh = sim.h * scale;
-    const ox = r.left + (r.width - dw) / 2, oy = r.top + (r.height - dh) / 2;
-    let x = (clientX - ox) / scale, y = (clientY - oy) / scale;
-    // undo zoom transform: screen = center + z*(p - zoomCenter)
-    x = clamp(x, 0, sim.w); y = clamp(y, 0, sim.h);
-    const z = sim.zoomT;
-    if (z > 1.001) {
-      const zx = sim.zoomCx * sim.w, zy = sim.zoomCy * sim.h;
-      x = zx + (x - zx) / z;
-      y = zy + (y - zy) / z;
-    }
-    return { x: clamp(x, 0, sim.w - 1), y: clamp(y, 0, sim.h - 1) };
+    const d = toDeskRaw(clientX, clientY);
+    return { x: clamp(d.x, 0, sim.w - 1), y: clamp(d.y, 0, sim.h - 1) };
   }
 
   function clampCursor() {
@@ -1324,6 +1499,7 @@
 
   function clickAt(button = "left") {
     sim.tap = 1;
+    pulseCursor();
     markInput();
     markDirty();
     haptic(6);
@@ -1335,24 +1511,106 @@
     }
   }
 
+  /* ───────────────────────── gestures (direct touch + trackpad) ───────────────────────── */
+  // Each binder registers a reset so "Stop piloting", a mode switch or a
+  // closed stream can drop whatever gesture was in progress.
+  const gestureResets = [];
+
+  // Drop local gestures and queued motion. Held PC buttons/keys are let go by
+  // `{a:"release"}` (sent by closeStream() and stopPiloting()).
+  function cancelLocalInput() {
+    for (const fn of gestureResets) { try { fn(); } catch (e) {} }
+    if (live.rel.raf) { cancelAnimationFrame(live.rel.raf); live.rel.raf = 0; }
+    clearTimeout(live.rel.timer); live.rel.timer = 0;
+    live.rel.dx = 0; live.rel.dy = 0;
+    clearTimeout(live.scr.timer); live.scr.timer = 0; live.scr.dx = 0; live.scr.dy = 0;
+    state.mods.clear();
+    updateMods();
+  }
+
+  // Two-finger gesture: pinch zooms around the desk point between the fingers
+  // and the same two fingers pan while zoomed — in both modes, in full screen
+  // too. Trackpad mode starts in "decide": a real spread is a pinch, a plain
+  // two-finger drag is the usual scroll.
+  const twoStart = (t1, t2, kind) => {
+    const mid = { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+    const raw = toDeskRaw(mid.x, mid.y);
+    return {
+      kind, // "pinch" | "decide" | "scroll"
+      d0: Math.max(1, Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY)),
+      mid, focal: { x: clamp(raw.x, 0, sim.w), y: clamp(raw.y, 0, sim.h) },
+      z0: state.zoom
+    };
+  };
+
+  const twoMove = (g, t1, t2) => {
+    const r = stageRect();
+    const mid = { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+    const dist = Math.max(1, Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY));
+    const scale = dist / g.d0;
+    if (g.kind === "decide") {
+      if (Math.abs(scale - 1) > 0.12) g.kind = "pinch";
+      else if (Math.hypot(mid.x - g.mid.x, mid.y - g.mid.y) < 10) return;
+      else { g.kind = "scroll"; g.mid = mid; return; } // scroll delta starts at the lock point
+    }
+    if (g.kind !== "pinch") return;
+    // The desk point that was between the fingers stays between them while
+    // they spread and slide: zoom and pan in one motion.
+    const z = clamp(g.z0 * scale, 1, 3.2);
+    const S = (viewNow().s0 || 1) * z;
+    const cx = g.focal.x - (mid.x - (r.left + r.width / 2)) / S;
+    const cy = g.focal.y - (mid.y - (r.top + r.height / 2)) / S;
+    g.mid = mid;
+    setView(z, cx, cy);
+    markInput();
+  };
+
+  // Letting go of a pinch never snaps the picture somewhere else: a zoom that
+  // ended below the threshold falls back to 1× but keeps the view where the
+  // fingers left it (in full-screen cover that is what makes the slide-pan work).
+  const twoEnd = (g) => {
+    if (g && g.kind === "pinch" && state.zoom < 1.08) {
+      const v = viewNow();
+      setView(1, v.cx, v.cy);
+    }
+  };
+
   function bindStage() {
-    let pinch = null;
+    let pinch = null; // active two-finger gesture in direct mode
+    let pan = null;   // one-finger pan while zoomed in
     let lastTapTs = 0;
+
+    const reset = () => {
+      if (sim.drag && sim.drag.held) sendInput({ a: "up", b: 1 });
+      sim.drag = null; pinch = null; pan = null;
+    };
+    gestureResets.push(reset);
+
+    const on = () => state.screen === "live" && state.mode === "direct" && !state.reconnect;
+
     stage.addEventListener("touchstart", (e) => {
-      if (state.mode !== "direct" || state.reconnect) return;
+      if (!on()) return;
+      if (e.target.closest && e.target.closest("button")) return; // zoom-reset etc.
       e.preventDefault();
-      const r = stageRect();
       if (e.touches.length === 2) {
-        const [a, b] = e.touches;
-        const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-        const midX = (a.clientX + b.clientX) / 2, midY = (a.clientY + b.clientY) / 2;
-        const d = toDesk(midX, midY);
-        pinch = { startDist: dist, startZoom: state.zoom, focalX: d.x, focalY: d.y };
-        if (sim.drag && sim.drag.held) sendInput({ a: "up", b: 1 });
-        sim.drag = null;
+        // Second finger: stop any one-finger drag, start pinch/pan.
+        pan = null;
+        if (sim.drag) {
+          if (sim.drag.held) sendInput({ a: "up", b: 1 });
+          sim.drag = null;
+        }
+        pinch = twoStart(e.touches[0], e.touches[1], "pinch");
+        markInput();
         return;
       }
+      if (pinch || e.touches.length !== 1) return; // still lifting out of a two-finger gesture
       const t = e.touches[0];
+      if (state.zoom > 1.06) {
+        // Zoomed in: one finger pans the picture; a tap still clicks.
+        pan = { sx: t.clientX, sy: t.clientY, cx: viewNow().cx, cy: viewNow().cy, moved: false, t0: performance.now() };
+        markInput();
+        return;
+      }
       const d = toDesk(t.clientX, t.clientY);
       sim.drag = { start: d, cur: d, moved: false, held: false, t0: performance.now(), pointers: 1 };
       if (live.real) sendAbs(d);
@@ -1360,19 +1618,24 @@
     }, { passive: false });
 
     stage.addEventListener("touchmove", (e) => {
-      if (state.mode !== "direct" || state.reconnect) return;
-      e.preventDefault();
-      if (pinch && e.touches.length === 2) {
-        const [a, b] = e.touches;
-        const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-        // zoom around the desktop point that was between the fingers when the pinch began
-        state.zoom = clamp(pinch.startZoom * (dist / pinch.startDist), 1, 3.2);
-        sim.zoomCx = clamp(pinch.focalX / sim.w, 0, 1);
-        sim.zoomCy = clamp(pinch.focalY / sim.h, 0, 1);
-        markInput(); markDirty();
+      if (!on()) return;
+      if (pinch) {
+        if (e.touches.length === 2) { e.preventDefault(); twoMove(pinch, e.touches[0], e.touches[1]); }
+        return;
+      }
+      if (pan) {
+        if (e.touches.length !== 1) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        if (!pan.moved && Math.hypot(t.clientX - pan.sx, t.clientY - pan.sy) > 6) pan.moved = true;
+        if (!pan.moved) return;
+        const S = viewNow().S || 1;
+        setView(state.zoom, pan.cx - (t.clientX - pan.sx) / S, pan.cy - (t.clientY - pan.sy) / S);
+        markInput();
         return;
       }
       if (!sim.drag || e.touches.length !== 1) return;
+      e.preventDefault();
       const t = e.touches[0];
       const d = toDesk(t.clientX, t.clientY);
       sim.drag.cur = d;
@@ -1389,36 +1652,58 @@
       markInput();
     }, { passive: false });
 
+    // A tap: click where the finger is. The pointer is moved there first — it
+    // may have started on the letterbox edge, or the view may be zoomed.
+    const tapAt = (clientX, clientY) => {
+      const d = toDesk(clientX, clientY);
+      const now = performance.now();
+      const isDouble = now - lastTapTs < 320;
+      lastTapTs = now;
+      sim.cx = d.x; sim.cy = d.y;
+      if (live.real) sendAbs(d);
+      clickAt(isDouble ? "double" : "left");
+    };
+
     const endTouch = (e) => {
-      if (state.mode !== "direct") return;
-      if (pinch && e.touches.length < 2) { pinch = null; state.zoom = state.zoom < 1.08 ? 1 : state.zoom; updateZoomUI(); markDirty(); return; }
+      if (state.mode !== "direct" || state.screen !== "live") return;
+      if (pinch) {
+        // A finger lifted out of a pinch: end it and ignore the leftover finger.
+        if (e.touches.length < 2) { twoEnd(pinch); pinch = null; markDirty(); }
+        return;
+      }
+      if (pan) {
+        if (e.touches.length > 0) return;
+        const p = pan; pan = null;
+        if (!p.moved && performance.now() - p.t0 < 350 && e.changedTouches && e.changedTouches[0]) {
+          tapAt(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+        }
+        return;
+      }
       if (!sim.drag) return;
       const drag = sim.drag;
       sim.drag = null;
       if (drag.held && live.real) { sendInput({ a: "up", b: 1 }); return; }
-      if (!drag.moved && performance.now() - drag.t0 < 350) {
-        const d = toDesk(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
-        const now = performance.now();
-        const isDouble = now - lastTapTs < 320;
-        lastTapTs = now;
-        sim.cx = d.x; sim.cy = d.y;
-        clickAt(isDouble ? "double" : "left");
+      if (!drag.moved && performance.now() - drag.t0 < 350 && e.changedTouches && e.changedTouches[0]) {
+        tapAt(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
       }
     };
     stage.addEventListener("touchend", endTouch, { passive: false });
     stage.addEventListener("touchcancel", () => {
+      if (state.mode !== "direct") return;
       if (sim.drag && sim.drag.held && live.real) sendInput({ a: "up", b: 1 });
-      sim.drag = null; pinch = null; markDirty();
+      if (pinch) twoEnd(pinch);
+      sim.drag = null; pinch = null; pan = null; markDirty();
     });
     // Desktop mouse (for previewing direct mode on the PC)
     stage.addEventListener("mousedown", (e) => {
-      if (state.mode !== "direct" || e.button !== 0) return;
+      if (state.screen !== "live" || state.mode !== "direct" || e.button !== 0) return;
+      if (e.target.closest && e.target.closest("button")) return;
       const d = toDesk(e.clientX, e.clientY);
       sim.cx = d.x; sim.cy = d.y;
       if (live.real) sendAbs(d);
       clickAt("left");
     });
-    $("#zoom-reset").addEventListener("click", () => { state.zoom = 1; state.zoomed = false; markDirty(); echoApp(); });
+    $("#zoom-reset").addEventListener("click", () => { resetView(); haptic(6); });
   }
 
   /* ───────────────────────── trackpad ───────────────────────── */
@@ -1432,8 +1717,13 @@
 
   function bindTouchpad() {
     let mode = null, lastX = 0, lastY = 0, startX = 0, startY = 0, t0 = 0, moved = false, longTimer = 0, lastScroll = 0;
+    let two = null; // active two-finger gesture: pinch / decide / scroll
+    let pan = null; // one-finger pan while zoomed in
     const pad = padLayer || liveLayout;
     const root = liveLayout;
+
+    gestureResets.push(() => { clearTimeout(longTimer); padActive(false); mode = null; two = null; pan = null; });
+    const on = () => state.screen === "live" && state.mode === "trackpad" && !state.reconnect;
 
     const down = (x, y) => {
       padActive(true);
@@ -1493,42 +1783,101 @@
       mode = null;
     };
 
+    // A tap while zoomed: like direct touch, click where the finger landed
+    // (move the PC pointer there first; at 1× the tap is at the pointer, as usual).
+    const tapZoomed = (x, y) => {
+      const d = toDesk(x, y);
+      const now = performance.now();
+      const isDouble = now - lastScroll < 320;
+      lastScroll = now;
+      sim.cx = d.x; sim.cy = d.y;
+      if (live.real) sendAbs(d);
+      clickAt(isDouble ? "double" : "left");
+    };
+
     root.addEventListener("touchstart", (e) => {
-      if (state.mode !== "trackpad" || state.reconnect || padBlocked(e.target)) return;
+      if (!on() || padBlocked(e.target)) return;
       e.preventDefault();
       if (e.touches.length === 2) {
-        // second finger arrives → scroll mode
-        mode = "scroll";
-        const [a, b] = e.touches;
-        lastX = (a.clientX + b.clientX) / 2; lastY = (a.clientY + b.clientY) / 2;
-        moved = true; clearTimeout(longTimer);
+        // Second finger: pinch (zoom + pan, in both modes) or two-finger scroll.
+        pan = null;
+        clearTimeout(longTimer);
+        if (mode === "move") padActive(false);
+        mode = null; moved = true;
+        two = twoStart(e.touches[0], e.touches[1], "decide");
         return;
       }
+      if (two || e.touches.length !== 1) return;
       const t = e.touches[0];
+      if (state.zoom > 1.06) {
+        // Zoomed in: one finger pans the picture; a tap clicks where it lands.
+        pan = { sx: t.clientX, sy: t.clientY, cx: viewNow().cx, cy: viewNow().cy, moved: false, t0: performance.now() };
+        markInput();
+        return;
+      }
       down(t.clientX, t.clientY);
     }, { passive: false });
 
     root.addEventListener("touchmove", (e) => {
-      if (state.mode !== "trackpad" || state.reconnect || !mode) return;
-      e.preventDefault();
-      const touches = Math.min(2, e.touches.length);
-      const t1 = e.touches[0], t2 = e.touches[1];
-      const x = touches === 2 ? (t1.clientX + t2.clientX) / 2 : t1.clientX;
-      const y = touches === 2 ? (t1.clientY + t2.clientY) / 2 : t1.clientY;
-      if (touches === 2 && mode !== "scroll") {
-        mode = "scroll"; lastX = x; lastY = y; moved = true; clearTimeout(longTimer);
+      if (!on()) return;
+      if (two) {
+        if (e.touches.length !== 2) return;
+        e.preventDefault();
+        if (two.kind === "scroll") {
+          const [a, b] = e.touches;
+          const x = (a.clientX + b.clientX) / 2, y = (a.clientY + b.clientY) / 2;
+          const fx = x - two.mid.x, fy = y - two.mid.y;
+          two.mid = { x, y };
+          sim.scroll = clamp(sim.scroll - fy * 4.2 * 0.5, -150, 0);
+          if (live.real) sendScroll(-fx * 0.022, -fy * 0.022); // natural: fingers up → wheel down
+          markInput(); markDirty();
+          return;
+        }
+        twoMove(two, e.touches[0], e.touches[1]);
         return;
       }
-      move(x, y, touches);
+      if (pan) {
+        if (e.touches.length !== 1) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        if (!pan.moved && Math.hypot(t.clientX - pan.sx, t.clientY - pan.sy) > 6) pan.moved = true;
+        if (!pan.moved) return;
+        const S = viewNow().S || 1;
+        setView(state.zoom, pan.cx - (t.clientX - pan.sx) / S, pan.cy - (t.clientY - pan.sy) / S);
+        markInput();
+        return;
+      }
+      if (!mode) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      move(t.clientX, t.clientY, 1);
     }, { passive: false });
 
     root.addEventListener("touchend", (e) => {
-      if (state.mode !== "trackpad" || !mode) return;
+      if (!on()) return;
+      if (two) {
+        e.preventDefault();
+        if (e.touches.length < 2) { twoEnd(two); two = null; markDirty(); }
+        return;
+      }
+      if (pan) {
+        if (e.touches.length > 0) return;
+        e.preventDefault();
+        const p = pan; pan = null;
+        if (!p.moved && performance.now() - p.t0 < 350 && e.changedTouches && e.changedTouches[0]) {
+          tapZoomed(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+        }
+        return;
+      }
+      if (!mode) return;
       e.preventDefault();
       const t = e.changedTouches[0];
       up(t.clientX, t.clientY);
     }, { passive: false });
-    root.addEventListener("touchcancel", () => { clearTimeout(longTimer); padActive(false); mode = null; });
+    root.addEventListener("touchcancel", () => {
+      if (two) twoEnd(two);
+      clearTimeout(longTimer); padActive(false); mode = null; two = null; pan = null;
+    });
 
     // Mouse fallback for previewing on a desktop browser
     let mDown = false;
@@ -1595,17 +1944,57 @@
     wsSend({ type: "config", capture: st.capture, encoder: st.encoder, quality: st.quality, fps: st.fps, latency: st.latency, transport: st.transport });
   }
 
+  /* ── the phone's own cursor: where is the PC pointer? ──────────────────────
+     The daemon answers `{type:"pointer", x, y, w, h}` (desktop pixels) ~10×/s
+     while the live view is up — including moves made with the PC's own mouse.
+     Stored as fractions of the desktop so it maps onto any stream size.
+     Input we send updates it immediately (optimistic) so the cursor never
+     lags behind a drag or tap; the next reply corrects any drift. */
+  function pointerSetPx(x, y, w, h) {
+    if (!(w > 0) || !(h > 0)) return;
+    live.pointer = { fx: clamp(x / w, 0, 1), fy: clamp(y / h, 0, 1) };
+  }
+  function pointerNudgeRel(dx, dy) {
+    const p = live.pointer;
+    if (!p) return;
+    p.fx = clamp(p.fx + dx / Math.max(1, sim.w - 1), 0, 1);
+    p.fy = clamp(p.fy + dy / Math.max(1, sim.h - 1), 0, 1);
+  }
+  function pointerNudgeAbs(d) {
+    const p = live.pointer;
+    if (!p) return;
+    p.fx = clamp(d.x / Math.max(1, sim.w - 1), 0, 1);
+    p.fy = clamp(d.y / Math.max(1, sim.h - 1), 0, 1);
+  }
+  function startPointerPoll() {
+    stopPointerPoll();
+    const ask = () => {
+      if (live.open && live.want && state.screen === "live" && document.visibilityState !== "hidden") wsSend({ type: "pointer" });
+    };
+    ask();
+    live.pointerTimer = setInterval(ask, 100);
+  }
+  function stopPointerPoll() {
+    clearInterval(live.pointerTimer); live.pointerTimer = 0;
+    live.pointer = null;
+  }
+
   // Relative motion is coalesced to one message per animation frame.
   function sendRel(dx, dy) {
     if (!live.real) return;
     live.rel.dx += dx; live.rel.dy += dy;
     if (live.rel.raf) return;
-    live.rel.raf = requestAnimationFrame(() => {
-      live.rel.raf = 0;
+    const flush = () => {
+      clearTimeout(live.rel.timer); live.rel.timer = 0;
+      if (live.rel.raf) { cancelAnimationFrame(live.rel.raf); live.rel.raf = 0; }
       const x = Math.round(live.rel.dx), y = Math.round(live.rel.dy);
       live.rel.dx = 0; live.rel.dy = 0;
-      if (x || y) sendInput({ a: "rel", dx: x, dy: y });
-    });
+      if (x || y) { sendInput({ a: "rel", dx: x, dy: y }); pointerNudgeRel(x, y); }
+    };
+    // One message per frame, with a timer fallback so a starved frame loop
+    // (busy PC, low-power mode) never holds a drag's motion back.
+    live.rel.raf = requestAnimationFrame(flush);
+    live.rel.timer = setTimeout(flush, 24);
   }
 
   // Two-finger scroll: fractional wheel steps, flushed every ~45 ms so a slow
@@ -1623,6 +2012,7 @@
   }
 
   function sendAbs(d) {
+    pointerNudgeAbs(d);
     return sendInput({ a: "abs", x: clamp(d.x / sim.w, 0, 1), y: clamp(d.y / sim.h, 0, 1) });
   }
 
@@ -1735,10 +2125,14 @@
       if (live.dec) { try { live.dec.close(); } catch (e) {} live.dec = null; live.decCodec = ""; }
       live.awaitKey = true;
       if (live.shown) updateLiveChrome();
+    } else if (msg.type === "pointer") {
+      pointerSetPx(+msg.x, +msg.y, +msg.w, +msg.h);
     } else if (msg.type === "error") {
       const message = String(msg.message || "");
       if (msg.scope === "config") toastOnce(message || "That setting isn’t available", 2800);
       else if (msg.scope === "pipeline") onPipelineError(message);
+      // An input the PC rejected (e.g. an unknown key) is never swallowed silently.
+      else if (msg.scope === "input") toastOnce(message || "The PC didn’t accept that input", 2400);
     } else if (msg.type === "pong") {
       if (typeof msg.t === "number") live.rtt = Math.max(0, performance.now() - msg.t);
     }
@@ -1777,17 +2171,23 @@
     echoApp();
     keepAwake(true);
     pollStat();
+    startPointerPoll();
   }
 
   function closeStream() {
+    // Let go of anything still held on the PC before the socket goes away.
+    // The daemon also releases held input when a socket drops or goes silent
+    // (15 s); this makes Stop / Disconnect immediate and explicit.
+    sendInput({ a: "release" });
+    cancelLocalInput();
     live.want = false;
     clearTimeout(live.retryTimer);
     clearInterval(live.pingTimer);
+    stopPointerPoll();
     const ws = live.ws; live.ws = null; live.open = false;
     if (ws) { try { ws.close(); } catch (e) {} }
     if (live.dec) { try { live.dec.close(); } catch (e) {} live.dec = null; live.decCodec = ""; }
     live.awaitKey = true;
-    live.rel.dx = live.rel.dy = 0; live.scr.dx = live.scr.dy = 0;
     keepAwake(false);
   }
 
@@ -1829,6 +2229,7 @@
       if (live.ws !== ws) return;
       clearTimeout(guard);
       clearInterval(live.pingTimer);
+      stopPointerPoll();
       live.ws = null; live.open = false;
       if (live.dec) { try { live.dec.close(); } catch (e) {} live.dec = null; live.decCodec = ""; }
       live.awaitKey = true;
@@ -2016,6 +2417,8 @@
     closeStream();
     live.shown = false; live.me = null; live.retries = 0; live.reconnecting = false; live.errMsg = "";
     state.reconnect = false; state.kbd = false; state.sheet = null; state.mods.clear();
+    state.paused = false; state.immersive = false;
+    state.zoom = 1; state.vcx = null; state.vcy = null; sim.zoomT = 1;
     try { await fetch("/api/remote/forget", { method: "POST", credentials: "same-origin" }); } catch (e) {}
     showScreen("pair");
     echoApp();
@@ -2062,6 +2465,10 @@
   }
 
   function bindKeys() {
+    // Tapping a keybar key must not pull focus out of the composer: while the
+    // keyboard is open the text field keeps its caret (and Gboard stays up).
+    const bar = $("#keybar");
+    if (bar) bar.addEventListener("mousedown", (e) => e.preventDefault());
     for (const b of $$("#keybar .key")) {
       b.addEventListener("click", () => {
         if (b.dataset.mod) {
@@ -2077,20 +2484,34 @@
           setKbd(!state.kbd);
           return;
         }
-        // Tab / Esc / Backspace / Enter: consume latched modifiers, then release
+        // Tab / Esc / Enter / Backspace always reach the PC as real key presses
+        // (with any latched modifiers, e.g. ctrl+alt+t). The only local cases
+        // edit the pending text in the composer: Backspace deletes its last
+        // character, Enter sends it (the text and Return in one event).
         pulse(b);
         const key = b.dataset.key;
+        const pending = state.kbd && composerInput ? composerInput.value : "";
         let local = false;
-        if (key === "Backspace" && sim.typed.length) {
-          sim.typed = sim.typed.slice(0, -1);
-          if (composerInput) composerInput.value = sim.typed;
+        if (key === "Backspace" && pending.length) {
+          composerInput.value = pending.slice(0, -1);
+          sim.typed = composerInput.value;
+          try {
+            composerInput.focus({ preventScroll: true });
+            composerInput.setSelectionRange(sim.typed.length, sim.typed.length);
+          } catch (e) {}
+          local = true;
+        } else if (key === "Enter" && pending.length) {
+          commitTyped();
           local = true;
         }
-        if (key === "Tab" && state.kbd) { typeChar("  "); local = true; }
-        if (key === "Enter") { commitTyped(); local = true; }
-        if (live.real && !local) {
-          // real key press with any latched modifiers, e.g. ctrl+alt+t
-          sendInput({ a: "key", k: [...modsFor(state.mods), key].join("+") });
+        if (!local) {
+          const combo = [...modsFor(state.mods), key].join("+");
+          if (live.real) sendInput({ a: "key", k: combo });
+          else {
+            // preview mode: mirror Backspace / Enter on the demo desktop's text
+            if (key === "Backspace" && sim.typed.length) sim.typed = sim.typed.slice(0, -1);
+            if (key === "Enter") commitTyped();
+          }
         }
         state.mods.clear(); updateMods();
         markInput();
@@ -2131,6 +2552,7 @@
     if (e.key === "Escape") {
       if (state.sheet) { e.preventDefault(); closeSheet(); }
       else if (state.screen === "live" && state.kbd) { e.preventDefault(); setKbd(false); }
+      else if (state.screen === "live" && state.immersive) { e.preventDefault(); setImmersive(false); }
     }
   }
 
