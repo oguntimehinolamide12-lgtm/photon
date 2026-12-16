@@ -283,6 +283,7 @@ def on_script_message(_manager, message):
         # present; DOM rect polls are only a fallback before the
         # first signal arrives.
         browser_state["bridge_visible"] = bool(data.get("visible"))
+        print(f"[photon-shell] bridge visible={data.get('visible')} bounds={data.get('bounds')}", flush=True)
         if browser_state["bridge_visible"]:
             b = data.get("bounds")
             rect = None
@@ -346,6 +347,18 @@ if registered:
             ucm.connect("script-message-received", on_script_message, "photonShell")
         except Exception as e:
             print(f"[photon-shell] connect failed: {e}", flush=True)
+
+    # Console forwarding: WebKit2 4.1 has no console-message signal on
+    # UserContentManager; instead route renderer console output to our
+    # stdout (captured by the launcher/journal) so silent no-ops and
+    # failed channels are visible. Errors surface via stderr too.
+    for _v in (main_view, browser_view):
+        try:
+            _s = _v.get_settings()
+            if _s is not None:
+                _s.set_enable_write_console_messages_to_stdout(True)
+        except Exception as e:
+            print(f"[photon-shell] console routing unavailable: {e}", flush=True)
 else:
     print("[photon-shell] script handler unavailable (no registration method)", flush=True)
 
@@ -606,8 +619,7 @@ main_view.connect("load-failed", _on_main_load_failed)
 _crash_gen = {"main": 0, "browser": 0}
 
 
-def _on_web_process_crash(_context, view):
-    which = "browser" if view is browser_view else "main"
+def _on_web_process_crash(which):
     _crash_gen[which] += 1
     gen = _crash_gen[which]
     print(f"[photon-shell] {which} web process crashed; scheduling reload (gen {gen})", flush=True)
@@ -631,9 +643,10 @@ def _on_web_process_crash(_context, view):
 
 for _view, _which in ((main_view, "main"), (browser_view, "browser")):
     try:
-        _ctx = _view.get_context()
-        if _ctx is not None:
-            _ctx.connect("web-process-crash", _on_web_process_crash)
+        # WebKit2 4.1 exposes web-process-crashed / web-process-terminated
+        # on the WebView itself (not on WebContext, and not as
+        # "web-process-crash").
+        _view.connect("web-process-crashed", lambda _v, w=_which: _on_web_process_crash(w))
     except Exception as e:
         print(f"[photon-shell] {_which} crash hook unavailable: {e}", flush=True)
 
