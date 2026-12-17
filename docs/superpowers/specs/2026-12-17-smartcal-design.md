@@ -217,7 +217,7 @@ marked in the inks they arrived in.
   poll cap tuning under the 30 s eval deadline; dialog field order.
 - App display name is "SmartCal" unless the owner renames it.
 
-## Later phases (documented, not built)
+## Later phases (implemented 2026-12-17 as phase 2 — see `docs/superpowers/plans/2026-12-17-smartcal-phase2.md`; Google sync relays via trusted-app curl because the app CSP forbids browser-direct external fetch)
 
 1. **AI sync:** assistant workflows (Photon sessions + browser fetch)
    create events with `source:"ai-…"`; storage likely migrates to a

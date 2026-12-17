@@ -480,6 +480,16 @@ dialog::backdrop { background: rgba(29, 27, 22, .38); }
   .rail::-webkit-scrollbar-track { background: transparent; }
 }
 
+/* ---------- rail side blocks (reminders / smart add / google) ---------- */
+
+.side-status { color: var(--ink-soft); font-size: 13px; margin: 0 0 10px; }
+.side-status.is-error { color: var(--red-deep); font-weight: 600; }
+.side-hint { color: var(--ink-soft); font-size: 13px; margin: 10px 0 0; }
+
+.side-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-top: 10px; }
+.side-field { margin-bottom: 0; flex: 1 1 150px; }
+.rail .field { margin-bottom: 10px; }
+
 /* ---------- reduced motion ---------- */
 
 @media (prefers-reduced-motion: reduce) {

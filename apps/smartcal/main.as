@@ -10,6 +10,9 @@
 //                                              -> {ok, source, provider, briefing}
 //   {"action":"briefing_start",…}              -> {ok, source:"pending", sessionId, fallback}
 //   {"action":"briefing_poll","sessionId":…,…}   -> {ok, source:"pending"|"ai"|"fallback", …}
+//   {"action":"intake_start","today":…,"text":…}  (or "url":…)
+//                                              -> {ok, source:"pending", sessionId}
+//   {"action":"ai_poll","sessionId":…}         -> {ok, source:"pending"|"ai"|"error", text}
 //   {"action":"export_ics","stamp":"…Z","events":[…]}
 //                                              -> {ok, ics}
 //
@@ -162,6 +165,31 @@ let extract_assistant = fn(id) {
     parts;
 };
 
+// POSIX single-quoting so values can be embedded in a shell command.
+let shell_quote = fn(s) {
+    "'" + replace(s ?? "", "'", "'" + char(92) + "''") + "'";
+};
+
+// Run curl and split its trailing "HTTP:<code>" marker (-w) from the
+// body. Returns {status, body}; status 0 when curl produced no marker
+// (e.g. network failure text from -sS lands in body instead).
+let curl_run = fn(cmd) {
+    let out = photon.sys.exec(cmd + " -w '\\nHTTP:%{http_code}'");
+    let status = 0;
+    let body = "";
+    let found = false;
+    for (line in split(out, "\n")) {
+        if (starts_with(line, "HTTP:")) {
+            status = parse_int(slice(line, 5, len(line) - 5));
+            found = true;
+        } else if (!found) {
+            if (body != "") { body = body + "\n"; }
+            body = body + line;
+        }
+    }
+    {status: status, body: body}
+};
+
 let payload_text = photon.neon.payload() ?? "";
 let req = if (payload_text == "") { {} } else { json_parse(payload_text) };
 let action = get(req, "action") ?? "ping";
@@ -248,6 +276,117 @@ if (action == "ping" || action == "health") {
         }
     } catch (e) {
         out = {ok: true, source: "fallback", briefing: fallback};
+    }
+} else if (action == "ai_poll") {
+    // Generic start/poll extraction for Smart Add: the UI polls until
+    // the assistant's text (or an error) is ready.
+    let sid = get(req, "sessionId") ?? "";
+    try {
+        let state = photon.sessions.state(sid);
+        if (state == "done") {
+            let text = extract_assistant(sid);
+            if (text == "") { throw("empty reply"); }
+            out = {ok: true, source: "ai", text: text};
+        } else if (state == "error") {
+            throw("session error");
+        } else {
+            out = {ok: true, source: "pending", state: state};
+        }
+    } catch (e) {
+        out = {ok: false, source: "error", error: "assistant reply unavailable"};
+    }
+} else if (action == "intake_start") {
+    // Smart Add: fetch a URL (SSRF-guarded host API) or take pasted
+    // text, then start an assistant session that replies with one
+    // JSON event object. The UI polls ai_poll and always shows the
+    // extracted event in the normal dialog for human confirmation.
+    let source_url = get(req, "url") ?? "";
+    let source_text = get(req, "text") ?? "";
+    try {
+        if (source_url != "") { source_text = photon.browser.fetch(source_url); }
+        if (trim(source_text) == "") { throw("no source text to extract from"); }
+        if (len(source_text) > 6000) { source_text = slice(source_text, 0, 6000); }
+        let provider_used = choose_provider();
+        if (provider_used == "") { throw("no AI providers configured"); }
+        let src_label = if (source_url == "") { "(pasted text)" } else { source_url };
+        let prompt = "You extract one calendar event from source material.\n"
+            + "Today is " + today + " (" + fmt_date(today) + ").\n"
+            + "Source: " + src_label + "\n"
+            + "Return ONLY one JSON object and no other text, in exactly this shape:\n"
+            + "{\"title\":\"...\",\"date\":\"YYYY-MM-DD\",\"time\":\"HH:MM or null\","
+            + "\"category\":\"anime|email|hackathon|personal\",\"notes\":\"...\"}\n"
+            + "Interpret relative dates (tomorrow, next Friday) from today. "
+            + "Category means: anime release, a deadline received by email, "
+            + "a hackathon deadline, or personal for anything else.\n"
+            + "Source material:\n" + source_text;
+        let id = photon.sessions.create(provider_used, "/tmp");
+        photon.sessions.prompt(id, prompt);
+        out = {ok: true, source: "pending", sessionId: id, provider: provider_used};
+    } catch (e) {
+        out = {ok: false, source: "error", error: "intake failed: " + e};
+    }
+} else if (action == "google_token") {
+    // OAuth token exchange/refresh relayed server-side: the app CSP
+    // (connect-src 'self') forbids the browser calling Google directly,
+    // so the trusted app kinds curl. Values are form-urlencoded and
+    // shell-quoted; no client secret exists in this public-client flow.
+    try {
+        let client_id = get(req, "clientId") ?? "";
+        let form = "";
+        if ((get(req, "refreshToken") ?? "") != "") {
+            form = "grant_type=refresh_token"
+                + "&client_id=" + url_encode(client_id)
+                + "&refresh_token=" + url_encode(get(req, "refreshToken") ?? "");
+        } else {
+            form = "grant_type=authorization_code"
+                + "&client_id=" + url_encode(client_id)
+                + "&code=" + url_encode(get(req, "code") ?? "")
+                + "&code_verifier=" + url_encode(get(req, "verifier") ?? "")
+                + "&redirect_uri=" + url_encode(get(req, "redirectUri") ?? "");
+        }
+        let cmd = "curl -sS -X POST 'https://oauth2.googleapis.com/token'"
+            + " -H 'Content-Type: application/x-www-form-urlencoded'"
+            + " --data " + shell_quote(form);
+        let r = curl_run(cmd);
+        if (r.status == 200) {
+            out = {ok: true, token: json_parse(r.body)};
+        } else {
+            out = {ok: false, status: r.status,
+                   error: "token endpoint HTTP ${r.status}"};
+        }
+    } catch (e) {
+        out = {ok: false, status: 0, error: "token exchange failed"};
+    }
+} else if (action == "google_api") {
+    // Calendar API relay: only /calendars/* paths, fixed Google host,
+    // method allow-list. The bearer token arrives in the payload from
+    // the app's own settings and is shell-quoted into the curl call.
+    try {
+        let method = upper(get(req, "method") ?? "GET");
+        let path = get(req, "path") ?? "";
+        let token = get(req, "accessToken") ?? "";
+        if (!starts_with(path, "/calendars/")) { throw("path must start with /calendars/"); }
+        if (!(method == "GET" || method == "POST" || method == "PATCH"
+              || method == "PUT" || method == "DELETE")) {
+            throw("method not allowed");
+        }
+        let url = "https://www.googleapis.com/calendar/v3" + path;
+        let cmd = "curl -sS -X " + method + " " + shell_quote(url)
+            + " -H " + shell_quote("Authorization: Bearer " + token)
+            + " -H 'Content-Type: application/json'";
+        let req_body = get(req, "body") ?? null;
+        if (req_body != null) {
+            cmd = cmd + " --data " + shell_quote(json_stringify(req_body));
+        }
+        let r = curl_run(cmd);
+        let parsed = null;
+        if (r.body != "") {
+            try { parsed = json_parse(r.body); } catch (e2) { parsed = null; }
+        }
+        out = {ok: r.status >= 200 && r.status < 300, status: r.status,
+               json: parsed, raw: slice(r.body, 0, 500)};
+    } catch (e) {
+        out = {ok: false, status: 0, error: "google proxy failed: " + e};
     }
 }
 

@@ -59,6 +59,52 @@
       <h2 id="agenda-title">Coming up</h2>
       <div id="agenda"></div>
     </section>
+
+    <section class="reminders" aria-labelledby="reminders-heading">
+      <h2 id="reminders-heading">Reminders</h2>
+      <p id="reminders-status" class="side-status" role="status"></p>
+      <div class="side-row">
+        <div class="field side-field">
+          <label for="reminder-lead">Remind me</label>
+          <select id="reminder-lead">
+            <option value="0">At the time</option>
+            <option value="15" selected>15 min before</option>
+            <option value="60">1 hour before</option>
+          </select>
+        </div>
+        <button type="button" id="notif-btn" class="btn btn-small">Enable notifications</button>
+      </div>
+    </section>
+
+    <section class="smart-add" aria-labelledby="smart-add-heading">
+      <h2 id="smart-add-heading">Smart add</h2>
+      <p class="side-hint">Paste an email or a link to a hackathon or anime page — the assistant extracts the deadline and opens it for you to check.</p>
+      <div class="field">
+        <label for="intake-input">Email text or link</label>
+        <textarea id="intake-input" rows="4" placeholder="Paste an email… or https://example.com/hackathon"></textarea>
+      </div>
+      <button type="button" id="intake-btn" class="btn btn-small">Extract with assistant</button>
+      <p id="intake-status" class="side-status" role="status"></p>
+    </section>
+
+    <section class="google-sync" aria-labelledby="google-heading">
+      <h2 id="google-heading">Google Calendar</h2>
+      <p id="google-status" class="side-status" role="status"></p>
+      <div class="field">
+        <label for="google-client-id">Google client ID</label>
+        <input id="google-client-id" type="text" placeholder="…apps.googleusercontent.com" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="google-calendar-id">Calendar ID</label>
+        <input id="google-calendar-id" type="text" placeholder="primary" autocomplete="off">
+      </div>
+      <div class="side-row">
+        <button type="button" id="google-connect-btn" class="btn btn-small">Connect Google</button>
+        <button type="button" id="google-disconnect-btn" class="btn btn-small" hidden>Disconnect</button>
+        <button type="button" id="google-sync-btn" class="btn btn-small btn-primary" disabled>Sync now</button>
+      </div>
+      <p class="side-hint">One-time setup in Google Cloud Console (exact steps in the app README): create a Web OAuth client and register this app’s address as a redirect URI, then paste the client ID here.</p>
+    </section>
   </aside>
 </main>
 
