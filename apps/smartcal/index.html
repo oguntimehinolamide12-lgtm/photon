@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SmartCal — everything, in one month</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">S</span>
+    <span class="brand-word">SmartCal</span>
+    <span class="brand-sub">Everything, in one month.</span>
+  </div>
+  <nav class="month-nav" aria-label="Month navigation">
+    <button type="button" id="prev-month" class="icon-btn" aria-label="Previous month">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M10.5 2.5 5 8l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <h1 id="month-title">—</h1>
+    <button type="button" id="next-month" class="icon-btn" aria-label="Next month">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M5.5 2.5 11 8l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button type="button" id="today-btn" class="btn">Today</button>
+  </nav>
+  <div class="top-actions">
+    <button type="button" id="export-btn" class="btn">Export .ics</button>
+    <button type="button" id="new-event-btn" class="btn btn-primary">New event</button>
+  </div>
+</header>
+
+<p id="status-line" class="status-line" role="status" hidden></p>
+
+<main class="layout">
+  <section class="month-pane" aria-label="Month view">
+    <div class="weekday-row" aria-hidden="true">
+      <span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span>
+    </div>
+    <div id="month-grid" class="month-grid"></div>
+    <p class="month-hint">Select a day to see it in the agenda. Double-click a day, or press <kbd>N</kbd>, to add an event there.</p>
+  </section>
+
+  <aside class="rail">
+    <section class="briefing" aria-labelledby="briefing-heading">
+      <div class="section-head">
+        <h2 id="briefing-heading">Morning brief</h2>
+        <button type="button" id="briefing-btn" class="btn btn-small">Brief me again</button>
+      </div>
+      <div id="briefing-text" class="briefing-note" aria-live="polite">Asking the assistant…</div>
+      <p id="briefing-status" class="briefing-status" role="status"></p>
+    </section>
+
+    <section class="filters" aria-labelledby="filters-heading">
+      <h2 id="filters-heading">Streams</h2>
+      <div id="category-filters" class="chips" role="group" aria-label="Filter by stream"></div>
+    </section>
+
+    <section class="agenda" aria-labelledby="agenda-title">
+      <h2 id="agenda-title">Coming up</h2>
+      <div id="agenda"></div>
+    </section>
+  </aside>
+</main>
+
+<dialog id="event-dialog" aria-labelledby="dialog-title">
+  <form id="event-form" method="dialog" novalidate>
+    <h2 id="dialog-title">New event</h2>
+    <div class="field">
+      <label for="f-title">Title</label>
+      <input id="f-title" name="title" type="text" placeholder="Hackathon X — submission deadline" autocomplete="off">
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="f-date">Date</label>
+        <input id="f-date" name="date" type="date">
+      </div>
+      <div class="field">
+        <label for="f-time">Time <span class="optional">(optional)</span></label>
+        <input id="f-time" name="time" type="time">
+      </div>
+    </div>
+    <div class="field">
+      <label for="f-category">Stream</label>
+      <select id="f-category" name="category">
+        <option value="anime">Anime release</option>
+        <option value="email">Email deadline</option>
+        <option value="hackathon">Hackathon deadline</option>
+        <option value="personal" selected>Personal</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-url">Link <span class="optional">(optional)</span></label>
+      <input id="f-url" name="url" type="url" placeholder="https://…" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="f-notes">Notes <span class="optional">(optional)</span></label>
+      <textarea id="f-notes" name="notes" rows="3" placeholder="Anything you need to remember about this one."></textarea>
+    </div>
+    <p id="f-error" class="form-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="delete-btn" class="btn btn-danger" hidden>Delete</button>
+      <span class="dialog-spacer"></span>
+      <button type="button" id="cancel-btn" class="btn">Cancel</button>
+      <button type="submit" id="save-btn" class="btn btn-primary">Save event</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="./app.js"></script>
+<noscript><p style="padding:24px">SmartCal needs JavaScript to run.</p></noscript>
+</body>
+</html>
