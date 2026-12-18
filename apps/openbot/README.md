@@ -65,7 +65,7 @@ Browser ──GET /apps/openbot/──► Photon daemon (static bundle, byte-saf
 ## Regenerate the bundle
 
 The 54 MB renderer bundle is gitignored (upstream PolyForm-Noncommercial
-assets; local rehost only). Regenerate from your installed AppImage:
+assets; local rehost only). See `UPSTREAM_NOTICE.txt` for attribution; upstream assets are not redistributed in this repository. Regenerate from your installed AppImage:
 
 ```
 python3 scripts/extract-openbot-bundle.py

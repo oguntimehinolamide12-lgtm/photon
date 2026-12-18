@@ -75,7 +75,7 @@
         <div class="card pair-card">
           <label class="field-label" for="pc-address">PC address</label>
           <div class="address-row">
-            <code id="pc-address">kyouka-v2.tail3f0e29.ts.net</code>
+            <code id="pc-address">your-pc.your-tailnet.ts.net</code>
             <button class="icon-btn icon-btn-quiet" id="copy-address" type="button" aria-label="Copy PC address"><svg class="i"><use href="#i-copy"/></svg></button>
           </div>
           <label class="field-label" for="pair-code">Pairing code</label>
@@ -117,7 +117,7 @@
             <span class="radar-ring"></span><span class="radar-ring"></span>
             <img src="icon-192.png" alt="" class="radar-core">
           </div>
-          <h1 id="connect-title">Connecting to <span class="mono">kyouka-v2</span></h1>
+          <h1 id="connect-title">Connecting to <span class="mono">your-pc</span></h1>
           <p class="lede center">Waking the live stream on your PC.</p>
           <ul class="conn-steps" aria-label="Connection progress">
             <li class="done"><span class="cs-ico"><svg class="i"><use href="#i-check"/></svg></span><span>Tailnet route</span><em class="mono">100.113.170.57</em></li>
@@ -170,7 +170,7 @@
               <div class="reconnect-card">
                 <span class="spinner" aria-hidden="true"></span>
                 <b>Stream dropped</b>
-                <span>Trying to reach kyouka-v2 again. Your desktop hasn't changed.</span>
+                <span>Trying to reach your PC again. Your desktop hasn't changed.</span>
                 <div class="row">
                   <button class="btn btn-primary btn-sm" id="retry-btn" type="button">Retry now</button>
                   <button class="btn btn-ghost btn-sm" id="disconnect-btn" type="button">Disconnect</button>
@@ -215,7 +215,7 @@
             <button class="btn btn-primary btn-block" id="paused-resume" type="button"><svg class="i"><use href="#i-play"/></svg>Resume piloting</button>
             <button class="btn btn-ghost btn-block" id="paused-pair" type="button">Pair a different PC</button>
           </div>
-          <p class="footnote" id="paused-foot">kyouka-v2 · nothing held · stream off</p>
+          <p class="footnote" id="paused-foot">your-pc · nothing held · stream off</p>
         </div>
       </section>
 
@@ -224,12 +224,12 @@
         <div class="center-col offline-col">
           <div class="state-icon"><svg class="i"><use id="offline-icon" href="#i-monitor-off"/></svg></div>
           <h1 id="offline-title">PC is offline</h1>
-          <p class="lede center" id="offline-body">kyouka-v2 isn't reachable on your tailnet right now. Check that the PC is awake and Tailscale is connected.</p>
+          <p class="lede center" id="offline-body">Your PC isn't reachable on your tailnet right now. Check that the PC is awake and Tailscale is connected.</p>
           <div class="actions-col">
             <button class="btn btn-primary btn-block" id="offline-retry" type="button"><svg class="i"><use href="#i-refresh"/></svg>Try again</button>
             <button class="btn btn-ghost btn-block" id="offline-pair" type="button">Pair a different PC</button>
           </div>
-          <p class="footnote" id="offline-foot">kyouka-v2 · last seen 2 min ago</p>
+          <p class="footnote" id="offline-foot">your-pc · last seen 2 min ago</p>
         </div>
       </section>
 
@@ -252,7 +252,7 @@
       <section class="sheet sheet-monitor" id="sheet-monitor" role="dialog" aria-modal="true" aria-labelledby="mon-title" aria-hidden="true">
         <div class="sheet-grab" aria-hidden="true"></div>
         <header class="sheet-head">
-          <div><h2 id="mon-title">This PC</h2><p id="mon-sub">kyouka-v2 · live host readings</p></div>
+          <div><h2 id="mon-title">This PC</h2><p id="mon-sub">your-pc · live host readings</p></div>
           <span class="tag tag-demo">Demo data</span>
           <button class="icon-btn sheet-close" type="button" data-close aria-label="Close monitor"><svg class="i"><use href="#i-close"/></svg></button>
         </header>

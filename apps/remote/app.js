@@ -111,8 +111,8 @@
     // desktop (fx, fy) so it maps onto whatever stream size is decoded.
     pointer: null, pointerTimer: 0, pointerDirty: false
   };
-  const hostLabel = () => (live.me && (live.me.tailnet || live.me.host)) || "kyouka-v2.tail3f0e29.ts.net";
-  const pcShort = () => (live.me && live.me.host) || "kyouka-v2";
+  const hostLabel = () => (live.me && (live.me.tailnet || live.me.host)) || "your-pc.your-tailnet.ts.net";
+  const pcShort = () => (live.me && live.me.host) || "your-pc";
 
   let isEmbed = false;
   let currentPreviewKey = "pair";
@@ -2391,7 +2391,7 @@
     if (!live.real) {
       // Preview mode: simulated pairing for the prototype screens.
       store.set(K_PAIRED, true);
-      toast("Paired with kyouka-v2");
+      toast("Paired with your PC");
       state.kbd = false;
       showScreen("install");
       echoApp();

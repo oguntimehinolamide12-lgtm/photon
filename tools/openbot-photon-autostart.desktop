@@ -2,8 +2,8 @@
 Type=Application
 Name=OpenBot (Photon)
 Comment=OpenBot workspace on Photon — start at login (template; install to ~/.config/autostart/ to enable)
-Exec=/home/ola/.local/bin/openbot-photon
-Icon=/home/ola/.local/share/icons/openbot.png
+Exec=openbot-photon
+Icon=openbot
 Terminal=false
 Categories=Development;
 StartupWMClass=photon.openbot

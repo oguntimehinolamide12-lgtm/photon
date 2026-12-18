@@ -22,5 +22,5 @@
   "gate_tree_pss_mb": 600,
   "pass": true,
   "timestamp": 1796993126,
-  "binary": "/home/ola/Documents/Default Project/photon/target/debug/photon"
+  "binary": "target/debug/photon"
 }

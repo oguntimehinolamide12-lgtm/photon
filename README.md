@@ -1,5 +1,7 @@
 ![Photon — AlloyScript · Braid Engine](assets/logo-lockup.svg)
 
+[![CI](https://github.com/oguntimehinolamide12-lgtm/photon/actions/workflows/ci.yml/badge.svg)](https://github.com/oguntimehinolamide12-lgtm/photon/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 # Photon — Alloy — AlloyScript
 
 **Photon** is a desktop application framework in the same category as Electron/Tauri — the Rust-native counterpart class: web-tech UI, native shell — rebuilt on the **Braid** architecture: a *thick* Rust daemon core + *thin* web client. Electron ships a fat client (bundled Chromium + Node per app, ~2.5 GB shell in OpenBot's measured case). Photon keeps the heavy lifting in one small Rust process and lends it to any number of thin UIs: a browser tab today (v0), a Tauri window tomorrow (v1 — Tauri being the shell layer, `wry`/OS webview; we borrow the engine, we own the system).
@@ -13,10 +15,12 @@
 ```sh
 scripts/install.sh                 # builds release, installs photon + alloyscript to ~/.local/bin
 photon --version && photon doctor  # sanity: providers detected on PATH
-photon serve                       # prints the Photon Console URL (token included) — open it
+photon serve                       # prints the Photon Console URL — open it (token: data/daemon.json, mode 0600)
 alloyscript run examples/loops.as  # the language, standalone
 photon new myapp                   # scaffold a new Photon app under apps/
 ```
+
+**Prerequisites:** Linux, a stable Rust toolchain, `python3`, and `git`.
 
 Apps run inside the daemon: `POST /api/apps/<name>/run` executes the
 app's AlloyScript `main.as` with the `photon.*` host API, and
@@ -38,11 +42,13 @@ photon/
     photon-agent/     execution engine: headless drivers for opencode/
                       copilot/claude/codex + FakeAgent fixture, process-
                       group supervision, OpenCode JSON stream parsing
+    photon-protocol/  versioned DTOs + TS types (single source of truth)
+    alloyscript-cli/  bin `alloyscript`: run/check/REPL for the language
   tests/              fake_agent.py — deterministic agent fixture
-  docs/               ADRs + measurement contract (in progress)
+  docs/               measurement contract + guides
 ```
 
-Roadmap crates (from architecture blueprint): `photon-protocol` (versioned DTOs + TS types), `photon-store` (SQLite WAL + migrations), `photon-providers` (trait + ACP/headless/PTY drivers + manifests), `photon-session` (state machine + worktrees), `photon-api` (axum REST/WS + token auth). v0 deliberately starts lean (std HTTP, in-memory store) to prove the memory thesis; each lands behind the same traits.
+The blueprint's roadmap crates — `photon-protocol` (versioned DTOs + TS types), `photon-store` (SQLite WAL + migrations), provider drivers (trait + ACP/headless/PTY), the session state machine, and the REPL/CLI — have landed behind the same traits. v0 deliberately starts lean (std HTTP, in-memory store) to prove the memory thesis; the axum API layer replaces the std-HTTP transport behind the same routes.
 
 ## Build & run
 
@@ -79,8 +85,12 @@ Budgets: daemon ≤60 MB PSS · store cache ≤20 MB · interpreter ≤30 MB · 
 - [x] S1 measurement (daemon + headless Chromium tree): **worst peak PSS 379 MB, PASS** (`docs/acceptance/measure-s1.json`)
 - [x] Hardening round: runtime errors carry innermost call context (`in fib(): ...`), daemon restart reaps orphan agent *processes* (pid persisted, pgid kill at startup — hard-kill proven in smoke), export/import endpoints (replace-all bundle roundtrip), HTTP body limit (1 MiB → 413) + read timeouts, multiline REPL, custom providers via `<data>/providers.toml` (any CLI becomes a provider), PTY interactive input endpoint, 30 s soak with **0 KB PSS growth**, S3 real-OpenCode tree measurement (**82.8 MB peak, done**, shared service excluded as vendor cost)
 - [x] S3 measurement (real OpenCode): worst tree peak PSS **82.8 MB, PASS** (`docs/acceptance/measure-s3.json`)
-- [x] Finish-line round: runtime **statement-level error spans** (`in fib(): division by zero (line 3:5)`), `photon`/`alloyscript --version`, `scripts/install.sh` (release binaries installed + verified on this machine), `scripts/publish.sh` (ordered, token-gated), CI workflow (test + fuzz + S0 budget), test-drive app (`apps/testdrive`, deterministic fake-provider workflow proven live through the installed binary; `real.as` variant for a real OpenCode run). SPEC updated to the full v0 surface (try/catch, pipe, ranges, stdlib, host API, deadline)
+- [x] Finish-line round: runtime **statement-level error spans** (`in fib(): division by zero (line 3:5)`), `photon`/`alloyscript --version`, `scripts/install.sh` (release binaries installed + verified on the reference machine), `scripts/publish.sh` (ordered, token-gated), CI workflow (test + fuzz + S0 budget), test-drive app (`apps/testdrive`, deterministic fake-provider workflow proven live through the installed binary; `real.as` variant for a real OpenCode run). SPEC updated to the full v0 surface (try/catch, pipe, ranges, stdlib, host API, deadline)
 - [x] Graphics & 3D round: floats + hex literals, records, canvas API (pixels/lines/rects/circles/ellipses/polygons), zero-dependency PNG encoder, mesh primitives + transforms + OBJ/STL export, `try/catch`, pipe operator, ranges, index assignment, stdlib (sin/cos/sqrt/floor/ceil/round/pow/str/code_at/index_of), wall-clock deadline — proven by `examples/pixel/heart.as`, `examples/pixel/anime.as` (programmatic chibi character), `examples/mesh/bot.as` (474-vert robot). Guide: `docs/graphics.md`
-- [ ] Remaining (blocked on user accounts/installs, or spike-gated): Copilot/Claude/Codex live smokes (CLIs not installed on this box — adapters are fixture/headless-proven), actual crates.io publishes (needs registry token), Tauri shell spike (measurement-gated; browser path stays)
+- [ ] Remaining (blocked on user accounts/installs, or spike-gated): Copilot/Claude/Codex live smokes (CLIs not installed on the reference machine — adapters are fixture/headless-proven), actual crates.io publishes (needs registry token), Tauri shell spike (measurement-gated; browser path stays)
 - [ ] Tauri shell over the same daemon/UI (spike-gated by the measurement contract)
 - [ ] AlloyScript growth: lists/records/modules/host capabilities (`photon.*`), then bytecode VM behind the same conformance corpus
+
+## License
+
+MIT — see [LICENSE](LICENSE).
