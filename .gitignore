@@ -13,3 +13,4 @@ remote-*.json
 .DS_Store
 .idea/
 .vscode/
+apps/ichi/brain.json

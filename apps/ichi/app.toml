@@ -1,0 +1,3 @@
+name = "Ichi"
+entry = "main.as"
+trusted = true

@@ -1,0 +1,3 @@
+name = "Kyoudai Browser"
+entry = "main.as"
+trusted = false

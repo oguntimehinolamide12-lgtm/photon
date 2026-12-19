@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ichi — graph-memory brain</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="topbar">
+  <span class="brand-mark" aria-hidden="true">I</span>
+  <span class="brand-word">Ichi</span>
+  <span class="brand-sub">Graph-memory brain — built with Photon</span>
+  <span id="stats-line" class="stats-line" role="status"></span>
+</header>
+
+<p id="status-line" class="status-line" role="status" hidden></p>
+<div id="link-banner" class="link-banner" hidden>
+  <span id="link-banner-text"></span>
+  <input id="link-relation" type="text" placeholder="relation (e.g. supports)" aria-label="Link relation">
+  <button type="button" id="link-cancel" class="btn btn-small">Cancel linking</button>
+</div>
+
+<main class="layout">
+  <aside class="rail">
+    <section aria-labelledby="remember-heading">
+      <h2 id="remember-heading">Remember</h2>
+      <div class="field">
+        <label for="remember-text">Entry</label>
+        <textarea id="remember-text" rows="3" placeholder="A fact, preference, outcome or note worth keeping…"></textarea>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="remember-kind">Kind</label>
+          <select id="remember-kind">
+            <option value="fact">Fact</option>
+            <option value="preference">Preference</option>
+            <option value="outcome">Outcome</option>
+            <option value="note" selected>Note</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="remember-tags">Tags <span class="optional">(comma)</span></label>
+          <input id="remember-tags" type="text" placeholder="harness, photon">
+        </div>
+      </div>
+      <label class="check-row"><input id="remember-pinned" type="checkbox"> Pin (ranks first in recall)</label>
+      <button type="button" id="remember-btn" class="btn btn-primary">Remember</button>
+      <p class="hint">Secret-shaped text (`sk-…`, `Bearer …`, `api_key=…`) is redacted before it is stored.</p>
+    </section>
+
+    <section aria-labelledby="recall-heading">
+      <h2 id="recall-heading">Recall</h2>
+      <div class="field">
+        <label for="recall-query">Search the brain</label>
+        <input id="recall-query" type="search" placeholder="Try: harnessd port">
+      </div>
+      <div id="recall-results"></div>
+    </section>
+  </aside>
+
+  <section class="entries-pane" aria-labelledby="entries-heading">
+    <h2 id="entries-heading">Entries</h2>
+    <div id="entries"></div>
+    <h2 id="links-heading">Links</h2>
+    <div id="links"></div>
+  </section>
+</main>
+
+<script src="./app.js"></script>
+<noscript><p style="padding:24px">Ichi needs JavaScript to run.</p></noscript>
+</body>
+</html>

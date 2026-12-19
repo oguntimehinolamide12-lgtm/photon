@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kyoudai Browser</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="chrome">
+  <div class="tabbar">
+    <div id="tabs" role="tablist" aria-label="Tabs"></div>
+    <button id="new-tab-btn" class="icon-btn" type="button" aria-label="New tab" title="New tab (Alt+T)">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="toolbar">
+    <button id="back-btn" class="icon-btn" type="button" aria-label="Back" title="Back (Alt+←)">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M10.5 2.5 5 8l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="forward-btn" class="icon-btn" type="button" aria-label="Forward" title="Forward (Alt+→)">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M5.5 2.5 11 8l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="reload-btn" class="icon-btn" type="button" aria-label="Reload" title="Reload (Ctrl+R)">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="home-btn" class="icon-btn" type="button" aria-label="Home" title="Home">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 7 8 2.5 13.5 7M4 6.5V13.5h8V6.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <form id="omnibox-form" class="omnibox-form" autocomplete="off">
+      <input id="omnibox-input" type="text" aria-label="Address or search" placeholder="Search or type a URL">
+    </form>
+    <button id="bookmark-btn" class="icon-btn" type="button" aria-label="Bookmark this page" title="Bookmark this page">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M4 2.5h8V13L8 10.2 4 13z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<p id="status-line" class="status-line" role="status" hidden></p>
+
+<main id="pane" class="pane" aria-live="polite"></main>
+
+<script src="./app.js"></script>
+<noscript><p style="padding:24px">Kyoudai Browser needs JavaScript to run.</p></noscript>
+</body>
+</html>
